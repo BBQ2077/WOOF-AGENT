@@ -1933,7 +1933,11 @@ async def plugin_web(name: str, path: str):
 async def update_plugin(name: str, body: dict):
     if name not in REG.plugins:
         raise HTTPException(404)
-    store.set_plugin_state(name, enabled=body.get("enabled"), settings=body.get("settings"))
+    # settings 只改有送來的鍵，其餘照舊（不同頁面各存各的，互不蓋掉）
+    new = body.get("settings")
+    if isinstance(new, dict):
+        new = {**((store.get_plugin_state(name) or {}).get("settings") or {}), **new}
+    store.set_plugin_state(name, enabled=body.get("enabled"), settings=new)
     REG.load_all()
     await broadcast({"type": "state_changed"})
     return REG.plugins[name].public()

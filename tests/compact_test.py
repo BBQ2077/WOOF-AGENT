@@ -644,5 +644,29 @@ class Background(unittest.TestCase):
         self.assertIn("做 A", self.summ()["text"])
 
 
+
+class PluginSettingsSave(unittest.TestCase):
+    """設定頁各存各的：只送改的鍵，其他鍵不能被蓋掉"""
+
+    def test_post_merges_keys(self):
+        from fastapi.testclient import TestClient
+        from woof import server, store
+
+        class Fake:   # 不真的載入插件（載入會改到其他測試用的全域狀態）
+            def public(self):
+                return {"name": "ctx_save_t", "settings": (store.get_plugin_state("ctx_save_t") or {}).get("settings")}
+
+        c, h = TestClient(server.app), {"x-woof-token": server.TOKEN or ""}
+        with unittest.mock.patch.object(server.REG, "load_all", lambda *a, **k: None), \
+                unittest.mock.patch.dict(server.REG.plugins, {"ctx_save_t": Fake()}), \
+                unittest.mock.patch.object(server, "broadcast", unittest.mock.AsyncMock()):
+            store.set_plugin_state("ctx_save_t", settings={"keep": 1})
+            r = c.post("/api/plugins/ctx_save_t", json={"settings": {"trigger": 61}}, headers=h)
+            self.assertEqual(r.status_code, 200, r.text)
+            r = c.post("/api/plugins/ctx_save_t", json={"settings": {"summary_tokens": 9000}}, headers=h)
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["settings"], {"keep": 1, "trigger": 61, "summary_tokens": 9000})
+
+
 if __name__ == "__main__":
     unittest.main()

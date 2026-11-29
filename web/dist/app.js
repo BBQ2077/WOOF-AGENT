@@ -3845,21 +3845,23 @@ async function renderSkillsSet(box) {
     } catch (err) { notify('error', '儲存失敗', err.message); }
   };
   const current = () => [...box.querySelectorAll('[data-skname].on')].map((x) => x.dataset.skname);
+  // 資料夾兩欄：改了就存（Enter 或離開欄位；按鈕也行）；後端整份覆寫，存完更新手上的設定，另一欄才不會被改回舊值
+  const setDir = async (k) => {
+    const el = box.querySelector(k === 'dirs' ? '.sk-dirs' : '.sk-wdir');
+    const v = k === 'dirs' ? el.value : (el.value.trim() || 'data/skills');
+    if ((sv[k] || (k === 'dirs' ? '' : 'data/skills')) === v) return;
+    try { const r = await api('POST', '/api/plugins/skills', { settings: { [k]: v } }); Object.assign(sv, (r && r.settings) || { [k]: v }); }
+    catch (err) { notify('error', '套用失敗', err.message); return; }
+    if (ps) ps.settings = sv;
+    notify('ok', k === 'dirs' ? '已套用資料夾' : '已套用寫入位置');
+    if (k === 'dirs') renderSkillsSet(box);
+  };
+  box.onchange = (e) => { if (e.target.matches('.sk-dirs')) setDir('dirs'); else if (e.target.matches('.sk-wdir')) setDir('write_dir'); };
   box.onclick = async (e) => {
     const go = e.target.closest('[data-goset]');
     if (go) { openSettings(go.dataset.goset); return; }
-    if (e.target.closest('[data-skwdir]')) {
-      const v = box.querySelector('.sk-wdir').value.trim() || 'data/skills';
-      try { await api('POST', '/api/plugins/skills', { settings: { ...sv, write_dir: v } }); notify('ok', '已套用寫入位置'); }
-      catch (err) { notify('error', '套用失敗', err.message); }
-      return;
-    }
-    if (e.target.closest('[data-skdirs]')) {
-      const v = box.querySelector('.sk-dirs').value;
-      try { await api('POST', '/api/plugins/skills', { settings: { ...sv, dirs: v } }); notify('ok', '已套用資料夾'); renderSkillsSet(box); }
-      catch (err) { notify('error', '套用失敗', err.message); }
-      return;
-    }
+    if (e.target.closest('[data-skwdir]')) { await setDir('write_dir'); return; }
+    if (e.target.closest('[data-skdirs]')) { await setDir('dirs'); return; }
     const all = e.target.closest('[data-skall]');
     if (all) {
       const names = all.dataset.skall === 'on' ? info.skills.map((s) => s.name) : [];
@@ -5501,7 +5503,8 @@ $('#plugGrid').addEventListener('click', (e) => {
 async function savePluginSetting(name, key, v, quiet) {
   const p = S.plugins.find((x) => x.name === name);
   try {
-    const r = await api('POST', `/api/plugins/${name}`, { settings: { ...p.settings, [key]: v } });
+    const r = await api('POST', `/api/plugins/${name}`, { settings: { [key]: v } });
+    if (p && r.settings) p.settings = r.settings;
     if (r.error) notify('error', `${name} 套用設定後載入失敗`, r.error); else if (!quiet) notify('ok', '已儲存');
   } catch (err) { notify('error', '儲存失敗', err.message); }
 }
@@ -6172,7 +6175,7 @@ function renderSettings() {
   $('#setIntro').hidden = !sec[2];
   $('#setTitle').hidden = sec[0] === 'about';
   const box = $('#setList');
-  box.onclick = null;
+  box.onclick = box.oninput = box.onchange = null;   // 每頁自己掛，上一頁的不能留著
   box.className = 'sec-' + sec[0];
   ({ mcp: renderMcpSec, aux: renderAux, compress: renderCompressSec, prompts: renderPromptsSec, flow: renderFlowSec, vendors: renderVendors, keys: renderKeyEditor, appearance: renderAppearance, general: renderGeneral, translate: renderTranslateSec, perms: renderPermsSec, presets: renderPresetsSec, remote: renderRemoteSec, about: renderAbout, styles: renderStylesSec, pet: renderPetSec, snapshots: renderSnapshotsSec, archive: renderArchiveSec, tools: renderToolsSet, skills: renderSkillsSet })[sec[0]](box);}
 $('#setNav').onclick = (e) => { const d = e.target.closest('[data-sec]'); if (!d) return; setFindClear(); S.setSec = d.dataset.sec; localStorage.setItem('woof.setSec', S.setSec); renderSettings(); };
@@ -6482,9 +6485,10 @@ async function renderCompressSec(box) {
   const row = (id, title, hint, ctl) => `<div class="frow" data-f="${id}"><div><b>${title}</b><small>${hint}</small></div><div>${ctl}</div></div>`;
   const cm = selectedModel();
   const capNow = cm && cm.context_window ? `<br>目前的模型 ${esc(cm.label)}：${Number(cm.context_window).toLocaleString()} token。` : '';
+  const sumHtml = () => `目前：上下文 <b>${Number(val('window')) ? Number(val('window')).toLocaleString() + ' token' : '照模型'}</b>・用到 <b>${esc(String(val('trigger')))}%</b> 背景壓縮、<b>${esc(String(val('wait_at')))}%</b> 才等・原樣保留 <b>${Number(val('tail_tokens')).toLocaleString()} token</b>・摘要上限 <b>${Number(val('summary_tokens')).toLocaleString()} token</b>・附原話 <b>${esc(String(val('quote_count')))} 則</b>`;
   box.innerHTML = `
     <div class="card cmp">
-      <div class="cmp-sum">目前：上下文 <b>${Number(val('window')) ? Number(val('window')).toLocaleString() + ' token' : '照模型'}</b>・用到 <b>${esc(String(val('trigger')))}%</b> 背景壓縮、<b>${esc(String(val('wait_at')))}%</b> 才等・原樣保留 <b>${Number(val('tail_tokens')).toLocaleString()} token</b>・摘要上限 <b>${Number(val('summary_tokens')).toLocaleString()} token</b>・附原話 <b>${esc(String(val('quote_count')))} 則</b></div>
+      <div class="cmp-sum">${sumHtml()}</div>
     </div>
     <div class="cmp-h">什麼時候壓縮</div>
     <div class="card cmp">
@@ -6509,21 +6513,57 @@ async function renderCompressSec(box) {
       ${row('c-imgkeep', '壓縮後保留幾張工具圖', '壓縮後工具附的圖保留最近幾張（0 到 50），更早的不再送給模型（檔案都還在，要看可以再開）。', num('keep_images', 0, 50, '張'))}
       <div class="cmp-foot" data-f="cSave"><span class="btn primary" data-cmpsave>儲存壓縮設定</span><span class="btn" data-cmpnow${S.sid ? '' : ' style="opacity:.5"'}>立即壓縮目前對話</span></div>
     </div>`;
-  const vals = { method };
+  // 數值夾在欄位的範圍內；空白＝預設值
+  const numOf = (el, def) => {
+    const lo = Number(el.min), hi = Number(el.max);
+    let v = el.value.trim() === '' ? Number(def) : Number(el.value);
+    if (!Number.isFinite(v)) v = Number(def) || 0;
+    v = Math.round(Math.min(Number.isFinite(hi) && el.max !== '' ? hi : v, Math.max(Number.isFinite(lo) && el.min !== '' ? lo : v, v)));
+    el.value = v;
+    return v;
+  };
+  // 存設定：後端整份覆寫，所以帶上原本的值（只留插件現有的設定鍵，舊版留下的鍵順便清掉）
+  // 改的值當下記住（切到別頁才存也不會漏）
+  const vsc = (vp && vp.settings_schema) || {};
+  const pend = {}, vpend = {};
+  const note = (el) => {
+    if (el.dataset.cnum) pend[el.dataset.cnum] = numOf(el, (sc[el.dataset.cnum] || {}).default);
+    else if (el.dataset.vnum) vpend[el.dataset.vnum] = numOf(el, (vsc[el.dataset.vnum] || {}).default);
+  };
+  let timer = 0, saving = Promise.resolve();
+  const save = () => {
+    clearTimeout(timer);
+    saving = saving.then(async () => {
+      if (!Object.keys(pend).length && !Object.keys(vpend).length) return;
+      const settings = { ...Object.fromEntries(Object.entries(p.settings || {}).filter(([k]) => k in sc)), ...pend };
+      const vset = { ...Object.fromEntries(Object.entries((vp && vp.settings) || {}).filter(([k]) => k in vsc)), ...vpend };
+      const sent = [{ ...pend }, { ...vpend }];
+      setSaveState('busy');
+      try {
+        if (Object.keys(sent[0]).length) { const r = await api('POST', '/api/plugins/context', { settings }); p.settings = r.settings || settings; }
+        if (vp && Object.keys(sent[1]).length) { const rv = await api('POST', '/api/plugins/vision', { settings: vset }); vp.settings = rv.settings || vset; }
+      } catch (err) { setSaveState('err', err.message); notify('error', '壓縮設定沒存到', err.message); return; }
+      // 存的期間又改了的留著下一次存
+      for (const [k, v] of Object.entries(sent[0])) if (pend[k] === v) delete pend[k];
+      for (const [k, v] of Object.entries(sent[1])) if (vpend[k] === v) delete vpend[k];
+      setSaveState('ok');
+      const sum = box.querySelector('.cmp-sum'); if (sum) sum.innerHTML = sumHtml();
+      loadCtxCap();
+    });
+    return saving;
+  };
+  // 改了就自動存（停手 0.6 秒後）；離開欄位時立刻存
+  box.oninput = (e) => {
+    const el = e.target.closest('[data-cnum],[data-vnum]'); if (!el || el.value.trim() === '') return;
+    if (el.dataset.cnum) pend[el.dataset.cnum] = Number(el.value); else vpend[el.dataset.vnum] = Number(el.value);
+    setSaveState('wait'); clearTimeout(timer); timer = setTimeout(() => { box.querySelectorAll('[data-cnum],[data-vnum]').forEach((x) => { if (x.dataset.cnum in pend || x.dataset.vnum in vpend) note(x); }); save(); }, 600);
+  };
+  box.onchange = (e) => { const el = e.target.closest('[data-cnum],[data-vnum]'); if (el) { note(el); save(); } };
   box.onclick = async (e) => {
     if (e.target.closest('[data-cmpsave]')) {
-      // 後端整份覆寫設定：先帶上原本的值，沒顯示在這頁的欄位才不會被清掉
-      const settings = { ...(p.settings || {}), method: vals.method };
-      box.querySelectorAll('[data-cnum]').forEach((el) => { settings[el.dataset.cnum] = Number(el.value); });
-      const vset = { ...((vp && vp.settings) || {}) };
-      box.querySelectorAll('[data-vnum]').forEach((el) => { vset[el.dataset.vnum] = Number(el.value); });
-      try {
-        await api('POST', '/api/plugins/context', { settings });
-        if (vp) await api('POST', '/api/plugins/vision', { settings: vset });
-      } catch (err) { notify('error', '儲存失敗', err.message); return; }
+      box.querySelectorAll('[data-cnum],[data-vnum]').forEach(note);
+      await save();
       notify('ok', '壓縮設定已儲存', '下一次壓縮就用新設定');
-      loadCtxCap();
-      renderCompressSec(box);
       return;
     }
     if (e.target.closest('[data-cmpnow]')) {
@@ -7825,15 +7865,33 @@ async function renderSnapshotsSec(box) {
       ${row('單檔上限', '比這個大的檔不存，還原時會略過。', num('max_file_mb', 1, 1000, 'MB'))}
       <div class="cmp-foot"><span class="btn primary" data-snsave>儲存</span><span class="btn" data-snprune>立即整理</span><span class="grow"></span><span class="muted">開程式時、之後每 6 小時、寫檔時（最多每 10 分鐘）會自動整理。刪掉的對話，它的快照也一起清。</span></div>
     </div>`;
-  let enabled = c.enabled;
+  let enabled = c.enabled, timer = 0, saving = Promise.resolve();
+  // 改了就自動存（停手 0.6 秒後；離開欄位、切開關時立刻存）；數值夾在欄位範圍內，空白＝原本的值
+  const save = () => {
+    clearTimeout(timer);
+    saving = saving.then(async () => {
+      const body = { enabled };
+      box.querySelectorAll('[data-snum]').forEach((el) => {
+        let v = el.value.trim() === '' ? Number(c[el.dataset.snum]) : Math.round(Number(el.value));
+        if (!Number.isFinite(v)) v = Number(c[el.dataset.snum]);
+        v = Math.min(Number(el.max), Math.max(Number(el.min), v));
+        el.value = v; body[el.dataset.snum] = v;
+      });
+      setSaveState('busy');
+      try { Object.assign(c, (await api('PUT', '/api/snapshots/settings', body)) || body); }
+      catch (err) { setSaveState('err', err.message); notify('error', '還原設定沒存到', err.message); return false; }
+      setSaveState('ok');
+      return true;
+    });
+    return saving;
+  };
+  box.oninput = (e) => { if (e.target.closest('[data-snum]')) { setSaveState('wait'); clearTimeout(timer); timer = setTimeout(save, 600); } };
+  box.onchange = (e) => { if (e.target.closest('[data-snum]')) save(); };
   box.onclick = async (e) => {
     const sb = e.target.closest('[data-snen] b');
-    if (sb) { enabled = sb.dataset.v === 'true'; box.querySelectorAll('[data-snen] b').forEach((b) => b.classList.toggle('on', b === sb)); return; }
+    if (sb) { enabled = sb.dataset.v === 'true'; box.querySelectorAll('[data-snen] b').forEach((b) => b.classList.toggle('on', b === sb)); save(); return; }
     if (e.target.closest('[data-snsave]')) {
-      const body = { enabled };
-      box.querySelectorAll('[data-snum]').forEach((el) => { body[el.dataset.snum] = Number(el.value); });
-      try { await api('PUT', '/api/snapshots/settings', body); notify('ok', '已儲存'); renderSnapshotsSec(box); }
-      catch (err) { notify('error', '儲存失敗', err.message); }
+      if (await save()) { notify('ok', '已儲存'); renderSnapshotsSec(box); }
       return;
     }
     if (e.target.closest('[data-snprune]')) {

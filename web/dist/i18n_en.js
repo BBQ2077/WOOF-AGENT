@@ -520,6 +520,8 @@ window.WOOF_EN = {
 "儲存中…": "Saving…",
 "儲存壓縮設定": "Save compaction settings",
 "儲存失敗": "Save failed",
+"壓縮設定沒存到": "Compression settings not saved",
+"還原設定沒存到": "Restore settings not saved",
 "儲存覆寫": "Save override",
 "儲存變更": "Save changes",
 "允許": "Allow",
