@@ -78,29 +78,71 @@ if IS_WIN:
 
     _job = _make_job()
 
+    _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _ntdll = ctypes.WinDLL("ntdll")
+    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+
+# 每個程序自己的 Job（pid → handle）：Git Bash（MSYS2）經過很快就結束的中間程序開指令，
+# 真正在跑的 du、find 等 Windows 父程序早就不在，taskkill /T 順著父子關係找不到它們；
+# 同一個 Job 裡的程序不管父程序在不在都跑不出去，結束時整個 Job 一起終止。
+# 不設 KILL_ON_JOB_CLOSE：指令自己用 & 放到背景的程序，bash 結束後照常留著（WOOF 關閉時由 _job 收掉）。
+_own: dict[int, int] = {}
+_own_lock = threading.Lock()
+
+
+def _own_job(h: int, pid: int) -> None:
+    """h 先放進 WOOF 的 Job，再放進自己的 Job（巢狀在 WOOF 的 Job 底下）"""
+    if _job is not None:
+        _k32.AssignProcessToJobObject(_job, h)
+    j = _k32.CreateJobObjectW(None, None)
+    if j:
+        if _k32.AssignProcessToJobObject(j, h):
+            with _own_lock:
+                _own[pid] = j
+        else:
+            _k32.CloseHandle(j)
+
 
 def _assign(proc: subprocess.Popen) -> None:
-    if IS_WIN and _job is not None:
-        try:
-            _k32.AssignProcessToJobObject(_job, int(proc._handle))  # type: ignore[attr-defined]
-        except Exception:
-            pass
+    """proc 是暫停狀態開的：放進 Job 後才恢復，子程序不會搶在放進去之前跑掉"""
+    if not IS_WIN:
+        return
+    try:
+        _own_job(int(proc._handle), proc.pid)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    finally:
+        _ntdll.NtResumeProcess(int(proc._handle))  # type: ignore[attr-defined]
+
+
+def release(pid: int) -> None:
+    """程序結束了，關掉它自己的 Job（不會殺到它留在背景的程序）"""
+    if IS_WIN:
+        with _own_lock:
+            j = _own.pop(pid, None)
+        if j:
+            _k32.CloseHandle(j)
 
 
 def assign_pid(pid: int) -> None:
-    """把不是用 Popen 開的程序（例如終端機面板的 PTY）也放進同一個 Job，後端結束時一起收掉。"""
-    if IS_WIN and _job is not None and pid:
+    """把不是用 Popen 開的程序（例如終端機面板的 PTY）也放進 Job，後端結束時一起收掉、關閉時整個 Job 終止。"""
+    if IS_WIN and pid:
         h = _k32.OpenProcess(0x0100 | 0x0001, False, int(pid))  # SET_QUOTA | TERMINATE
         if h:
             try:
-                _k32.AssignProcessToJobObject(_job, h)
+                _own_job(h, int(pid))
             finally:
                 _k32.CloseHandle(h)
 
 
 def kill_tree(pid: int) -> None:
-    """結束整棵程序樹，不只外層 shell。"""
+    """結束整棵程序樹，不只外層 shell：有自己的 Job 就整個 Job 終止，再用 taskkill /T 補一次。"""
     if IS_WIN:
+        with _own_lock:
+            j = _own.pop(pid, None)
+        if j:
+            _k32.TerminateJobObject(j, 1)
+            _k32.CloseHandle(j)
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
                        capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
     else:
@@ -155,7 +197,7 @@ def spawn(argv: list[str], cwd: str | None = None, env: dict | None = None,
           stdin: bool = False) -> subprocess.Popen:
     kw: dict = {}
     if IS_WIN:
-        kw["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | 0x4   # CREATE_SUSPENDED，見 _assign
     else:
         kw["start_new_session"] = True
     e = {**os.environ, **font_env()}
@@ -169,6 +211,8 @@ def spawn(argv: list[str], cwd: str | None = None, env: dict | None = None,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw,
     )
     _assign(proc)
+    if IS_WIN:
+        threading.Thread(target=lambda: (proc.wait(), release(proc.pid)), daemon=True).start()
     return proc
 
 
@@ -202,6 +246,20 @@ class Task:
 
 
 TASKS: dict[str, Task] = {}
+_fin_lock = threading.Lock()
+
+
+def _finish(task: Task, code: int) -> None:
+    """標成結束、通知（只做一次：讀完輸出或 stop_task 等不到輸出結束，誰先到誰做）"""
+    with _fin_lock:
+        if task.ended is not None:
+            return
+        task.exit_code, task.ended = code, time.time()
+    for cb in list(task.on_exit):
+        try:
+            cb(task)
+        except Exception:
+            pass
 
 
 def _decode(b: bytes) -> str:
@@ -236,13 +294,7 @@ def start_command(command: str, cwd: str, session_id: str | None = None,
                         on_line(line)
                     except Exception:
                         pass
-        task.exit_code = proc.wait()
-        task.ended = time.time()
-        for cb in list(task.on_exit):
-            try:
-                cb(task)
-            except Exception:
-                pass
+        _finish(task, proc.wait())
 
     threading.Thread(target=reader, daemon=True).start()
     return task
@@ -264,6 +316,20 @@ def stop_task(tid: str) -> bool:
         return False
     t.killed = True
     kill_tree(t.proc.pid)
+
+    def settle() -> None:
+        # 還有漏網的程序握著輸出管線：3 秒後直接標成結束、關掉管線，任務不會一直卡在執行中
+        deadline = time.time() + 3
+        while time.time() < deadline and t.ended is None:
+            time.sleep(0.1)
+        if t.ended is None:
+            try:
+                code = t.proc.wait(1)
+            except Exception:
+                code = -1
+            _finish(t, code)
+
+    threading.Thread(target=settle, daemon=True).start()
     return True
 
 
