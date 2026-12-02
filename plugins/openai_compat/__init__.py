@@ -399,6 +399,10 @@ class OpenAICompat:
             messages = await _describe_images(self.woof, messages)
         if effort == "off" and "off" in (caps.learned(model["id"]).get("bad_effort") or []):
             effort = "low"   # 這個模型的思考關不掉（例如推理是強制的）：改用最低強度
+        # 請求裡有圖、服務商回的錯看不出原因（例如 OpenDesign 對不能看圖的模型回 404 upstream_error）：
+        # 圖片轉成文字重送一次；重送成功才記住不能看圖，重送也失敗就照常報錯
+        img_probed = False
+        img_guess = ""
         while True:
             entry = pool.get()
             base = str(model.get("base_url") or "")
@@ -415,6 +419,11 @@ class OpenAICompat:
             started = False
             try:
                 async for ev in self._once(entry.key, model, system, messages, tools, effort):
+                    if img_guess and not started:
+                        caps.learn(model["id"], no_vision=True, no_vision_why=img_guess)
+                        yield {"type": "notice", "text": f"{model.get('label', model['id'])} 圖片轉成文字後就成功，判定不能直接看圖並記住"
+                                                         f"（服務商原本回 {img_guess}）。判斷錯了可以到「設定 → 模型商」把看圖改成「能看」"}
+                        img_guess = ""
                     started = True
                     yield ev
                 return
@@ -459,10 +468,18 @@ class OpenAICompat:
                         yield {"type": "notice", "text": f"{name} 不收回傳的思考內容，已改成不回傳並記住"}
                         tried = 0
                         continue
-                    if model.get("vision") and _has_image(messages) and caps.is_image_reject(body):
+                    sure = caps.is_image_reject(body)
+                    guess = (not sure and not img_probed and code in (400, 404, 415, 422)
+                             and not caps.is_unavailable(body))
+                    if model.get("vision") and _has_image(messages) and (sure or guess):
                         if model.get("vision_mode") == "on":
                             # 使用者手動指定能看圖：照他的，不記住；只有這一次先轉成文字
+                            img_probed = True
                             yield {"type": "notice", "text": f"{name} 這次拒收圖片（你手動設成能看圖，所以不記住）；這次先轉成文字再送"}
+                        elif guess:
+                            img_probed = True
+                            img_guess = f"{code}：{_short_reason(e, 300)}"
+                            yield {"type": "notice", "text": f"{name} 回 {img_guess}；請求裡有圖片，先把圖片轉成文字重送一次"}
                         else:
                             why = _short_reason(e, 300)
                             caps.learn(model["id"], no_vision=True, no_vision_why=f"{code}：{why}")
