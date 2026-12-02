@@ -395,5 +395,44 @@ class Idle(unittest.TestCase):
         self.assertLess(time.time() - t, 15)
 
 
+class AnalyzeArgs(unittest.TestCase):
+    """vision_analyze 同時給 images 和 path：一起看，path 那張排第一張"""
+
+    def _tool(self):
+        tools = {}
+
+        class Woof:
+            settings: dict = {}
+
+            def add_tool(self, name, desc, schema, fn, *a, **k):
+                tools[name] = fn
+
+            def __getattr__(self, _):
+                return lambda *a, **k: None
+
+        V.register(Woof())
+        return tools["vision_analyze"]
+
+    def test_images_and_path_together(self):
+        from PIL import Image
+        d = Path(tempfile.mkdtemp(prefix="woof_test_"))
+        for n, c in (("a.png", "red"), ("b.png", "blue")):
+            Image.new("RGB", (40, 30), c).save(d / n)
+        fn = self._tool()
+
+        class Ctx:
+            cwd, turn, call_id = str(d), None, "t1"
+
+        from unittest import mock
+        with mock.patch.object(V, "_native_model", return_value={"id": "m"}):
+            r = asyncio.run(fn({"images": [{"path": str(d / "a.png")}], "path": str(d / "b.png")}, Ctx()))
+            self.assertFalse(r.get("is_error"), r["output"])
+            self.assertEqual(len(r["images"]), 2)
+            self.assertLess(r["output"].index("b.png"), r["output"].index("a.png"))
+            r = asyncio.run(fn({"images": [{"path": str(d / "a.png")}], "path": str(d / "a.png")}, Ctx()))
+            self.assertEqual(len(r["images"]), 1)   # 同一張不重複
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

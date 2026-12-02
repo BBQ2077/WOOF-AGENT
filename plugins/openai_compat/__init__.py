@@ -251,13 +251,13 @@ def _has_image(messages: list[dict]) -> bool:
                for b in m["content"])
 
 
-def _short_reason(e) -> str:
+def _short_reason(e, n: int = 160) -> str:
     b = getattr(e, "body", None)
     msg = ""
     if isinstance(b, dict):
         msg = str((b.get("error") or {}).get("message") if isinstance(b.get("error"), dict) else b.get("message") or b.get("detail") or "")
     msg = msg or str(getattr(e, "message", "") or e)
-    return " ".join(msg.split())[:160]
+    return " ".join(msg.split())[:n]
 
 
 
@@ -464,8 +464,10 @@ class OpenAICompat:
                             # 使用者手動指定能看圖：照他的，不記住；只有這一次先轉成文字
                             yield {"type": "notice", "text": f"{name} 這次拒收圖片（你手動設成能看圖，所以不記住）；這次先轉成文字再送"}
                         else:
-                            caps.learn(model["id"], no_vision=True)
-                            yield {"type": "notice", "text": f"{name} 不能直接看圖，已記住；圖片改給看圖模型轉成文字再送。判斷錯了可以到「設定 → 模型商」把看圖改成「能看」"}
+                            why = _short_reason(e, 300)
+                            caps.learn(model["id"], no_vision=True, no_vision_why=f"{code}：{why}")
+                            yield {"type": "notice", "text": f"{name} 不能直接看圖（服務商回 {code}：{why}），已記住；圖片改給看圖模型轉成文字再送。"
+                                                             "判斷錯了可以到「設定 → 模型商」把看圖改成「能看」"}
                         model["vision"] = False
                         messages = await _describe_images(self.woof, messages)
                         tried = 0

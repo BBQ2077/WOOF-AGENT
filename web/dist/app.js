@@ -748,7 +748,46 @@ function cleanPath(p) {
   const m = /^\/([a-z])\//.exec(p);
   return m ? `${m[1].toUpperCase()}:/${p.slice(3)}` : p;
 }
+// 連結網址是本機路徑（C:/…、/c/…、file:///…、sandbox:/…）：消毒會把這種 href 整個拿掉，連結點不開。
+// 消毒時換成 #woof-file:／#woof-rel:，linkPaths 再做成檔案連結；圖片的 src 換成後端的檔案網址
+const MD_LOCAL = { on: false, hook: false };
+function localHref(h) {
+  let p = String(h || '').trim();
+  try { p = decodeURI(p); } catch {}
+  const sandbox = /^sandbox:/i.test(p);
+  p = p.replace(/^sandbox:/i, '').replace(/^file:\/\//i, '');
+  if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
+  if (/^(?:[A-Za-z]:[\\/]|\/[a-z]\/)/.test(p)) return { path: cleanPath(p) };
+  const name = p.split(/[\\/]/).pop();
+  return sandbox && REL_FILE.test(name) ? { rel: name } : null;   // sandbox:/mnt/data/x.html：只認檔名，在工作目錄找
+}
+function mdLocalHook() {
+  if (MD_LOCAL.hook) return;
+  MD_LOCAL.hook = true;
+  DOMPurify.addHook('uponSanitizeAttribute', (node, d) => {
+    if (!MD_LOCAL.on || (d.attrName !== 'href' && d.attrName !== 'src')) return;
+    const l = localHref(d.attrValue);
+    if (!l) return;
+    if (d.attrName === 'src') { if (node.nodeName === 'IMG' && l.path) d.attrValue = fileUrl(l.path); return; }
+    d.attrValue = l.path ? '#woof-file:' + encodeURIComponent(l.path) : '#woof-rel:' + encodeURIComponent(l.rel);
+  });
+}
 function linkPaths(box) {
+  $$('a[href]', box).forEach((a) => {
+    const h = a.getAttribute('href');
+    let v = '';
+    try { v = decodeURIComponent(h.slice(h.indexOf(':') + 1)); } catch { return; }
+    if (h.startsWith('#woof-file:')) a.dataset.path = v;
+    else if (h.startsWith('#woof-rel:')) a.dataset.rel = v;
+    else {
+      // 相對路徑的連結（[成品](final/index.html)）：是工作目錄下的檔案，不是網址
+      try { v = decodeURIComponent(h); } catch { return; }
+      if (/^[a-z][a-z0-9+.-]*:|^[#/]/i.test(h) || !REL_FILE.test(v)) return;
+      a.dataset.rel = v.replace(/^\.[\\/]/, '');
+    }
+    a.className = 'flink'; a.removeAttribute('href'); a.removeAttribute('target');
+    a.title = a.dataset.path ? '點一下預覽；右鍵有更多' : '點一下預覽（相對於工作目錄）；右鍵有更多';
+  });
   // 行內程式碼整段就是一個路徑：直接整段可點
   $$('code', box).forEach((c) => {
     if (c.closest('pre, a')) return;
@@ -794,7 +833,9 @@ function md(text, live) {
   const shown = String(text || '').replace(/^[ \t]*MEDIA:\S+[ \t]*$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
   let html = live ? null : MD_HTML.get(shown);
   if (html == null) {
-    html = DOMPurify.sanitize(marked.parse(shown), { ADD_ATTR: ['target'] });
+    mdLocalHook();
+    MD_LOCAL.on = true;
+    try { html = DOMPurify.sanitize(marked.parse(shown), { ADD_ATTR: ['target'] }); } finally { MD_LOCAL.on = false; }
     if (!live) { if (MD_HTML.size > 400) MD_HTML.clear(); MD_HTML.set(shown, html); }
   }
   const box = document.createElement('div');
@@ -7185,7 +7226,7 @@ function renderVendors(box) {
         ${S.cfg.cost_on ? `<input data-mf="price" value="${esc((m.price || []).join(' / '))}" placeholder="—" class="mono" title="美元／每百萬 token：輸入 / 輸出 / 快取讀取，例如 3 / 15 / 0.3。快取沒填就照輸入價；留空＝不算錢">` : ''}
         <input data-mf="efforts" value="${esc(effs.join(', '))}" placeholder="${autoEff.length ? '自動 ' + autoEff.map((e) => EFFORT_LABEL[e] || e).join('/') : '沒有思考'}" title="${autoEff.length ? '留空＝自動偵測，目前偵測到：' + esc(autoEff.join(', ')) + '。要固定就填，例如 low, medium, high' : '沒偵測到思考強度；這個模型支援的話照 API 填，例如 low, medium, high'}" class="mono">
         <select data-mf="default_effort"><option value="">${effs.length ? '—' : '自動'}</option>${opt(effs, m.default_effort, EFFORT_LABEL)}</select>
-        <select data-mvis class="${visMode === 'auto' && visLearn ? 'vis-learned' : ''}" title="${visMode === 'auto' ? (visLearn ? '自動：之前被服務商拒收過圖片，現在改走看圖模型。判斷錯了就改成「能看」' : '自動：先直接把圖送給模型，被拒才記住、改走看圖模型') : visMode === 'on' ? '手動：一律直接送圖給這個模型，自動偵測不會蓋掉' : '手動：圖片一律先交給看圖模型轉成文字'}">${[['auto', visLearn ? '自動·不能' : '自動'], ['on', '能看'], ['off', '不能看']].map(([v, t]) => `<option value="${v}"${v === visMode ? ' selected' : ''}>${t}</option>`).join('')}</select>
+        <select data-mvis class="${visMode === 'auto' && visLearn ? 'vis-learned' : ''}" title="${visMode === 'auto' ? (visLearn ? '自動：之前被服務商拒收過圖片' + (st.learned.no_vision_why ? `（${st.learned.no_vision_why}）` : '') + '，現在改走看圖模型。判斷錯了就改成「能看」' : '自動：先直接把圖送給模型，被拒才記住、改走看圖模型') : visMode === 'on' ? '手動：一律直接送圖給這個模型，自動偵測不會蓋掉' : '手動：圖片一律先交給看圖模型轉成文字'}">${[['auto', visLearn ? '自動·不能' : '自動'], ['on', '能看'], ['off', '不能看']].map(([v, t]) => `<option value="${v}"${v === visMode ? ' selected' : ''}>${t}</option>`).join('')}</select>
         <span class="ib" data-mdel title="刪除模型">${ico('trash')}</span></div>`;
     }).join('');
     return `<div class="vrow${open ? ' open' : ''}" data-vi="${vi}">
@@ -7246,7 +7287,7 @@ function learnedNote(models) {
   const items = [];
   for (const m of models) {
     const st = S.models.find((x) => x.id === m.id); const l = (st && st.learned) || {};
-    const bits = [l.kind === 'image' ? '是生圖模型' : l.kind === 'video' ? '是影片模型' : '', l.no_vision ? '不能直接看圖' : '', l.no_effort ? '不收思考參數' : '', (l.bad_effort || []).length ? `不收強度 ${l.bad_effort.join('、')}` : ''].filter(Boolean);
+    const bits = [l.kind === 'image' ? '是生圖模型' : l.kind === 'video' ? '是影片模型' : '', l.no_vision ? '不能直接看圖' + (l.no_vision_why ? `（服務商回 ${l.no_vision_why}）` : '') : '', l.no_effort ? '不收思考參數' : '', (l.bad_effort || []).length ? `不收強度 ${l.bad_effort.join('、')}` : ''].filter(Boolean);
     if (bits.length) items.push(`<span data-capsone="${esc(m.id)}" title="清掉，下次重新偵測">${esc(m.label || m.model)}：${bits.join('、')} ×</span>`);
   }
   return items.length ? `<div class="mlearn"><em>自動偵測記住</em>${items.join('')}</div>` : '';

@@ -395,8 +395,10 @@ def register(woof):
         if items is not None:
             if not isinstance(items, list) or not items or not all(isinstance(x, dict) for x in items):
                 return {"output": "images 要是物件清單：[{path 或 url, region}…]", "is_error": True}
-            if args.get("path") or args.get("url"):
-                return {"output": "images 和 path／url 只能用一種", "is_error": True}
+            one = {"path": args.get("path"), "url": args.get("url"), "region": args.get("region")}
+            if (one["path"] or one["url"]) and not any(
+                    (x.get("path"), x.get("url"), x.get("region")) == (one["path"], one["url"], one["region"]) for x in items):
+                items = [one] + items   # path／url 也給了：一起看，排第一張
             limit = max(1, int(woof.settings.get("max_shots") or 6))
             if len(items) > limit:
                 return {"output": f"一次最多 {limit} 張，這次給了 {len(items)} 張", "is_error": True}
@@ -625,7 +627,7 @@ def register(woof):
             "url": {"type": "string", "description": "圖片網址"},
             "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4,
                        "description": "裁切 [x1, y1, x2, y2]，原圖像素；省略＝整張"},
-            "images": {"type": "array", "description": "多張，取代 path／url",
+            "images": {"type": "array", "description": "多張；也給了 path／url 時那張排第一張",
                        "items": {"type": "object", "properties": {
                            "path": {"type": "string"}, "url": {"type": "string"},
                            "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4}}}},
