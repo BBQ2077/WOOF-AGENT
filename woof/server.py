@@ -1199,6 +1199,7 @@ async def get_settings():
         "redact_secrets": cfg.get("redact_secrets", True) is not False,
         "keys_encrypted": dpapi.available(),
         "cost_on": bool((cfg.get("budget") or {}).get("enabled")),
+        "vision_route": "aux" if cfg.get("vision_route") == "aux" else "native",
     }
 
 
@@ -1250,6 +1251,8 @@ async def put_settings(body: dict):
         cfg["first_timeout"] = _clamp_int(body["first_timeout"], 0, 3600, 60)
     if "idle_timeout" in body:
         cfg["idle_timeout"] = _clamp_int(body["idle_timeout"], 0, 3600, 120)
+    if "vision_route" in body:   # 看圖：native＝主模型能看就自己看；aux＝一律交給看圖模型（loop.vision_route）
+        cfg["vision_route"] = "aux" if body["vision_route"] == "aux" else "native"
     if "cmd_timeout" in body:
         v = _clamp_int(body["cmd_timeout"], 10, CMD_TIMEOUT_MAX, 180)
         if v != _cmd_timeout():   # 存在 terminal 插件的設定裡（插件頁那格也是它），記憶體裡的同一份一起改，馬上生效

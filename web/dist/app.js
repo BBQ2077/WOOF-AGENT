@@ -6183,6 +6183,7 @@ async function loadCfg() {
     flow: { ...(c.flow || {}) },
     redact_secrets: c.redact_secrets !== false, keys_encrypted: !!c.keys_encrypted,
     cost_on: !!c.cost_on,
+    vision_route: c.vision_route === 'aux' ? 'aux' : 'native',
   };
   S.cfgBackends = c.backends || S.backends;
   setDirty(false);
@@ -6616,7 +6617,7 @@ async function renderCompressSec(box) {
 // ---- 輔助模型
 const AUX = [
   ['fallback', '備用模型', '預設不用', '主要模型出錯（限流、額度用完、連不上，服務商自己的重試都用完）時，這一回合改用它接手。預設留空：直接停下來告訴你比換一個不熟的模型接著做安全。真的要設就挑一個你也信得過的。'],
-  ['vision', '看圖', '圖片分析', 'vision_analyze 工具看本機圖片時用的模型，要選支援看圖的。'],
+  ['vision', '看圖', '圖片分析', '主模型不能看圖時，用這個模型把圖轉成文字（貼的圖、vision_analyze、view_page 截圖）。要選支援看圖的。'],
   ['compact', '壓縮', '上下文壓縮', '把較早的對話寫成摘要。留空＝跟這個對話的模型；建議選便宜、上下文大的模型。'],
   ['subagent', '子代理', 'delegate_task', '主模型派子代理時預設用的模型。留空＝跟這個對話的模型。方案模式的拓展、審核在「設定 → 方案模式」另外選；對話的模型不能當子代理時也用這裡的。需要 API 型連線（Claude Code CLI 不行）。'],
   ['image', '生圖', 'delegate_task image', '主模型派子代理生圖（model 填 image）時用的模型。只列生圖模型；留空＝第一個有 key 的生圖模型。'],
@@ -6903,11 +6904,20 @@ function auxRowHtml(k, n, tag, d) {
   const off = k === 'fallback' || k === 'review';
   const follow = k === 'fallback' ? '不設備用（出錯就停下）' : k === 'review' ? '不使用（照權限問你）' : '跟隨主模型';
   const now = m ? `目前：${m.label || m.id}` : `目前：${follow}${dm && !off ? `（${dm.label || dm.id}）` : ''}`;
-  return `<div class="auxrow" data-f="aux:${k}"><div><b>${n}<i>${tag}</i></b><small>${d}</small><div class="now">${now}</div></div>`
+  // 看圖：主模型優先（主模型能看就自己看，這裡選的只在它不能看時用）或一律用這裡選的模型；沒選模型時兩種一樣，切換鍵變灰
+  const vr = k !== 'vision' ? '' : `<div class="seg vroute${cur ? '' : ' dis'}" title="沒選看圖模型時兩種一樣：都是主模型自己看">${[
+    ['native', '主模型優先', '主模型能看圖就自己看；不能看（或被服務商拒收）才交給這裡選的模型'],
+    ['aux', '一律用看圖模型', '不管主模型能不能看，圖都先交給這裡選的模型轉成文字，主模型只收文字'],
+  ].map(([v, t, h]) => `<b class="${(S.cfg.vision_route || 'native') === v ? 'on' : ''}" data-vroute="${v}" title="${h}">${t}</b>`).join('')}</div>`;
+  return `<div class="auxrow" data-f="aux:${k}"><div><b>${n}<i>${tag}</i></b><small>${d}</small><div class="now">${now}</div>${vr}</div>`
     + mpPairHtml('aux:' + k, cur, {
       filter: (x) => auxFits(k, x),
       blank: follow,
-      set: (v) => { if (v) S.cfg.aux[k] = v; else delete S.cfg.aux[k]; setDirty(true); },
+      set: (v) => {
+        if (v) S.cfg.aux[k] = v; else delete S.cfg.aux[k];
+        if (k === 'vision') { const sg = document.querySelector('.vroute'); if (sg) sg.classList.toggle('dis', !v); }
+        setDirty(true);
+      },
     })
     + '</div>';
 }
@@ -6926,6 +6936,12 @@ function renderAux(box) {
   <div class="card">${auxRowHtml(...fb)}<div class="auxnote">這一項不受上面的「全部」影響；預設不設，出錯就停下來告訴你。</div></div>`;
   const mpl = (S.plugins || []).find((x) => x.name === 'media');
   gen.forEach((k) => renderGenParams(k, String(((mpl && mpl.settings) || {})[`${k}_model`] || '')));
+  box.querySelectorAll('[data-vroute]').forEach((b) => (b.onclick = () => {
+    if (b.closest('.dis')) return;
+    S.cfg.vision_route = b.dataset.vroute;
+    box.querySelectorAll('[data-vroute]').forEach((x) => x.classList.toggle('on', x === b));
+    setDirty(true);
+  }));
   box.querySelectorAll('[data-subn]').forEach((inp) => {
     inp.onchange = () => {
       const pl = (S.plugins || []).find((x) => x.name === 'subagent'); if (!pl) return;
@@ -7973,6 +7989,7 @@ async function saveSettings(opt = {}) {
       workdir: S.cfg.workdir, allowed_dirs: S.cfg.allowed_dirs, terminal_shell: S.cfg.terminal_shell || 'auto', default_model: S.cfg.default_model || '',
       api_retries: S.cfg.api_retries, cmd_timeout: S.cfg.cmd_timeout, first_timeout: S.cfg.first_timeout, idle_timeout: S.cfg.idle_timeout,
       vendors: S.cfg.vendors.map(clean), models: ready, aux: S.cfg.aux, prompts: S.cfg.prompts, flow: S.cfg.flow, redact_secrets: S.cfg.redact_secrets !== false,
+      vision_route: S.cfg.vision_route === 'aux' ? 'aux' : 'native',
       keys: S.cfg.keys.map((k) => ({ pool: k.pool, label: k.label, orig_label: k.orig || '', key: k.key || '' })),
     });
     for (const k of S.cfg.keys) k.orig = k.label;   // 標籤改名已寫入，下次以新名稱對應

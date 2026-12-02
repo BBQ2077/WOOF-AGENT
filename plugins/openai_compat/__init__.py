@@ -243,7 +243,6 @@ def _merge_detail(details: list[dict], item: dict) -> None:
     details.append(dict(item))
 
 
-_DESC_CACHE: dict[str, str] = {}   # 圖片路徑 → 看圖模型的描述（同一張圖每一步不重看）
 
 
 def _has_image(messages: list[dict]) -> bool:
@@ -281,53 +280,8 @@ def _json_closed(text: str) -> bool:
     return started and depth == 0 and not in_str
 
 async def _describe_images(woof, messages: list[dict]) -> list[dict]:
-    """模型不能看圖時，用「輔助模型 → 看圖」把每張圖轉成文字；沒有可用的看圖模型就留路徑說明。
-    使用者貼的圖換成文字區塊；工具附的圖（vision_analyze）把描述接在工具結果後面。"""
-    from woof.agent.loop import complete, vision_chain
-    from woof.prompts import get as _prompt
-    chain = [m for m in vision_chain(None) if m.get("vision") is not False]
-    cache = _DESC_CACHE
-
-    async def desc_of(b: dict, who: str) -> str:
-        key = b.get("path") or b.get("sha") or str(id(b))
-        if key not in cache:
-            desc = ""
-            errs = []
-            for vm in chain[:3]:
-                try:
-                    desc = await complete(vm, _prompt("vision"), [{"role": "user", "content": [
-                        b, {"type": "text", "text": "詳細描述這張圖，包含所有看得到的文字。"}]}])
-                    break
-                except Exception as ex:  # 換下一個看圖模型
-                    errs.append(f"{vm.get('label', vm['id'])}：{str(ex)[:160]}")
-            if not desc and errs:
-                return f"[{who}附上一張圖片：{b.get('path', '')}，看圖模型都失敗：{'；'.join(errs)}]"
-            cache[key] = (f"[{who}附上一張圖片：{b.get('path', '')}。以下是看圖模型的描述]\n{desc}" if desc
-                          else f"[{who}附上一張圖片：{b.get('path', '')}，這個模型不能直接看圖，也沒有設定看圖輔助模型]")
-        if len(cache) > 200:
-            cache.pop(next(iter(cache)))
-        return cache[key]
-
-    out = []
-    for m in messages:
-        if m["role"] == "tool" and any(b.get("images") for b in m["content"]):
-            blocks = []
-            for b in m["content"]:
-                if b.get("type") == "tool_result" and b.get("images"):
-                    texts = [await desc_of(p, "工具") for p in b["images"]]
-                    b = {**{k: v for k, v in b.items() if k != "images"},
-                         "output": "\n".join([b.get("output") or ""] + texts)}
-                blocks.append(b)
-            out.append({**m, "content": blocks})
-            continue
-        if m["role"] != "user" or not any(b.get("type") == "image" for b in m["content"]):
-            out.append(m)
-            continue
-        blocks = []
-        for b in m["content"]:
-            blocks.append({"type": "text", "text": await desc_of(b, "使用者")} if b.get("type") == "image" else b)
-        out.append({**m, "content": blocks})
-    return out
+    from woof.agent.loop import describe_images
+    return await describe_images(messages)
 
 
 def _pool_down_text(pool) -> str:

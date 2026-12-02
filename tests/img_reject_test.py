@@ -101,5 +101,63 @@ class ImageRetry(unittest.TestCase):
         self.assertTrue(self.learn.call_args.kwargs["no_vision_why"].startswith("400："))
 
 
+class VisionRoute(unittest.TestCase):
+    """「模型用途 → 看圖」兩種用法：主模型優先（預設）／一律用看圖模型"""
+
+    def setUp(self):
+        from woof.agent import loop
+        from woof.loader import REG
+        self.loop, self.REG = loop, REG
+        spec = importlib.util.spec_from_file_location("vis_plugin_route", ROOT / "plugins" / "vision" / "__init__.py")
+        self.V = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.V)
+        self.main = {"id": "od:main", "label": "main", "provider": "openai_compat", "vision": True}
+        for p in (mock.patch.object(REG, "model_cfg", lambda mid: dict(self.main) if mid == "od:main" else None),
+                  mock.patch.object(self.V, "caps", types.SimpleNamespace(down=lambda *_: False), create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _cfg(self, **c):
+        p = mock.patch.object(self.REG, "config", c)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_route_values(self):
+        self._cfg()
+        self.assertEqual(self.loop.vision_route(), "native")
+        self._cfg(aux={"vision": "cc:ds"})
+        self.assertEqual(self.loop.vision_route(), "native")
+        self._cfg(aux={"vision": "cc:ds"}, vision_route="aux")
+        self.assertEqual(self.loop.vision_route(), "aux")
+        self._cfg(aux={}, vision_route="aux")   # 沒選看圖模型：一定是主模型自己看
+        self.assertEqual(self.loop.vision_route(), "native")
+
+    def test_main_model_sees_tool_images_even_with_vision_model_chosen(self):
+        self._cfg(aux={"vision": "cc:ds"})
+        self.assertEqual((self.V._native_model(None, self.main) or {}).get("id"), "od:main")
+        self._cfg(aux={"vision": "cc:ds"}, vision_route="aux")
+        self.assertIsNone(self.V._native_model(None, self.main))
+
+    def test_describe_images_turns_pasted_and_tool_images_into_text(self):
+        self.loop._DESC_CACHE.clear()
+        seen = []
+
+        async def complete(vm, system, msgs, *a, **k):
+            seen.append(vm["id"])
+            return "紅色圓形"
+
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "看"}, {"type": "image", "path": "a.png"}]},
+                {"role": "tool", "content": [{"type": "tool_result", "id": "t1", "output": "截圖",
+                                              "images": [{"type": "image", "path": "b.png"}]}]}]
+        self.assertTrue(self.loop.has_images(msgs))
+        with mock.patch.object(self.loop, "complete", complete), \
+                mock.patch.object(self.loop, "vision_chain", lambda _m: [{"id": "cc:ds", "vision": True}]):
+            out = asyncio.run(self.loop.describe_images(msgs))
+        self.assertFalse(self.loop.has_images(out))
+        self.assertEqual(seen, ["cc:ds", "cc:ds"])
+        self.assertIn("紅色圓形", out[0]["content"][1]["text"])
+        self.assertIn("紅色圓形", out[1]["content"][0]["output"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -469,8 +469,75 @@ def aux_model(task: str, fallback: dict | None) -> dict | None:
     return fallback or find_model(REG.config.get("default_model") or "")
 
 
+def vision_route() -> str:
+    """「模型用途 → 看圖」的用法。native（預設）＝主模型能看圖就自己看，不能看才交給看圖模型；
+    aux＝不管主模型能不能看，圖一律先交給看圖模型轉成文字。沒選看圖模型時一定是 native"""
+    if (REG.config.get("aux") or {}).get("vision") and REG.config.get("vision_route") == "aux":
+        return "aux"
+    return "native"
+
+
+def has_images(messages: list[dict]) -> bool:
+    return any(isinstance(b, dict) and (b.get("type") == "image" or b.get("images"))
+               for m in messages if m.get("role") in ("user", "tool") and isinstance(m.get("content"), list)
+               for b in m["content"])
+
+
+_DESC_CACHE: dict[str, str] = {}   # 圖片路徑 → 看圖模型的描述（同一張圖每一步不重看）
+
+
+async def describe_images(messages: list[dict]) -> list[dict]:
+    """圖交給看圖模型轉成文字（主模型不能看圖，或「模型用途 → 看圖」設成一律用看圖模型）；沒有可用的看圖模型就留路徑說明。
+    使用者貼的圖換成文字區塊；工具附的圖（vision_analyze）把描述接在工具結果後面。"""
+    from woof.prompts import get as _prompt
+    chain = [m for m in vision_chain(None) if m.get("vision") is not False]
+    cache = _DESC_CACHE
+
+    async def desc_of(b: dict, who: str) -> str:
+        key = b.get("path") or b.get("sha") or str(id(b))
+        if key not in cache:
+            desc = ""
+            errs = []
+            for vm in chain[:3]:
+                try:
+                    desc = await complete(vm, _prompt("vision"), [{"role": "user", "content": [
+                        b, {"type": "text", "text": "詳細描述這張圖，包含所有看得到的文字。"}]}])
+                    break
+                except Exception as ex:  # 換下一個看圖模型
+                    errs.append(f"{vm.get('label', vm['id'])}：{str(ex)[:160]}")
+            if not desc and errs:
+                return f"[{who}附上一張圖片：{b.get('path', '')}，看圖模型都失敗：{'；'.join(errs)}]"
+            cache[key] = (f"[{who}附上一張圖片：{b.get('path', '')}。以下是看圖模型的描述]\n{desc}" if desc
+                          else f"[{who}附上一張圖片：{b.get('path', '')}，這個模型不能直接看圖，也沒有設定看圖輔助模型]")
+        if len(cache) > 200:
+            cache.pop(next(iter(cache)))
+        return cache[key]
+
+    out = []
+    for m in messages:
+        if m["role"] == "tool" and any(b.get("images") for b in m["content"]):
+            blocks = []
+            for b in m["content"]:
+                if b.get("type") == "tool_result" and b.get("images"):
+                    texts = [await desc_of(p, "工具") for p in b["images"]]
+                    b = {**{k: v for k, v in b.items() if k != "images"},
+                         "output": "\n".join([b.get("output") or ""] + texts)}
+                blocks.append(b)
+            out.append({**m, "content": blocks})
+            continue
+        if m["role"] != "user" or not any(b.get("type") == "image" for b in m["content"]):
+            out.append(m)
+            continue
+        blocks = []
+        for b in m["content"]:
+            blocks.append({"type": "text", "text": await desc_of(b, "使用者")} if b.get("type") == "image" else b)
+        out.append({**m, "content": blocks})
+    return out
+
+
 def vision_chain(turn_model: dict | None) -> list[dict]:
-    """看圖用的模型：設了「模型用途 → 看圖」就只用它；沒設就用這個對話的模型（能看圖時）、主要模型。
+    """主模型不能看圖時（或設成一律用看圖模型時）用的看圖模型：設了「模型用途 → 看圖」就只用它；
+    沒設就用這個對話的模型（能看圖時）、主要模型。
     不會自己換別的模型。跳過不能看圖的（手動關掉或自動偵測到）、服務商暫停中的（caps.down）、不是 API 連線的。"""
     from woof import caps
 
@@ -1243,6 +1310,9 @@ async def run_model_loop(ctx: TurnContext) -> None:
         if moved:
             await ctx.emit({"type": "notice", "session_id": ctx.session_id,
                             "text": f"工具附的圖太多，較早的 {moved} 張這次起不再送給模型（檔案都還在，要看可以再開）"})
+        if vision_route() == "aux" and has_images(messages):
+            # 設成一律用看圖模型：貼的圖、工具附的圖都先轉成文字，主模型只收文字（同一張圖的描述有快取，每一步不重看）
+            messages = await describe_images(messages)
         specs = await tool_specs_for(ctx)
         # 壓縮沿用快取用：記下這一步實際送出的內容（只放記憶體）
         LAST_REQ[ctx.session_id] = {"system": system, "messages": messages, "specs": specs, "effort": ctx.effort,

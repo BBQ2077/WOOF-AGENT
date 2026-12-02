@@ -81,11 +81,12 @@ async def _load_url(url: str) -> Image.Image:
 
 
 def _native_model(woof, turn_model: dict | None) -> dict | None:
-    """這個回合的模型能不能自己看工具給的圖。「模型用途 → 看圖」有指定模型時照指定的另外看（明確指定優先）。"""
+    """這個回合的模型能不能自己看工具給的圖。能看就自己看；「模型用途 → 看圖」設成一律用看圖模型時才交給它。"""
     from woof import caps
+    from woof.agent.loop import vision_route
     from woof.loader import REG
 
-    if turn_model is None or (REG.config.get("aux") or {}).get("vision"):
+    if turn_model is None or vision_route() == "aux":
         return None
     cfg = REG.model_cfg(turn_model["id"]) or turn_model
     if not cfg.get("vision") or caps.down(cfg["id"]) or cfg.get("provider") not in ("openai_compat", "anthropic"):
@@ -343,7 +344,7 @@ def _norm_shots(raw, limit: int) -> list[dict]:
     return out
 
 
-_VIS_HINT = "\n看圖用「設定 → 模型用途 → 看圖」指定的模型，沒指定就用主要模型；要換請到那裡改"
+_VIS_HINT = "\n主模型不能看圖時用「設定 → 模型用途 → 看圖」指定的模型，沒指定就用主要模型；要換請到那裡改"
 
 
 def register(woof):
