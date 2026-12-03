@@ -6,7 +6,8 @@ config.toml 的模型欄位：
   base_url = "https://api.deepseek.com"
   key_pool = "deepseek"               keys.toml 裡的金鑰池名稱
   effort_style = "deepseek"           deepseek / openai / openrouter / nim / none；沒寫就依位址判斷（woof/caps.py）
-  沒寫 efforts 時預設有思考、預設強度「高」；沒寫 vision 時預設會看圖。
+  沒寫 efforts 時預設有思考、預設強度「高」，可選 OpenAI 相容 API 的全部檔位（關／最小／低／中／高／極高／最高），
+  模型不收的檔位撞到一次就記住、往下用最近一檔；沒寫 vision 時預設會看圖。
   端點回「不支援這個參數／不能看圖」就記住並改掉重送（data/model_caps.json）。
   echo_reasoning = "all" / "off"      思考內容回傳給 API 的範圍；沒寫＝只回傳這一回合（工具呼叫鏈）裡的思考，
                                       使用者開始新的一回合時，舊回合的思考就不送了。DeepSeek 自動用 "all"（它要求帶工具時每回合都回傳）
@@ -306,7 +307,8 @@ def _effort_kwargs(style: str, effort: str | None) -> dict:
             return {"extra_body": {"reasoning": {"enabled": False}}}
         return {"extra_body": {"reasoning": {"effort": effort}}}
     if style == "openai":
-        return {"reasoning_effort": "minimal" if effort == "off" else effort}
+        # 關＝none（OpenAI 相容 API 的寫法）；模型不收就照 caps.OFF_WIRE 換 minimal、off
+        return {"reasoning_effort": "none" if effort == "off" else effort}
     if style == "nim":
         # NVIDIA NIM Nemotron（Lightning、Omni、Laguna）：chat_template_kwargs.enable_thinking（實測 2026-11-11）
         return {"extra_body": {"chat_template_kwargs": {"enable_thinking": effort != "off"}}}
@@ -316,12 +318,12 @@ def _effort_kwargs(style: str, effort: str | None) -> dict:
 def _responses_reasoning(model: dict, effort: str | None) -> dict:
     """Responses API 的 reasoning 參數：思考強度 reasoning.effort 跟摘要 summary。
 
-    強度換算跟 Chat Completions 一樣（"off" 送 minimal），學到的拒收值兩邊共用；
+    強度換算跟 Chat Completions 一樣（"off" 送 none），學到的拒收值兩邊共用；
     summary 要 "auto" 才會回摘要，摘要就當畫面顯示的思考內容。
     """
     if not effort or model.get("effort_style", "none") == "none":
         return {}
-    v = caps.effort_value(model["id"], "minimal" if effort == "off" else effort)
+    v = caps.effort_value(model["id"], "none" if effort == "off" else effort)
     if v is None:
         return {}
     return {"reasoning": {"effort": v, "summary": "auto"}}
@@ -397,12 +399,20 @@ class OpenAICompat:
                             yield ev
                         return
                     wire = _wire_effort(model, effort)
-                    if wire and wire in caps.EFFORT_FALLBACK and caps.is_effort_reject(body):
-                        # 只是這個強度值不收：換相近的值重送
+                    if wire and caps.is_effort_value_reject(body, wire):
+                        # 只是這個強度值不收：記住，往下用最近一檔重送（關掉思考則換另一種寫法）
                         caps.learn_bad_effort(model["id"], wire)
-                        yield {"type": "notice", "text": f"{name} 不收思考強度「{wire}」，改用「{caps.effort_value(model['id'], wire) or '不送'}」並記住"}
-                        tried = 0
-                        continue
+                        nxt = _wire_effort(model, effort)
+                        if nxt:
+                            yield {"type": "notice", "text": f"{name} 不收思考強度「{wire}」，改用「{nxt}」並記住"}
+                            tried = 0
+                            continue
+                        if effort == "off":
+                            caps.learn_bad_effort(model["id"], "off")
+                            yield {"type": "notice", "text": f"{name} 的思考不能關，改用最低強度「low」並記住"}
+                            effort = "low"
+                            tried = 0
+                            continue
                     if effort == "off" and not wire and caps.is_effort_reject(body):
                         # 思考關不掉（端點說推理是強制的）：記住，改用最低強度重送，不是整個不送強度
                         caps.learn_bad_effort(model["id"], "off")

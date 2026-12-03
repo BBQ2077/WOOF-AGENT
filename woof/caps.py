@@ -1,7 +1,9 @@
 """模型能力的預設值與自動偵測。
 
 原則（照常見做法：先假設有，撞到再退）：
-  - 思考：OpenAI 相容的模型沒寫 efforts 時，一律當成支援思考，預設「高」。
+  - 思考：OpenAI 相容的模型沒寫 efforts 時，一律當成支援思考，預設「高」，檔位是 OpenAI 相容 API 的全部檔位
+    （關／最小／低／中／高／極高／最高），選哪一檔就原樣送哪一檔。被拒收的檔位記住，之後往下用最近一檔
+    （往下沒有才往上），介面選單也跟著標「下兼容到 X」。
     effort_style 沒寫時依位址判斷送法（OpenRouter／DeepSeek／NVIDIA NIM／其他一律 OpenAI 的 reasoning_effort）。
   - 看圖：沒寫 vision 時當成會看圖（自動）；手動寫 true／false 時照寫的，自動偵測不會蓋掉。
   - 撞到「不支援這個參數」或「不能看圖」的錯誤：記到 data/model_caps.json，下次就不送；
@@ -11,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 
@@ -20,7 +23,9 @@ FILE = DATA / "model_caps.json"
 _lock = threading.Lock()
 _cache: dict | None = None
 
-EFFORTS_STD = ["off", "low", "medium", "high"]
+# OpenAI 相容 API 的全部檔位（OpenAI 官方 reasoning_effort：none／minimal／low／medium／high／xhigh／max；
+# none 是「關」，介面叫 off）。沒寫 efforts 的模型一律列這組，模型不收的檔位撞到才記住往下降。
+EFFORTS_WIRE = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 EFFORTS_BY_STYLE = {
     "nim": ["off", "on"],
     "deepseek": ["off", "low", "high", "max"],
@@ -108,7 +113,13 @@ def apply(m: dict) -> dict:
             if "deepseek" in f"{m.get('id', '')} {m.get('model', '')}".lower() and m["effort_style"] != "deepseek":
                 m["efforts"] = list(EFFORTS_DEEPSEEK_PROXY)
             else:
-                m["efforts"] = list(EFFORTS_BY_STYLE.get(m["effort_style"], EFFORTS_STD))
+                m["efforts"] = list(EFFORTS_BY_STYLE.get(m["effort_style"], EFFORTS_WIRE))
+        bad = set(got.get("bad_effort") or [])
+        if m.get("efforts") and bad:
+            # 撞過拒收的檔位從清單拿掉，介面才會照實標「下兼容到 X」；關閉的各種寫法都被拒才算不能關
+            left = [e for e in m["efforts"] if e not in bad and not (e == "off" and "off" in bad)]
+            if left:
+                m["efforts"] = left
         if m.get("efforts") and m.get("default_effort") not in m["efforts"]:
             m["default_effort"] = "high" if "high" in m["efforts"] else ("on" if "on" in m["efforts"] else m["efforts"][-1])
         if m.get("efforts"):  # 設定檔寫 MAX / Max 也認：內部一律小寫，顯示才用中文標籤（前端 EFFORT_LABEL）
@@ -126,17 +137,32 @@ def apply(m: dict) -> dict:
     return m
 
 
-# 某個強度值被拒（例如 muse-ember 不收 reasoning_effort="none"）：換成相近的值，不是整個關掉思考
-# 「關掉思考」各家寫法不同：OpenAI 收 minimal，CommandCode 只收 off；被拒就照這條鏈換下一個值
-EFFORT_FALLBACK = {"none": "minimal", "minimal": "off", "off": "low", "xhigh": "high", "max": "high"}
+# 「關掉思考」各家寫法不同：OpenAI 新模型收 none，舊的收 minimal，CommandCode 只收 off；
+# 被拒就照順序換下一個寫法，三個都不收＝思考關不掉，改用最低強度（openai_compat 插件處理）
+OFF_WIRE = ("none", "minimal", "off")
+# 送出的檔位由低到高；某一檔被拒收就往下用最近一檔，往下都沒有才往上（同 woof/effort.py 的下兼容）
+WIRE_LADDER = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def effort_value(model_id: str, v: str | None) -> str | None:
-    """實際要送的強度值：跳過這個模型拒收過的值；沒得換就回 None（不送）。"""
+    """實際要送的強度值：跳過這個模型拒收過的值；沒得換就回 None（不送）。
+
+    v="none" 代表要關掉思考，依 OFF_WIRE 換寫法；其他檔位沿 WIRE_LADDER 下兼容。
+    """
+    if v is None:
+        return None
     bad = set(learned(model_id).get("bad_effort") or [])
-    while v in bad and v in EFFORT_FALLBACK:
-        v = EFFORT_FALLBACK[v]
-    return None if (v is None or v in bad) else v
+    if v == "none":
+        return next((w for w in OFF_WIRE if w not in bad), None)
+    if v not in bad:
+        return v
+    if v not in WIRE_LADDER:
+        return None
+    i = WIRE_LADDER.index(v)
+    below = [w for w in WIRE_LADDER[:i] if w not in bad]
+    if below:
+        return below[-1]
+    return next((w for w in WIRE_LADDER[i + 1:] if w not in bad), None)
 
 
 def learn_bad_effort(model_id: str, v: str) -> None:
@@ -179,3 +205,17 @@ def is_image_reject(text: str) -> bool:
 def is_effort_reject(text: str) -> bool:
     t = (text or "").lower()
     return any(p in t for p in UNSUPPORTED_PARAM) and any(w in t for w in EFFORT_WORDS)
+
+
+# 拒收的是「這個值」而不是整個參數：錯誤裡寫出了送的值，或寫明是值不對（例：OpenAI
+# "Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model"）
+VALUE_REJECT = ("unsupported value", "invalid value", "supported values", "must be one of", "input should be",
+                "invalid_reasoning_effort", "not a valid", "is not one of")
+
+
+def is_effort_value_reject(text: str, value: str) -> bool:
+    t = (text or "").lower()
+    if not any(w in t for w in EFFORT_WORDS):
+        return False
+    named = re.search(rf"(?<![a-z0-9_]){re.escape(value.lower())}(?![a-z0-9_])", t) is not None
+    return named or any(p in t for p in VALUE_REJECT)

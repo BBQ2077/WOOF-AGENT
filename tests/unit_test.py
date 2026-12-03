@@ -119,6 +119,149 @@ class Effort(unittest.TestCase):
         self.assertEqual(effort.resolve(["minimal", "max"], "xhigh"), "minimal")  # 往下只剩 minimal
 
 
+class EffortWire(unittest.TestCase):
+    """OpenAI 相容模型沒寫 efforts＝全部檔位原樣送；被拒收的檔位記住，往下用最近一檔（關掉思考換寫法）。"""
+
+    def setUp(self):
+        from woof import caps
+
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        p = unittest.mock.patch.object(caps, "FILE", d / "model_caps.json")
+        p.start()
+        self.addCleanup(p.stop)
+        caps._cache = None
+        self.addCleanup(lambda: setattr(caps, "_cache", None))
+        self.caps = caps
+
+    def test_unknown_model_gets_full_ladder(self):
+        m = self.caps.apply({"id": "od-luna", "provider": "openai_compat", "model": "gpt-6-luna",
+                             "base_url": "https://amr-link.open-design.ai/v1"})
+        self.assertEqual(m["efforts"], ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(m["default_effort"], "high")
+        self.assertEqual(effort.resolve(m["efforts"], "max"), "max")
+        self.assertEqual(effort.resolve(m["efforts"], "ultra"), "max")
+        # 有寫的照寫的；DeepSeek 代理、NIM 開關照原本的宣告
+        self.assertEqual(self.caps.apply({"id": "a", "provider": "openai_compat", "efforts": ["low", "high"]})["efforts"],
+                         ["low", "high"])
+        self.assertEqual(self.caps.apply({"id": "b", "provider": "openai_compat", "model": "deepseek-v4.1-flash",
+                                          "base_url": "https://opencode.ai/zen/v1"})["efforts"], ["low", "high", "max"])
+        self.assertEqual(self.caps.apply({"id": "c", "provider": "openai_compat",
+                                          "base_url": "https://integrate.api.nvidia.com/v1"})["efforts"], ["off", "on"])
+
+    def test_learned_rejects_shrink_menu(self):
+        self.caps.learn("m1", bad_effort=["max", "xhigh"])
+        m = self.caps.apply({"id": "m1", "provider": "openai_compat"})
+        self.assertNotIn("max", m["efforts"])
+        self.assertEqual(effort.resolve(m["efforts"], "max"), "high")
+        self.caps.learn("m2", bad_effort=["none"])                 # none 不收但 minimal／off 還能關
+        self.assertIn("off", self.caps.apply({"id": "m2", "provider": "openai_compat"})["efforts"])
+        self.caps.learn("m3", bad_effort=["none", "minimal", "off"])
+        m3 = self.caps.apply({"id": "m3", "provider": "openai_compat"})
+        self.assertNotIn("off", m3["efforts"])
+        self.assertEqual(effort.resolve(m3["efforts"], "off"), "low")
+
+    def test_effort_value_ladder(self):
+        v = self.caps.effort_value
+        self.assertEqual(v("x", "max"), "max")
+        self.caps.learn("x", bad_effort=["max"])
+        self.assertEqual(v("x", "max"), "xhigh")
+        self.caps.learn("x", bad_effort=["max", "xhigh"])
+        self.assertEqual(v("x", "max"), "high")
+        self.assertEqual(v("x", "medium"), "medium")
+        self.caps.learn("y", bad_effort=["minimal", "low"])
+        self.assertEqual(v("y", "minimal"), "medium")              # 往下沒有才往上
+        self.caps.learn("z", bad_effort=["none"])
+        self.assertEqual(v("z", "none"), "minimal")
+        self.caps.learn("z", bad_effort=["none", "minimal", "off"])
+        self.assertIsNone(v("z", "none"))
+
+    def test_value_reject_vs_param_reject(self):
+        r = self.caps.is_effort_value_reject
+        self.assertTrue(r("Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model.", "xhigh"))
+        self.assertFalse(r("Unrecognized request argument supplied: reasoning_effort", "max"))
+        self.assertFalse(r("max_tokens is too large for reasoning models", "max"))
+        self.assertFalse(r("Unsupported value: 'temperature'", "high"))
+
+    def _serve(self, reject):
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}")
+                self.server.seen.append(body.get("reasoning_effort", "<none sent>"))
+                msg = reject(body)
+                if msg:
+                    out = json.dumps({"error": {"message": msg, "type": "invalid_request_error"}}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for ch in ({"delta": {"content": "ok"}, "finish_reason": None}, {"delta": {}, "finish_reason": "stop"}):
+                    ev = {"id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{"index": 0, **ch}]}
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        srv.seen = []
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/v1", srv
+
+    def _stream(self, base, effort_want, mid):
+        from woof.keypool import KeyEntry, KeyPool
+
+        mod = ResponsesAPI._plugin()
+        model = self.caps.apply({"id": mid, "provider": "openai_compat", "model": "gpt-6-luna", "label": "LUNA",
+                                 "base_url": base, "effort_style": "openai", "vision": False})
+        pool = KeyPool("t", [KeyEntry("test-key", "t")])
+        prov = mod.OpenAICompat(types.SimpleNamespace(settings={}, keys=lambda *a: pool))
+
+        async def go():
+            return [ev async for ev in prov.stream(model, "sys", [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                                                   [], effort_want)]
+        return asyncio.run(go())
+
+    def test_rejected_level_steps_down_one_by_one(self):
+        def reject(b):
+            e = b.get("reasoning_effort")
+            return f"Unsupported value: 'reasoning_effort' does not support '{e}' with this model." if e in ("max", "xhigh") else ""
+        base, srv = self._serve(reject)
+        evs = self._stream(base, "max", "lv")
+        self.assertEqual(srv.seen, ["max", "xhigh", "high"])
+        self.assertEqual("".join(e.get("text", "") for e in evs if e["type"] == "text_delta"), "ok")
+        self.assertEqual(sorted(self.caps.learned("lv")["bad_effort"]), ["max", "xhigh"])
+        srv.seen.clear()
+        self._stream(base, "max", "lv")                              # 記住了：下次直接送 high
+        self.assertEqual(srv.seen, ["high"])
+
+    def test_off_sends_none_then_other_spellings(self):
+        def reject(b):
+            e = b.get("reasoning_effort")
+            return f"Unsupported value: 'reasoning_effort' does not support '{e}' with this model." if e == "none" else ""
+        base, srv = self._serve(reject)
+        self._stream(base, "off", "offm")
+        self.assertEqual(srv.seen, ["none", "minimal"])
+
+    def test_param_reject_stops_sending_effort(self):
+        def reject(b):
+            return "Unrecognized request argument supplied: reasoning_effort" if "reasoning_effort" in b else ""
+        base, srv = self._serve(reject)
+        self._stream(base, "max", "np")
+        self.assertEqual(srv.seen, ["max", "<none sent>"])
+        self.assertTrue(self.caps.learned("np").get("no_effort"))
+
+
 class Cron(unittest.TestCase):
     def test_next(self):
         base = datetime(2026, 11, 12, 9, 30).timestamp()
