@@ -74,7 +74,9 @@ class FakeModel:
     async def stream(self, model, system, messages, tools, effort):
         scope = self._scope(system)
         self.requests.append({"scope": scope, "system": system, "messages": messages, "tools": tools})
-        if not tools:  # 輔助呼叫（壓縮摘要）
+        last = messages[-1] if messages else {}
+        # 輔助呼叫：不帶工具的，或壓縮摘要（為了共用快取會帶主對話的工具，最後一則是壓縮指令）
+        if not tools or (last.get("meta") or {}).get("internal") == "compact_ask":
             yield {"type": "text_delta", "text": SUMMARY_TEXT}
             yield {"type": "usage", **self.usage}
             yield {"type": "message", "content": [{"type": "text", "text": SUMMARY_TEXT}]}
@@ -301,7 +303,7 @@ def c_compact(ctx: Ctx) -> None:
     summ = (ctx.session().get("engine_state") or {}).get("summary") or {}
     assert summ.get("text"), "沒有產生摘要"
     heads = [r for r in ctx.requests
-             if any("【上下文摘要】" in (b.get("text") or "") for m in r["messages"] for b in (m.get("content") or []))]
+             if any("【上下文摘要" in (b.get("text") or "") for m in r["messages"] for b in (m.get("content") or []))]
     assert heads, "模型收到的訊息裡沒有摘要開頭"
     assert any("KEYWORD-42" in (b.get("text") or "") for r in heads for m in r["messages"]
                for b in (m.get("content") or []) if b.get("type") == "text"), "摘要裡沒有關鍵字"
