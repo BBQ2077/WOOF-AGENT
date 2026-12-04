@@ -3595,7 +3595,7 @@ const I18N = {
 // Ctrl+Enter 一律排隊；有附圖時插話送不進去，改排隊；輸入框是空的就是停止。
 const BUSY_LABEL = { interrupt: '重新導向', steer: '插話', queue: '排隊' };
 const BUSY_SEND = { interrupt: '重新導向目前的執行', steer: '插話：送進目前回合', queue: '排隊訊息' };
-const BUSY_HINT = { interrupt: '停掉目前的回合，改送這一則', steer: '模型馬上停下這一步，帶著這則接著想；正在跑的工具先跑完，還沒開始的不跑', queue: '這一回合結束後自動送出' };
+const BUSY_HINT = { interrupt: '停掉目前的回合，改送這一則', steer: '模型馬上停下這一步，帶著這則接著想；正在跑的工具先跑完、在等的不等了，還沒開始的不跑', queue: '這一回合結束後自動送出' };
 // 預設排隊：執行中送訊息不要再「停掉再送」，也不要直接插進目前回合
 function busyMode() { const v = localStorage.getItem('woof.busy'); return ['queue', 'steer', 'interrupt'].includes(v) ? v : 'steer'; }
 function busyAction() { const m = busyMode(); return m === 'steer' && S.attach.length ? 'queue' : m; }

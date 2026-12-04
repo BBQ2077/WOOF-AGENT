@@ -3679,6 +3679,50 @@ class TerminalYieldsToSteer(unittest.TestCase):
         self.assertLess(dt, 8)
         self.assertIn("使用者插話", r["output"])
 
+    def test_process_wait_stops_on_steer(self):
+        import asyncio
+
+        import importlib.util
+
+        from woof.agent import loop as lp
+
+        spec = importlib.util.spec_from_file_location("term_plugin2", ROOT / "plugins" / "terminal" / "__init__.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tools = {}
+        mod.register(types.SimpleNamespace(settings={}, add_tool=lambda n, d, s, h, *a, **k: tools.__setitem__(n, h)))
+
+        class T:
+            session_id = "steer-wait"
+            cwd = str(ROOT)
+            call_id = "c"
+
+            async def output(self, s):
+                pass
+
+        async def main():
+            r = await tools["terminal"]({"command": "sleep 30", "background": True}, T())
+            tid = r["output"].split("id=")[1].split("，")[0]
+
+            async def later():
+                await asyncio.sleep(1.0)
+                lp.push_steer("steer-wait", [{"type": "text", "text": "不用等了"}])
+            asyncio.ensure_future(later())
+            t0 = time.monotonic()
+            w = await tools["process"]({"action": "wait", "task_id": tid, "timeout": 60}, T())
+            return w, time.monotonic() - t0, tid
+
+        try:
+            w, dt, tid = asyncio.run(main())
+        finally:
+            lp.pop_steer("steer-wait")
+            from woof import procs
+            for t in list(procs.TASKS.values()):
+                if t.session_id == "steer-wait":
+                    procs.stop_task(t.id)
+        self.assertLess(dt, 5)
+        self.assertIn("使用者插話", w["output"])
+
 
 class SubagentWriteMode(unittest.TestCase):
     """要寫檔的子代理不能拿到唯讀工具組；寫入子代理範圍不重疊就同時跑。"""

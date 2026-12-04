@@ -227,18 +227,25 @@ def register(woof):
             cmd = str(getattr(task, "command", "") or "")[:120]
             await ctx.output(f"等待 {task.id}（{cmd}）最多 {secs} 秒…\n")
             seen = len(procs.read_log(task))
-            done = False
-            for _ in range(secs):
-                done = await procs.wait_task(task, 1)
+            done = steered = False
+            turn = getattr(ctx, "turn", None)
+            sub = bool(turn is not None and (getattr(turn, "session", None) or {}).get("parent"))
+            for _ in range(secs * 4):
+                done = await procs.wait_task(task, 0.25)
                 log = procs.read_log(task)
                 if len(log) > seen:
                     await ctx.output(log[seen:][-4000:].replace("\r\n", "\n"))
                     seen = len(log)
                 if done:
                     break
+                # 使用者插話：不等了，任務照樣在背景跑，插話馬上送給模型
+                if not sub and _user_steered(ctx.session_id):
+                    steered = True
+                    break
             if done:
                 task.seen_end = True
-            state = f"已結束 exit={task.exit_code}" if done else f"{secs} 秒內尚未結束"
+            state = (f"已結束 exit={task.exit_code}" if done
+                     else "使用者插話，先停止等待（任務仍在背景執行）" if steered else f"{secs} 秒內尚未結束")
             return {"output": f"{state}\n{_tail(procs.read_log(task), 4000)}"}
         return {"output": f"不支援的 action：{action}", "is_error": True}
 

@@ -3127,7 +3127,7 @@ async def ws_endpoint(ws: WebSocket):
                     await broadcast({"type": "notice", "session_id": sid, "text": "已用你這則訊息回答剛才的提問"})
                     continue
                 switch_from = None
-                steer_note = "已插話：模型馬上停下這一步，帶著你這則接著想（正在跑的工具先跑完，還沒開始的不跑）"
+                steer_note = "已插話：模型馬上停下這一步，帶著你這則接著想（正在跑的工具先跑完、在等的不等了，還沒開始的不跑）"
                 async with TURN_LOCK:
                     from woof.agent import tasks as _tasks
 
