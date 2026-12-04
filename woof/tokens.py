@@ -189,6 +189,13 @@ def window_of(model_cfg: dict | None, session_id: str | None = None) -> int:
     from woof.loader import REG
 
     mw = int((model_cfg or {}).get("context_window") or 0)
+    if model_cfg and model_cfg.get("id"):
+        # 本機伺服器（llama.cpp、GGUFRun）實際開的上下文：比設定小就照實際的，不然壓縮來不及、伺服器直接拒收
+        from woof import caps
+
+        srv = int(caps.learned(model_cfg["id"]).get("srv_ctx") or 0)
+        if srv and (not mw or srv < mw):
+            mw = srv
     info = REG.plugins.get("context")
     try:
         cap = int((info.settings or {}).get("window") or 0) if info and info.enabled else 0

@@ -7,4 +7,4 @@ enabled = true
 [settings.max_tokens]
 type = "number"
 default = 32000
-label = "單次最大輸出 token"
+label = "單次最大輸出 token（模型沒填、服務商也沒回報上限時用）"

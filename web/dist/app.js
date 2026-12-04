@@ -3301,7 +3301,7 @@ function renderComposer() {
   renderSendState();
 }
 function renderAttach() {
-  const pics = S.attach.map((a, i) => `<div class="a"><img src="data:${a.media_type};base64,${a.data}"><span data-i="${i}">${ico('x')}</span></div>`).join('');
+  const pics = S.attach.map((a, i) => `<div class="a"><img src="data:${a.media_type};base64,${a.data}" title="點一下放大看"><span data-i="${i}">${ico('x')}</span></div>`).join('');
   const docs = (S.files || []).map((f, i) => {
     const label = f.paste ? `貼上內容 (${fmtBytes(f.bytes)})` : `附件：${f.name} (${fmtBytes(f.bytes)})`;
     const sub = f.paste ? f.path : f.up === 'busy' ? '上傳中…' : f.up === 'fail' ? `上傳失敗：${f.err || ''}` : '已存成檔案，模型需要時自己讀';
@@ -3312,7 +3312,8 @@ function renderAttach() {
 }
 $('#attach').onclick = (e) => {
   const x = e.target.closest('[data-i]'); if (x) { S.attach.splice(+x.dataset.i, 1); renderAttach(); return; }
-  const f = e.target.closest('[data-f]'); if (f) { S.files.splice(+f.dataset.f, 1); renderAttach(); }
+  const f = e.target.closest('[data-f]'); if (f) { S.files.splice(+f.dataset.f, 1); renderAttach(); return; }
+  const im = e.target.closest('img'); if (im) openViewer(im, [...$('#attach').querySelectorAll('img')].map((y) => y.src));
 };
 const FILE_MAX = 25 * 1024 * 1024;    // 圖片單檔上限；圖片是 base64 跟訊息一起走 WebSocket
 const DOC_MAX = 200 * 1024 * 1024;    // 其他檔案單檔上限；直接用 HTTP 存檔，不經 WebSocket
@@ -6044,7 +6045,7 @@ async function cronEdit(job, preset) {
 const SET_Q = {
   vendors: [
     ['vlist', '模型商與模型清單', '服務商 廠商 供應商 位址 base_url 金鑰池 連線方式 驗證 思考參數 顯示名稱 上下文 單價 看圖 思考強度 預設'],
-    ['vgal', '新增模型商', '範本 新增 加入 OpenRouter DeepSeek OpenAI 本機 Ollama'],
+    ['vgal', '新增模型商', '範本 新增 加入 OpenRouter DeepSeek OpenAI 本機 Ollama GGUFRun'],
   ],
   aux: [
     ['primary', '主要模型', '新對話 預設模型'],
@@ -7233,6 +7234,7 @@ const VENDOR_TEMPLATES = {
   'Xiaomi MiMo': { label: 'Xiaomi MiMo', provider: 'openai_compat', base_url: 'https://api.xiaomimimo.com/v1', key_pool: 'xiaomi' },
   'Z.AI / GLM': { label: 'Z.AI / GLM', provider: 'openai_compat', base_url: 'https://api.z.ai/api/paas/v4', key_pool: 'zai' },
   'Ollama 本機': { label: 'Ollama 本機', provider: 'openai_compat', base_url: 'http://127.0.0.1:11434/v1' },
+  'GGUFRun': { label: 'GGUFRun', provider: 'openai_compat', base_url: 'http://127.0.0.1:18435/v1' },
   'Agnes AI': { label: 'Agnes AI', provider: 'openai_compat', base_url: 'https://apihub.agnes-ai.com/v1', key_pool: 'agnes' },
 };
 function renderVendors(box) {
@@ -7251,14 +7253,17 @@ function renderVendors(box) {
       // 看圖：沒寫＝自動（先直接送，被拒才記住）；寫 true／false＝手動，蓋過自動偵測
       const visMode = m.vision === true ? 'on' : m.vision === false ? 'off' : 'auto';
       const visLearn = !!(st.learned && st.learned.no_vision);
+      const lrn = st.learned || {};
+      const echo = ['all', 'turn', 'off'].includes(m.echo_reasoning) ? m.echo_reasoning : m.echo_reasoning === true ? 'all' : m.echo_reasoning === false ? 'off' : '';
       return `<div class="mtr" data-mi="${mi}">
         <input data-mf="label" value="${esc(m.label || '')}" placeholder="顯示名稱">
         <input data-mf="model" value="${esc(m.model || '')}" placeholder="API 模型名稱" class="mono">
-        <input data-mf="context_window" value="${esc(m.context_window || '')}" placeholder="200000" class="mono">
-        <input data-mf="max_tokens" value="${esc(m.max_tokens || '')}" placeholder="預設" class="mono" title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝用模型商插件設定的預設值；填超過模型上限會被拒收">
+        <input data-mf="context_window" value="${esc(m.context_window || '')}" placeholder="${lrn.srv_ctx ? lrn.srv_ctx : '200000'}" class="mono" title="${lrn.srv_ctx ? `本機伺服器目前開的上下文：${Number(lrn.srv_ctx).toLocaleString()} token。這裡填得比它大時，算用量和壓縮都照伺服器的` : '上下文大小（token）'}">
+        <input data-mf="max_tokens" value="${esc(m.max_tokens || '')}" placeholder="${lrn.max_out === -1 ? '不限' : lrn.max_out ? lrn.max_out : '32000'}" class="mono" title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝照服務商 API 回報的上限（${lrn.max_out === -1 ? '目前：伺服器沒有上限，不送' : lrn.max_out ? '目前：' + Number(lrn.max_out).toLocaleString() : '目前沒有回報'}）；沒有回報就用模型商插件設定的預設值（32000）。填超過模型上限會被拒收">
         ${S.cfg.cost_on ? `<input data-mf="price" value="${esc((m.price || []).join(' / '))}" placeholder="—" class="mono" title="美元／每百萬 token：輸入 / 輸出 / 快取讀取，例如 3 / 15 / 0.3。快取沒填就照輸入價；留空＝不算錢">` : ''}
         <input data-mf="efforts" value="${esc(effs.join(', '))}" placeholder="${autoEff.length ? '自動 ' + autoEff.map((e) => EFFORT_LABEL[e] || e).join('/') : '沒有思考'}" title="${autoEff.length ? '留空＝自動偵測，目前偵測到：' + esc(autoEff.join(', ')) + '。要固定就填，例如 low, medium, high' : '沒偵測到思考強度；這個模型支援的話照 API 填，例如 low, medium, high'}" class="mono">
         <select data-mf="default_effort"><option value="">${effs.length ? '—' : '自動'}</option>${opt(effs, m.default_effort, EFFORT_LABEL)}</select>
+        <select data-mecho title="之前的思考要不要送回給模型。自動＝DeepSeek 每回合都送回（官方規定），其他只送回這一回合（你這則訊息之後的工具呼叫）。每回合：前面的內容跟伺服器快取一致，新回合不用重新預填，但思考一直佔上下文。不送回：一律不送">${[['', '自動'], ['all', '每回合'], ['turn', '這一回合'], ['off', '不送回']].map(([v, t]) => `<option value="${v}"${v === echo ? ' selected' : ''}>${t}</option>`).join('')}</select>
         <select data-mvis class="${visMode === 'auto' && visLearn ? 'vis-learned' : ''}" title="${visMode === 'auto' ? (visLearn ? '自動：之前被服務商拒收過圖片' + (st.learned.no_vision_why ? `（${st.learned.no_vision_why}）` : '') + '，現在改走看圖模型。判斷錯了就改成「能看」' : '自動：先直接把圖送給模型，被拒才記住、改走看圖模型') : visMode === 'on' ? '手動：一律直接送圖給這個模型，自動偵測不會蓋掉' : '手動：圖片一律先交給看圖模型轉成文字'}">${[['auto', visLearn ? '自動·不能' : '自動'], ['on', '能看'], ['off', '不能看']].map(([v, t]) => `<option value="${v}"${v === visMode ? ' selected' : ''}>${t}</option>`).join('')}</select>
         <span class="ib" data-mdel title="刪除模型">${ico('trash')}</span></div>`;
     }).join('');
@@ -7276,7 +7281,7 @@ function renderVendors(box) {
             <label>思考回傳</label><select data-vf="echo_reasoning" title="模型上一步的思考要不要跟著送回去">${opt(['', 'all', 'off'], v.echo_reasoning === true ? 'all' : v.echo_reasoning === false ? 'off' : (v.echo_reasoning || ''), { '': '自動：工具呼叫鏈內保留，新回合捨棄', all: '每回合都保留（DeepSeek 必須）', off: '都不回傳' })}</select>
             <label>API 介面</label><select data-vf="api_style" title="這個模型商走哪種 OpenAI API。沒設定＝自動：官方 OpenAI 的推理模型走 Responses，其他相容端點維持 Chat Completions。模型自己在設定檔寫了就以模型的為準">${opt(['', 'chat', 'responses'], v.api_style || '', { '': '自動（推理模型走 Responses）', chat: 'Chat Completions', responses: 'Responses API' })}</select>` : ''}
         </div>
-        <div class="mtable${S.cfg.cost_on ? ' priced' : ''}"><div class="mth"><span>顯示名稱</span><span>API 模型名稱</span><span>上下文</span><span title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝用模型商插件設定的預設值；填超過模型上限會被拒收">輸出上限</span>${S.cfg.cost_on ? '<span title="美元／每百萬 token：輸入 / 輸出 / 快取讀取">單價 $/M</span>' : ''}<span>思考強度</span><span>預設</span><span>看圖</span><span></span></div>
+        <div class="mtable${S.cfg.cost_on ? ' priced' : ''}"><div class="mth"><span>顯示名稱</span><span>API 模型名稱</span><span>上下文</span><span title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝用模型商插件設定的預設值；填超過模型上限會被拒收">輸出上限</span>${S.cfg.cost_on ? '<span title="美元／每百萬 token：輸入 / 輸出 / 快取讀取">單價 $/M</span>' : ''}<span>思考強度</span><span>預設</span><span title="之前的思考要不要送回給模型">思考送回</span><span>看圖</span><span></span></div>
           ${mrows || '<div class="mtempty">還沒有模型</div>'}</div>
         ${learnedNote(models.map(([m]) => m))}
         <div class="vfoot"><span class="btn" data-addmodel>${ico('plus')}手動加模型</span>${v.provider !== 'claude_cli' ? `<span class="btn" data-fetchmodels>${ico('download')}從 API 取得模型</span>` : ''}${(discOf(v) || {}).has_key ? `<span class="btn" data-refreshmodels>${ico('download')}重新檢索</span>` : ''}<span class="btn" data-probe>${ico('play')}測試連線</span><span class="grow"></span>${FIXED_VENDORS.has(v.id) ? (v.key_pool && S.cfg.keys.some((k) => k.pool === v.key_pool) ? `<span class="btn danger" data-delkey>${ico('trash')}刪除 API key</span>` : '') : `<span class="btn danger" data-delvendor>${ico('trash')}刪除模型商</span>`}</div>
@@ -7290,7 +7295,7 @@ const VENDOR_GROUPS = [
   ['聚合平台', ['OpenRouter', 'AI Gateway（Vercel）', 'Kilo Code', 'Router', 'Hugging Face', 'DeepInfra', 'Fireworks AI', 'NovitaAI', 'Nebius Token Factory', 'GMI Cloud', 'Actual', 'CommandCode']],
   ['模型原廠', ['DeepSeek', 'OpenAI', 'NVIDIA NIM', 'Agnes AI', 'Z.AI / GLM', 'Kimi / Moonshot（國際）', 'Alibaba（Qwen，DashScope 國際）', 'Alibaba Coding Plan', 'MiniMax', 'Xiaomi MiMo', 'StepFun', 'Upstage', 'Arcee AI']],
   ['雲端', ['Ollama Cloud']],
-  ['本機', ['LM Studio（本機）', 'Ollama 本機']],
+  ['本機', ['GGUFRun', 'LM Studio（本機）', 'Ollama 本機']],
 ];
 function vendorHost(u) { try { return new URL(u).host; } catch { return ''; } }
 function vendorGalleryBody() {
@@ -7604,6 +7609,7 @@ $('#setList').addEventListener('change', (e) => {
   }
   const tr = el.closest('.mtr');
   if (tr && el.dataset.mf === 'default_effort') { S.cfg.models[+tr.dataset.mi].default_effort = el.value || undefined; setDirty(true); return; }
+  if (tr && el.matches('[data-mecho]')) { const m = S.cfg.models[+tr.dataset.mi]; if (el.value) m.echo_reasoning = el.value; else delete m.echo_reasoning; setDirty(true); return; }
   if (tr && el.matches('[data-mvis]')) { const m = S.cfg.models[+tr.dataset.mi]; if (el.value === 'auto') delete m.vision; else m.vision = el.value === 'on'; setDirty(true); return; }
   if (tr && el.dataset.mf === 'efforts') renderSettings();
 });

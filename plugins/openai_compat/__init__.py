@@ -25,7 +25,7 @@ from woof.lazy import lazy_module
 # SDK 很大（約 25 MB、1 秒）：第一次真的呼叫模型時才載入，開程式比較快
 openai = lazy_module("openai")
 
-from woof import cachediag, caps
+from woof import cachediag, caps, limits, tokens
 from woof.keypool import reset_at as _reset_at
 from woof.agent.loop import load_image_b64, new_call_id, sdk_retries
 
@@ -39,6 +39,8 @@ def _echo_mode(model: dict) -> str:
         return "all"
     if v is False or v == "off" or caps.learned(model["id"]).get("no_echo"):
         return "off"
+    if v == "turn":
+        return "turn"
     if model.get("effort_style") == "deepseek" or "deepseek.com" in str(model.get("base_url") or ""):
         return "all"
     # 經別家轉接的 DeepSeek（OpenDesign、CommandCode 等）：官方規定帶工具時每一輪的思考都要回傳。
@@ -504,6 +506,12 @@ class OpenAICompat:
         async for ev in self._once_chat(key, model, system, messages, tools, effort):
             yield ev
 
+    async def _max_out(self, key: str, model: dict, system: str, messages: list[dict]) -> int | None:
+        """輸出上限：模型設定填的 → 服務商 API 回報的（本機伺服器沒上限就不送）→ 插件設定（預設 32000）。"""
+        await limits.refresh(model, None if key == "none" else key)
+        est = tokens.estimate_text(system) + tokens.estimate_messages(messages)
+        return limits.max_tokens_for(model, int(self.woof.settings.get("max_tokens") or 32000), est)
+
     async def _once_chat(self, key: str, model: dict, system: str, messages: list[dict], tools: list[dict], effort):
         client = openai.AsyncOpenAI(api_key=key, base_url=model.get("base_url"), timeout=600,
                                     max_retries=sdk_retries(model))
@@ -514,8 +522,10 @@ class OpenAICompat:
             "messages": chat,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "max_tokens": int(model.get("max_tokens") or self.woof.settings.get("max_tokens") or 32000),
         }
+        mt = await self._max_out(key, model, system, messages)
+        if mt:
+            kw["max_tokens"] = mt
         if tools:
             kw["tools"] = [{"type": "function", "function": {
                 "name": t["name"], "description": t["description"], "parameters": t["schema"]}} for t in tools]
@@ -643,8 +653,10 @@ class OpenAICompat:
             "input": _to_responses(messages, bool(model.get("vision")), echo),
             "stream": True,
             "store": False,
-            "max_output_tokens": int(model.get("max_tokens") or self.woof.settings.get("max_tokens") or 32000),
         }
+        mt = await self._max_out(key, model, system, messages)
+        if mt:
+            kw["max_output_tokens"] = mt
         if tools:
             kw["tools"] = [{"type": "function", "name": t["name"], "description": t["description"],
                             "parameters": t["schema"]} for t in tools]

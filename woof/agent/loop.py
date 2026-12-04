@@ -1488,6 +1488,12 @@ async def run_model_loop(ctx: TurnContext) -> None:
                 # 上下文超出模型上限：壓縮後重送這一步（最多兩次），不讓整個回合中斷
                 if is_overflow_error(e) and not text_buf["text"] and overflow_retry < 2:
                     overflow_retry += 1
+                    from woof import limits
+
+                    if limits.is_local(str(ctx.model_cfg.get("base_url") or "")):
+                        # 本機伺服器可能換了較小的上下文重開：先重查實際大小，壓縮才照新的算
+                        limits.forget_seen(ctx.model_cfg["id"])
+                        await limits.refresh(ctx.model_cfg, None)
                     await ctx.emit({"type": "notice", "session_id": ctx.session_id,
                                     "text": "上下文超出模型上限，先壓縮再重送這一步…"})
                     if await _compact_now(ctx, True, "上下文超出模型上限"):

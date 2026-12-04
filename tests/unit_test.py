@@ -4011,5 +4011,53 @@ class SteerDuringPlanning(unittest.TestCase):
         finally:
             loop.pop_steer("x_int")
 
+
+class OutputLimitFromApi(unittest.TestCase):
+    """輸出上限：模型設定 → 服務商 API 回報 → 插件預設；本機伺服器的上下文照實際開的。"""
+
+    def test_parse(self):
+        from woof import limits
+
+        self.assertEqual(limits.from_props({"default_generation_settings": {"n_ctx": 84224, "params": {"n_predict": -1}}}),
+                         {"srv_ctx": 84224, "max_out": -1})
+        self.assertEqual(limits.from_props({"default_generation_settings": {"n_ctx": 32768, "params": {"n_predict": 4096}}}),
+                         {"srv_ctx": 32768, "max_out": 4096})
+        self.assertEqual(limits.from_props({"error": "not found"}), {})
+        d = {"data": [{"id": "a", "limit": {"context": 200000, "output": 32000}},
+                      {"id": "b", "top_provider": {"context_length": 262144, "max_completion_tokens": 235929}},
+                      {"id": "c", "context_window": 1048576}]}
+        self.assertEqual(limits.from_models(d, "a"), {"max_out": 32000, "api_ctx": 200000})
+        self.assertEqual(limits.from_models(d, "b"), {"max_out": 235929, "api_ctx": 262144})
+        self.assertEqual(limits.from_models(d, "c"), {"api_ctx": 1048576})
+        self.assertTrue(limits.is_local("http://127.0.0.1:18435/v1"))
+        self.assertTrue(limits.is_local("http://192.168.1.5:8080/v1"))
+        self.assertFalse(limits.is_local("https://openrouter.ai/api/v1"))
+
+    def test_pick(self):
+        from woof import caps, limits, tokens
+
+        mid = "lim-test"
+        try:
+            caps.learn(mid, max_out=-1, srv_ctx=84224)
+            self.assertIsNone(limits.max_tokens_for({"id": mid}, 32000))           # 伺服器沒上限：不送
+            self.assertEqual(limits.max_tokens_for({"id": mid, "max_tokens": 9000}, 32000), 9000)   # 填了照填的
+            self.assertEqual(tokens.window_of({"id": mid, "context_window": 225000}), 84224)
+            self.assertEqual(tokens.window_of({"id": mid}), 84224)
+            caps.forget(mid)
+            self.assertEqual(limits.max_tokens_for({"id": mid}, 32000), 32000)     # 沒回報：插件預設
+            caps.learn(mid, max_out=235929, api_ctx=262144)
+            self.assertEqual(limits.max_tokens_for({"id": mid}, 32000), 235929)
+            self.assertEqual(limits.max_tokens_for({"id": mid}, 32000, 100000), 262144 - 100000 - 1024)
+        finally:
+            caps.forget(mid)
+
+    def test_echo_turn_explicit(self):
+        from plugins.openai_compat import _echo_mode
+
+        self.assertEqual(_echo_mode({"id": "x", "model": "deepseek-v4", "echo_reasoning": "turn"}), "turn")
+        self.assertEqual(_echo_mode({"id": "x", "model": "deepseek-v4"}), "all")
+        self.assertEqual(_echo_mode({"id": "x", "model": "qwen4"}), "turn")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
