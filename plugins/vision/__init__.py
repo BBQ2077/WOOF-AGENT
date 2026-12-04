@@ -520,6 +520,7 @@ def register(woof):
         raw = (args.get("path") or "").strip()
         if bool(url) == bool(raw):
             return {"output": "url 與 path 要給一個（只能一個）", "is_error": True}
+        from woof import retention
         from woof.config import DATA
 
         async def say(text: str) -> None:
@@ -555,6 +556,9 @@ def register(woof):
         lines = [f"（來源：{url or path}）{head}",
                  f"畫面：{len(times)} 格拼成一張，左上角是時間" + ("" if (sw, sh) == im.size else f"，縮成 {sw}×{sh}")]
         if url:
+            subs = sorted(p for p in path.parent.glob("sub.*") if p.suffix in (".vtt", ".srt"))
+            lines.append(f"影片檔：{path}" + (f"；字幕檔：{subs[0]}" if subs else "")
+                         + f"（放 {retention.VIDEO_DAYS} 天自動刪；要剪片、抽音訊等其他處理直接用這個檔，再看畫面用 path）")
             if args.get("times"):
                 lo, hi = min(times) - 5, max(times) + 5
             else:
@@ -666,7 +670,7 @@ def register(woof):
     woof.add_tool(
         "watch_video",
         "看影片（YouTube、B 站等網址，或本機影片檔）：在 start～end 之間平均抽 frames 格畫面，拼成一張標了時間的圖；"
-        "網址影片有字幕會附上同一段。聽不到聲音。先看整段，再縮小範圍或用 times 看細節。",
+        "網址影片有字幕會附上同一段，並給下載到本機的檔案路徑。聽不到聲音。先看整段，再縮小範圍或用 times 看細節。",
         {"type": "object", "properties": {
             "url": {"type": "string", "description": "影片網址（與 path 擇一）"},
             "path": {"type": "string", "description": "本機影片檔（與 url 擇一）"},

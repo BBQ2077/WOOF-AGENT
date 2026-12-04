@@ -206,6 +206,23 @@ class WatchLocal(unittest.TestCase):
         r = self.run_tool({"path": str(self.vid.with_suffix(".txt"))})
         self.assertIn("找不到檔案", r["output"])
 
+    def test_url_gives_local_path(self):
+        d = Path(tempfile.mkdtemp(prefix="woof_test_"))
+        vid = d / "video.mp4"
+        shutil.copyfile(self.vid, vid)
+        (d / "sub.zh.vtt").write_text("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n你好\n", "utf-8")
+
+        async def fetch(url, root, say):
+            return vid, {"title": "T"}
+        old, V.video.fetch = V.video.fetch, fetch
+        try:
+            r = self.run_tool({"url": "https://example.com/v", "frames": 2})
+        finally:
+            V.video.fetch = old
+        self.assertFalse(r.get("is_error"), r["output"])
+        self.assertIn(f"影片檔：{vid}；字幕檔：{d / 'sub.zh.vtt'}", r["output"])
+        self.assertIn("你好", r["output"])
+
 
 class _Srv:
     """本機 HTTP：ranged＝支援分段（drop＝前幾個分段請求送一半就斷線）；否則一律回整個檔案。
