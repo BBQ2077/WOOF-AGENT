@@ -7217,6 +7217,7 @@ function discAgo(ts) {
 function discTag(v) {
   const d = discOf(v); if (!d || !d.has_key) return '';
   if (d.error) return `<span class="tag t-ex" title="${esc(d.error)}">檢索失敗</span>`;
+  if (!d.at) return '<span class="tag t-off">未檢索</span>';
   return `<span class="tag t-off">已檢索 ${d.count} 個 · ${discAgo(d.at)}</span>`;
 }
 // 重新檢索：只更新清單，然後打開勾選視窗，勾了才加進設定
@@ -7227,7 +7228,9 @@ async function refreshDisc(v) {
   try { r = await api('POST', `/api/vendors/${encodeURIComponent(v.id)}/refresh`); }
   catch (e) { n.remove(); notify('error', `${v.label || v.id} 檢索失敗`, e.message); return; }
   n.remove();
-  if (!r.ok) { notify('error', `${v.label || v.id} 檢索失敗`, r.error || ''); return; }
+  // 卡片上的檢索標籤跟著這次結果更新（之前要重開設定頁才會變）
+  try { S.cfg.discovery = await api('GET', '/api/vendors/discovery'); renderSettings(); } catch {}
+  if (!r.ok) { notify(r.skipped ? 'warn' : 'error', `${v.label || v.id} ${r.skipped ? '沒有檢索' : '檢索失敗'}`, r.error || ''); return; }
   await openDiscovered(v);
 }
 async function openDiscovered(v) {

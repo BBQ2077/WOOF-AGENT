@@ -185,13 +185,24 @@ async def refresh(v: dict) -> dict:
         return {"ok": False, "skipped": True, "count": 0, "error": "沒有金鑰，略過檢索", "at": time.time()}
     try:
         items = await fetch(v)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        base = v.get("base_url") or ""
+        if not any(h in base for h in ("127.0.0.1", "localhost", "[::1]")):
+            return _fail(vid, e)
+        # 本機伺服器沒開（例如 WOOF 先開、GGUFRun 後開）：不算檢索失敗，快取照舊
+        return {"ok": False, "skipped": True, "count": 0, "error": f"本機伺服器沒開，連不上 {base}", "at": time.time()}
     except Exception as e:
-        old = read_cache(vid)
-        _write_cache(vid, {"at": time.time(), "count": old.get("count", 0), "items": old.get("items", []),
-                           "error": f"{type(e).__name__}: {e}"})
-        return {"ok": False, "skipped": False, "count": 0, "error": f"{type(e).__name__}: {e}", "at": time.time()}
+        return _fail(vid, e)
     _write_cache(vid, {"at": time.time(), "count": len(items), "items": items, "error": ""})
     return {"ok": True, "skipped": False, "count": len(items), "error": "", "at": time.time()}
+
+
+def _fail(vid: str, e: Exception) -> dict:
+    """檢索失敗：錯誤記進快取（模型商卡片顯示「檢索失敗」），上次抓到的清單留著。"""
+    old = read_cache(vid)
+    _write_cache(vid, {"at": time.time(), "count": old.get("count", 0), "items": old.get("items", []),
+                       "error": f"{type(e).__name__}: {e}"})
+    return {"ok": False, "skipped": False, "count": 0, "error": f"{type(e).__name__}: {e}", "at": time.time()}
 
 
 def pick(vendor_id: str, model_names: list[str]) -> tuple[int, int]:

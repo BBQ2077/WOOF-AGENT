@@ -3648,6 +3648,34 @@ class RmRule(unittest.TestCase):
             self.assertFalse(danger(c), c)
 
 
+class DiscoverLocalOff(unittest.TestCase):
+    """本機伺服器沒開：不算檢索失敗，快取照舊；雲端連不上照樣記錯誤。"""
+
+    def test_local_server_off_is_not_failure(self):
+        from woof import discover
+
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(discover, "CACHE", Path(d)):
+            discover._write_cache("loc", {"at": 1.0, "count": 1, "items": [{"model": "m"}], "error": ""})
+            r = asyncio.run(discover.refresh({"id": "loc", "provider": "openai_compat", "base_url": "http://127.0.0.1:9/v1"}))
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["skipped"])
+            c = discover.read_cache("loc")
+            self.assertEqual((c["error"], c["count"], c["at"]), ("", 1, 1.0))
+
+    def test_remote_connect_error_still_recorded(self):
+        import httpx
+
+        from woof import discover
+
+        async def boom(v):
+            raise httpx.ConnectError("down")
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(discover, "CACHE", Path(d)), \
+                unittest.mock.patch.object(discover, "fetch", boom), unittest.mock.patch.object(discover, "has_key", lambda v: True):
+            r = asyncio.run(discover.refresh({"id": "far", "provider": "openai_compat", "base_url": "https://example.invalid/v1"}))
+            self.assertFalse(r["skipped"])
+            self.assertIn("ConnectError", discover.read_cache("far")["error"])
+
+
 class TerminalYieldsToSteer(unittest.TestCase):
     def test_moves_to_background(self):
         import asyncio
