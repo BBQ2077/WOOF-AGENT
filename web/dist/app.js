@@ -57,8 +57,30 @@ function draftFlush() {
   t.text = input.value;
   draftPut(t.sid, input.value);
 }
-// 還沒送出的圖片、附件也跟著對話走：同一個分頁換對話時收起來，切回這個對話再放回去（只存在這次開著的畫面裡）
+// 還沒送出的圖片、附件也跟著對話走：同一個分頁換對話時收起來，切回這個對話再放回去。
+// 另外存一份在本機（IndexedDB，圖片可能很大放不進 localStorage），重開 WOOF 也還在；送出或刪掉就清掉
 const ATTS = new Map();
+const ATT_DB = new Promise((ok) => {
+  try {
+    const r = indexedDB.open('woof-attach', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('att');
+    r.onsuccess = () => ok(r.result); r.onerror = () => ok(null);
+  } catch { ok(null); }
+});
+async function attDb(mode, fn) {
+  const db = await ATT_DB; if (!db) return undefined;
+  return new Promise((ok) => {
+    try {
+      const tx = db.transaction('att', mode); const req = fn(tx.objectStore('att'));
+      tx.oncomplete = () => ok(req && req.result); tx.onerror = tx.onabort = () => ok(undefined);
+    } catch { ok(undefined); }
+  });
+}
+function attStore(k, attach, files) {
+  const keep = (files || []).filter((f) => f.path && f.up !== 'busy' && f.up !== 'fail');
+  if ((attach || []).length || keep.length) attDb('readwrite', (st) => st.put({ attach: attach || [], files: keep }, k));
+  else attDb('readwrite', (st) => st.delete(k));
+}
 function attPark(t) {
   const k = t.sid || '__new';
   if ((t.attach || []).length || (t.files || []).length) ATTS.set(k, { attach: t.attach, files: t.files }); else ATTS.delete(k);
@@ -67,6 +89,20 @@ function attLoad(t) {
   const k = t.sid || '__new';
   const a = ATTS.get(k); ATTS.delete(k);
   t.attach = a ? a.attach : []; t.files = a ? a.files : [];
+  if (!a) attRestore(t);
+}
+// 從本機放回來（重開 WOOF、或這次還沒在記憶體裡）：放回前分頁換了對話、或已經加了新的圖就不動
+async function attRestore(t) {
+  const k = t.sid || '__new';
+  const a = await attDb('readonly', (st) => st.get(k));
+  if (!a || (t.sid || '__new') !== k || (t.attach || []).length || (t.files || []).length) return;
+  t.attach = a.attach || []; t.files = a.files || [];
+  if (t === tab()) renderAttach();
+}
+// 對話已經刪掉的附件一起清掉
+async function attPrune(ids) {
+  const keys = await attDb('readonly', (st) => st.getAllKeys()) || [];
+  for (const k of keys) if (k !== '__new' && !ids.has(k)) attDb('readwrite', (st) => st.delete(k));
 }
 // page：插件頁面的分頁（例如五子棋），這種分頁沒有對話
 const tabNew = (sid, page) => ({ sid: sid || null, page: page || '', msgs: [], follow: true, attach: [], files: [], draft: {}, liveThink: null, top: 0, loaded: false, text: page ? '' : draftGet(sid) });
@@ -91,6 +127,7 @@ function restoreTabs() {
   // 對話已經刪掉的草稿一起清掉
   const stale = Object.keys(DRAFTS).filter((k) => k !== '__new' && !ids.has(k));
   if (stale.length && S.sessions.length) { stale.forEach((k) => delete DRAFTS[k]); try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(DRAFTS)); } catch {} }
+  if (S.sessions.length) attPrune(ids);
   const pages = new Set(uiPlugins().map((p) => p.ui.page));
   const tabs = arr.slice(0, TAB_MAX)
     .filter((sid) => !(typeof sid === 'string' && sid.startsWith('page:') && !pages.has(sid.slice(5))))
@@ -99,6 +136,7 @@ function restoreTabs() {
   S.tabs = tabs.length ? tabs : [tabNew(null)];
   const i = Number(localStorage.getItem('woof.tab'));
   S.tab = Number.isInteger(i) && i >= 0 && i < S.tabs.length ? i : 0;
+  if (!PANE2) S.tabs.forEach((t) => { if (!t.page) attRestore(t); });
 }
 // ── 並排兩個對話：右半邊是同一支畫面的 iframe（網址帶 ?pane=2&sid=…），
 //    它只顯示對話區，後端位址與 token 由母視窗帶過去（iframe 拿不到桌面版 preload）。
@@ -267,6 +305,7 @@ async function createSession(m) {
   const gateDefault = localStorage.getItem('woof.gate') || 'off';
   if (gateDefault !== 'off') { await api('POST', `/api/sessions/${s.id}/gate`, { mode: gateDefault }); S.gate[s.id] = gateDefault; }
   S.sessions = [s, ...S.sessions.filter((x) => x.id !== s.id)]; S.sid = s.id; S.msgs = []; localStorage.setItem('woof.sid', s.id);
+  attStore('__new', [], []); attStore(s.id, S.attach, S.files);   // 新對話建好：輸入框裡的圖改記在這個對話底下
   renderSessions(); renderTitle();
   return s;
 }
@@ -3253,10 +3292,17 @@ function autosize() {
   if (autoRaf) return;
   autoRaf = requestAnimationFrame(() => {
     autoRaf = 0;
+    renderSendState();
+    // 輸入框還沒顯示（啟動中、在設定頁、視窗還沒出來）量不到高度：先不算，顯示出來、寬度變了再算
+    if (!input.offsetParent || !input.clientWidth) return;
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, 120) + 'px';
-    renderSendState();
   });
+}
+{
+  let lastW = 0;
+  new ResizeObserver(() => { if (input.clientWidth !== lastW) { lastW = input.clientWidth; autosize(); } }).observe(input);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) autosize(); });
 }
 input.addEventListener('input', autosize);
 input.addEventListener('input', draftFlush);   // 每打一個字就存（視窗在背景時計時器會被拖慢，不用延遲存）
@@ -3308,6 +3354,8 @@ function renderAttach() {
     return `<div class="a f"><b>${esc(label)}</b><small>${esc(sub)}</small><span data-f="${i}">${ico('x')}</span></div>`;
   }).join('');
   $('#attach').innerHTML = pics + docs;
+  const t = tab();
+  if (t && !t.page && !PANE2) attStore(t.sid || '__new', S.attach, S.files);
   renderSendState();
 }
 $('#attach').onclick = (e) => {
@@ -3331,7 +3379,8 @@ async function uploadDoc(it, f) {
     Object.assign(it, { up: 'fail', err: String(e.message || e) });
     toast(`${f.name} 上傳失敗：${it.err}`);
   }
-  renderAttach();
+  if ((S.files || []).includes(it)) { renderAttach(); return; }
+  for (const [k, p] of ATTS) if ((p.files || []).includes(it)) attStore(k, p.attach, p.files);   // 上傳途中換了對話
 }
 // 還在上傳或上傳失敗的附件：不能送
 function filesNotReady() {
@@ -3349,8 +3398,8 @@ function addFiles(files) {
     if (f.size > max) { toast(`${f.name} 太大（${fmtBytes(f.size)}），單檔上限 ${fmtBytes(max)}`); continue; }
     if (isImg) {
       const r = new FileReader();
-      const into = S.attach;   // 讀完前換了對話：圖跟著原本那個對話
-      r.onload = () => { into.push({ media_type: f.type, data: String(r.result).split(',')[1] }); if (into === S.attach) renderAttach(); };
+      const into = S.attach, k0 = S.sid || '__new';   // 讀完前換了對話：圖跟著原本那個對話
+      r.onload = () => { into.push({ media_type: f.type, data: String(r.result).split(',')[1] }); if (into === S.attach) renderAttach(); else { const p = ATTS.get(k0); if (p) attStore(k0, p.attach, p.files); } };
       r.readAsDataURL(f);
       continue;
     }
@@ -3376,11 +3425,11 @@ input.addEventListener('paste', async (e) => {
   const txt = (e.clipboardData || {}).getData ? e.clipboardData.getData('text/plain') : '';
   if (txt.length < PASTE_TO_FILE) return;
   e.preventDefault();
-  const into = S.files;   // 存檔途中換了對話：跟著原本那個對話
+  const into = S.files, k0 = S.sid || '__new';   // 存檔途中換了對話：跟著原本那個對話
   try {
     const r = await api('POST', '/api/paste', { text: txt });
     into.push({ path: r.path, name: r.name, bytes: r.bytes, paste: true });
-    if (into === S.files) renderAttach();
+    if (into === S.files) renderAttach(); else { const p = ATTS.get(k0); if (p) attStore(k0, p.attach, p.files); }
     notify('ok', `貼上內容存成檔案（${fmtBytes(r.bytes)}）`, '送出後模型需要時會用 read_file 讀');
   } catch (err) { input.value += txt; toast('存檔失敗，改成直接貼進輸入框：' + err.message); }
 });
@@ -4780,10 +4829,15 @@ function renderKeys(fetchUsage) {
   if (qShown('keys_tool')) html += tools.length ? tools.map((pool) => `<div class="qcard"><div class="qtop">${avatar(TOOL_POOL_LABEL[pool] || pool)}<div class="qhd"><b>${esc(TOOL_POOL_LABEL[pool] || pool)}</b><small>${esc(TOOL_POOL_DESC[pool] || '金鑰池 ' + pool)} · ${all[pool].length} 把</small></div></div>`
     + `<div class="qbody">${keyRows(all[pool])}</div></div>`).join('') : '<div class="qempty">沒有工具類的 key</div>';
   html += '<p class="foot">同一池的 key 用完一把才換下一把。重置日：商家有提供的以商家為準，其餘依 config 的 billing_day（沒設就不顯示）。</p>';
+  // 重畫時先放回上一次的內容、捲回原位：之前先換成「讀取中…」，內容一下變短，捲動位置就被推走（看起來像跳到中段）
+  const keep = Object.fromEntries(['usageBox', 'budgetBox', 'quotaBox'].map((id) => [id, ($('#' + id, pane) || {}).innerHTML]));
+  const top = pane.scrollTop;
   pane.innerHTML = (qShown('usage') ? usageCardHtml() : '<div id="budgetBox"></div>')
     + '<div class="sec">剩餘額度 <span class="ib" data-quota-refresh title="重新查詢">' + ico('refresh') + '</span>'
     + '<span class="ib" data-quota-cfg title="選擇要顯示哪些卡片">' + ico('more') + '</span></div>'
     + (S.quotaCfgOpen ? quotaCfgHtml() : '') + '<div id="quotaBox">讀取中…</div>' + html;
+  for (const [id, h] of Object.entries(keep)) { const el = $('#' + id, pane); if (el && h) el.innerHTML = h; }
+  pane.scrollTop = top;
   loadUsage();
   loadQuota();
 }
@@ -5641,6 +5695,7 @@ $('#plugView').addEventListener('drop', (e) => {
 function showView(v) {
   if (v !== 'set' && S.dirty) flushSave();
   $('#chatView').style.display = v === 'chat' ? 'flex' : 'none';
+  if (v === 'chat') autosize();
   $('#plugView').classList.toggle('on', v === 'plug');
   $('#cronView').classList.toggle('on', v === 'cron');
   $('#setView').classList.toggle('on', v === 'set');
@@ -7200,6 +7255,7 @@ function vendorStatus(v) {
   if (v.provider === 'claude_cli') return '<span class="tag t-off">本機 CLI</span>';
   if (!v.key_pool) return '<span class="tag t-off">不用 key</span>';
   const n = S.cfg.keys.filter((k) => k.pool === v.key_pool).length;
+  if (!n && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/i.test(v.base_url || '')) return '<span class="tag t-off">本機，不用 key</span>';
   // 沒 key 只顯示「未設定」中性標籤，不用紅字
   return n ? `<span class="tag t-ok">${n} 把 key</span>` : '<span class="tag t-off">未設定 key</span>';
 }
@@ -7262,8 +7318,8 @@ function renderVendors(box) {
         <input data-mf="max_tokens" value="${esc(m.max_tokens || '')}" placeholder="${lrn.max_out === -1 ? '不限' : lrn.max_out ? lrn.max_out : '32000'}" class="mono" title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝照服務商 API 回報的上限（${lrn.max_out === -1 ? '目前：伺服器沒有上限，不送' : lrn.max_out ? '目前：' + Number(lrn.max_out).toLocaleString() : '目前沒有回報'}）；沒有回報就用模型商插件設定的預設值（32000）。填超過模型上限會被拒收">
         ${S.cfg.cost_on ? `<input data-mf="price" value="${esc((m.price || []).join(' / '))}" placeholder="—" class="mono" title="美元／每百萬 token：輸入 / 輸出 / 快取讀取，例如 3 / 15 / 0.3。快取沒填就照輸入價；留空＝不算錢">` : ''}
         <input data-mf="efforts" value="${esc(effs.join(', '))}" placeholder="${autoEff.length ? '自動 ' + autoEff.map((e) => EFFORT_LABEL[e] || e).join('/') : '沒有思考'}" title="${autoEff.length ? '留空＝自動偵測，目前偵測到：' + esc(autoEff.join(', ')) + '。要固定就填，例如 low, medium, high' : '沒偵測到思考強度；這個模型支援的話照 API 填，例如 low, medium, high'}" class="mono">
-        <select data-mf="default_effort"><option value="">${effs.length ? '—' : '自動'}</option>${opt(effs, m.default_effort, EFFORT_LABEL)}</select>
-        <select data-mecho title="之前的思考要不要送回給模型。自動＝DeepSeek 每回合都送回（官方規定），其他只送回這一回合（你這則訊息之後的工具呼叫）。每回合：前面的內容跟伺服器快取一致，新回合不用重新預填，但思考一直佔上下文。不送回：一律不送">${[['', '自動'], ['all', '每回合'], ['turn', '這一回合'], ['off', '不送回']].map(([v, t]) => `<option value="${v}"${v === echo ? ' selected' : ''}>${t}</option>`).join('')}</select>
+        <select data-mf="default_effort" title="新對話用這個模型時的思考強度。自動＝有「高」就用高，沒有就用最高一檔；沒有思考的模型不送"><option value="">自動</option>${opt(effs.length ? effs : autoEff, m.default_effort, EFFORT_LABEL)}</select>
+        <select data-mecho title="之前的思考要不要回傳給模型，只改這個模型。照模型商＝用上面模型商的「思考回傳」。每回合：前面的內容跟伺服器快取一致，新回合不用重新預填，但思考一直佔上下文。這一回合：只回傳你這則訊息之後的工具呼叫裡的思考。不回傳：一律不送">${[['', '照模型商'], ['all', '每回合'], ['turn', '這一回合'], ['off', '不回傳']].map(([v, t]) => `<option value="${v}"${v === echo ? ' selected' : ''}>${t}</option>`).join('')}</select>
         <select data-mvis class="${visMode === 'auto' && visLearn ? 'vis-learned' : ''}" title="${visMode === 'auto' ? (visLearn ? '自動：之前被服務商拒收過圖片' + (st.learned.no_vision_why ? `（${st.learned.no_vision_why}）` : '') + '，現在改走看圖模型。判斷錯了就改成「能看」' : '自動：先直接把圖送給模型，被拒才記住、改走看圖模型') : visMode === 'on' ? '手動：一律直接送圖給這個模型，自動偵測不會蓋掉' : '手動：圖片一律先交給看圖模型轉成文字'}">${[['auto', visLearn ? '自動·不能' : '自動'], ['on', '能看'], ['off', '不能看']].map(([v, t]) => `<option value="${v}"${v === visMode ? ' selected' : ''}>${t}</option>`).join('')}</select>
         <span class="ib" data-mdel title="刪除模型">${ico('trash')}</span></div>`;
     }).join('');
@@ -7278,10 +7334,10 @@ function renderVendors(box) {
           ${isOA ? `<label>API 位址</label><input data-vf="base_url" value="${esc(v.base_url || '')}" placeholder="https://…/v1" class="mono">` : ''}
           ${v.provider !== 'claude_cli' ? `<label>金鑰池</label><select data-vf="key_pool"><option value="">（不用 key）</option>${opt(pools, v.key_pool)}<option value="__new">＋ 新的金鑰池…</option></select>` : ''}
           ${isOA ? `<label>思考參數</label><select data-vf="effort_style">${opt(['', 'openai', 'openrouter', 'deepseek', 'nim', 'none'], v.effort_style || '', { '': '自動（依位址判斷）', openai: 'OpenAI reasoning_effort', openrouter: 'OpenRouter reasoning', deepseek: 'DeepSeek thinking', nim: 'NVIDIA enable_thinking', none: '不送' })}</select>
-            <label>思考回傳</label><select data-vf="echo_reasoning" title="模型上一步的思考要不要跟著送回去">${opt(['', 'all', 'off'], v.echo_reasoning === true ? 'all' : v.echo_reasoning === false ? 'off' : (v.echo_reasoning || ''), { '': '自動：工具呼叫鏈內保留，新回合捨棄', all: '每回合都保留（DeepSeek 必須）', off: '都不回傳' })}</select>
+            <label>思考回傳</label><select data-vf="echo_reasoning" title="模型上一步的思考要不要跟著送回去">${opt(['', 'all', 'turn', 'off'], v.echo_reasoning === true ? 'all' : v.echo_reasoning === false ? 'off' : (v.echo_reasoning || ''), { '': '自動：DeepSeek 每回合，其他只回傳這一回合', all: '每回合都回傳（新回合不用重新預填）', turn: '只回傳這一回合（工具呼叫裡的）', off: '都不回傳' })}</select>
             <label>API 介面</label><select data-vf="api_style" title="這個模型商走哪種 OpenAI API。沒設定＝自動：官方 OpenAI 的推理模型走 Responses，其他相容端點維持 Chat Completions。模型自己在設定檔寫了就以模型的為準">${opt(['', 'chat', 'responses'], v.api_style || '', { '': '自動（推理模型走 Responses）', chat: 'Chat Completions', responses: 'Responses API' })}</select>` : ''}
         </div>
-        <div class="mtable${S.cfg.cost_on ? ' priced' : ''}"><div class="mth"><span>顯示名稱</span><span>API 模型名稱</span><span>上下文</span><span title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝用模型商插件設定的預設值；填超過模型上限會被拒收">輸出上限</span>${S.cfg.cost_on ? '<span title="美元／每百萬 token：輸入 / 輸出 / 快取讀取">單價 $/M</span>' : ''}<span>思考強度</span><span>預設</span><span title="之前的思考要不要送回給模型">思考送回</span><span>看圖</span><span></span></div>
+        <div class="mtable${S.cfg.cost_on ? ' priced' : ''}"><div class="mth"><span>顯示名稱</span><span>API 模型名稱</span><span>上下文</span><span title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝用模型商插件設定的預設值；填超過模型上限會被拒收">輸出上限</span>${S.cfg.cost_on ? '<span title="美元／每百萬 token：輸入 / 輸出 / 快取讀取">單價 $/M</span>' : ''}<span>思考強度</span><span>預設</span><span title="之前的思考要不要回傳給模型；照模型商＝用模型商的設定">思考回傳</span><span>看圖</span><span></span></div>
           ${mrows || '<div class="mtempty">還沒有模型</div>'}</div>
         ${learnedNote(models.map(([m]) => m))}
         <div class="vfoot"><span class="btn" data-addmodel>${ico('plus')}手動加模型</span>${v.provider !== 'claude_cli' ? `<span class="btn" data-fetchmodels>${ico('download')}從 API 取得模型</span>` : ''}${(discOf(v) || {}).has_key ? `<span class="btn" data-refreshmodels>${ico('download')}重新檢索</span>` : ''}<span class="btn" data-probe>${ico('play')}測試連線</span><span class="grow"></span>${FIXED_VENDORS.has(v.id) ? (v.key_pool && S.cfg.keys.some((k) => k.pool === v.key_pool) ? `<span class="btn danger" data-delkey>${ico('trash')}刪除 API key</span>` : '') : `<span class="btn danger" data-delvendor>${ico('trash')}刪除模型商</span>`}</div>
@@ -7629,7 +7685,8 @@ function renderKeyEditor(box) {
     return `<div class="kcard"><div class="ktop">${avatar(llm.has(pool) ? usedBy(pool)[0] || pool : TOOL_POOL_LABEL[pool] || pool)}<div class="khd"><b class="mono">${esc(pool)}</b><small>${esc(who)}</small></div>
       <span class="btn sm" data-addkey="${esc(pool)}">${ico('plus')}加一把</span></div><div class="kbody">${rows || '<div class="qempty">還沒有 key</div>'}</div></div>`;
   };
-  const a = pools.filter((p) => llm.has(p)), b = pools.filter((p) => !llm.has(p));
+  // 模型商的金鑰池照模型商順序排：key 刪光了卡片也留在原位（還能按「加一把」），刪掉模型商才消失
+  const a = [...new Set(S.cfg.vendors.map((v) => v.key_pool).filter(Boolean))], b = pools.filter((p) => !llm.has(p));
   box.innerHTML = `<div class="ksafe" data-f="kSafe"><div><b>金鑰保護</b><small>${S.cfg.keys_encrypted ? 'keys.toml 裡的 key 用這台電腦的 Windows 帳號加密，檔案被複製走也解不開；換電腦要重新貼 key。' : '這台電腦不支援加密，keys.toml 是明文，不要分享這個檔案。'}畫面上只顯示前 6 碼和後 4 碼。</small></div>
       <label class="ktog"><input type="checkbox" data-redact ${S.cfg.redact_secrets !== false ? 'checked' : ''}><span>工具輸出遮罩金鑰</span><small>終端、讀檔、網頁內容裡出現 key 時，換成「前 6 碼…後 4 碼」再給模型看、存進對話</small></label></div>
     <div data-f="kList"><h3 class="sh">模型商金鑰</h3>${a.map(block).join('') || '<div class="blank">沒有模型商使用金鑰池</div>'}
