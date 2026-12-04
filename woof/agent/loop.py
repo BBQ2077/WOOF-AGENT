@@ -740,7 +740,6 @@ SAFE_TOOLS = {"read_file", "search_files", "list_tree", "web_search", "web_extra
               # 工具延遲載入的橋接：tool_call 拆開後每一筆照常確認
               "tool_search", "tool_describe", "tool_call"}
 _approvals: dict[str, dict] = {}
-_allow_all: set[str] = set()
 
 
 def pending_approvals() -> list[dict]:
@@ -755,8 +754,23 @@ def resolve_approval(call_id: str, decision: str) -> bool:
     return True
 
 
+def allowed_all(session: dict) -> bool:
+    """「這個對話都允許」記在對話裡，重開 WOOF 照樣有效；只認按下時的權限模式，換過模式就不算。"""
+    return (session.get("engine_state") or {}).get("allow_all") == (session.get("perm") or "auto")
+
+
+def set_allow_all(session_id: str) -> dict | None:
+    s = store.get_session(session_id) or {}
+    es = dict(s.get("engine_state") or {})
+    es["allow_all"] = s.get("perm") or "auto"
+    return store.update_session(session_id, engine_state=es)
+
+
 def reset_allow_all(session_id: str) -> None:
-    _allow_all.discard(session_id)
+    s = store.get_session(session_id) or {}
+    es = dict(s.get("engine_state") or {})
+    if es.pop("allow_all", None) is not None:
+        store.update_session(session_id, engine_state=es)
 
 
 async def _auto_review(name: str, args: dict, ctx: TurnContext) -> str:
@@ -804,7 +818,7 @@ async def _approved(call: dict, ctx: TurnContext) -> tuple[bool, str]:
     if r["decision"] == "deny":
         return False, _P("perm_denied", reason=r["reason"])
     # 「這個對話都允許」＝使用者對這個對話整個放行，危險指令也算（絕對禁止、黑名單在上面已經擋掉，不受影響）
-    if r["decision"] == "auto" or sid in _allow_all:
+    if r["decision"] == "auto" or allowed_all(st):
         return True, ""
     if not headless and not r["reason"].startswith("危險指令"):
         verdict = await _auto_review(name, call.get("args") or {}, ctx)
@@ -822,8 +836,18 @@ async def _approved(call: dict, ctx: TurnContext) -> tuple[bool, str]:
         _approvals.pop(cid, None)
         await ctx.emit({"type": "approval_done", "session_id": sid, "id": cid})
     if decision == "always":
-        _allow_all.add(sid)
+        s2 = set_allow_all(sid)
+        if s2:
+            await ctx.emit({"type": "session_updated", "session": s2})
     return decision in ("allow", "always"), "使用者拒絕執行這個工具。"
+
+
+async def _steer_skip(call: dict, ctx: TurnContext) -> dict:
+    """使用者插話後還沒開始的工具：不執行，告訴模型原因。"""
+    output = _P("steer_skip", name=call["name"])
+    await ctx.emit({"type": "tool_end", "session_id": ctx.session_id, "id": call["id"], "name": call["name"],
+                    "output": output, "is_error": True, "ms": 0})
+    return {"type": "tool_result", "id": call["id"], "name": call["name"], "output": output, "is_error": True}
 
 
 async def _run_tool(call: dict, ctx: TurnContext) -> dict:
@@ -950,6 +974,34 @@ def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) ->
     with _steer_lock:
         _steer.setdefault(session_id, []).append({"blocks": blocks, "meta": meta})
         _save_steer()
+    if not (meta or {}).get("internal"):
+        _cut_now(session_id)
+
+
+# 正在等模型回應的步驟：session_id →｛task, cut｝。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），
+# 不等它寫完；HTTP 連線跟著關掉，伺服器那邊也停下。內部通知不收，照樣等這一步寫完
+_CUT: dict[str, dict] = {}
+
+
+def _cut_now(session_id: str) -> None:
+    it = _CUT.get(session_id)
+    if not it:
+        return
+
+    def go() -> None:
+        if _CUT.get(session_id) is it and not it["cut"]:
+            it["cut"] = True
+            it["task"].cancel()
+
+    loop = it["task"].get_loop()
+    try:
+        here = asyncio.get_running_loop()
+    except RuntimeError:
+        here = None
+    if here is loop:
+        go()
+    else:
+        loop.call_soon_threadsafe(go)
 
 
 def requeue_steer(session_id: str, items: list[dict]) -> None:
@@ -1338,6 +1390,9 @@ async def run_model_loop(ctx: TurnContext) -> None:
         got = False   # 收到過模型的資料了沒（服務商自己的提示不算）
         sdk_tok = SDK_RETRIES.set(0)
         cut = False
+        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False}
+        if _user_steer_waiting(ctx.session_id):
+            _cut_now(ctx.session_id)
         try:
             # 卡住偵測：開始回應前等 first_s 秒，之後每收到一筆資料就重新算 idle_s 秒；逾時丟 StallTimeout 走下面的重試
             async with asyncio.timeout(first_s or None) as tmo:
@@ -1385,74 +1440,77 @@ async def run_model_loop(ctx: TurnContext) -> None:
                         await ctx.emit({"type": "notice", "session_id": ctx.session_id, "text": ev.get("text", "")})
                     elif t == "message":
                         final = ev
-                    # 模型正在出字時使用者插話：馬上收掉這一步，已出的字留著，插話立刻交給模型（不等整段寫完）
-                    if t in ("text_delta", "thinking_delta") and _user_steer_waiting(ctx.session_id):
-                        cut = True
-                        break
-                if cut:
-                    try:
-                        await gen.aclose()
-                    except Exception:
-                        pass
         except asyncio.CancelledError:
-            if text_buf["thinking"]:
-                partial.append({"type": "thinking", "text": text_buf["thinking"]})
-            if text_buf["text"]:
-                partial.append({"type": "text", "text": text_buf["text"] + "\n\n（已停止）"})
-            if partial:
-                m = store.add_message(ctx.session_id, "assistant", partial, {"model": ctx.model_cfg["id"], "stopped": True})
-                await ctx.emit({"type": "message", "session_id": ctx.session_id, "message": m})
-            raise
+            # 使用者插話：只收掉這一步（不是停止），已出的字留著，下面把插話交給模型接著想
+            if not (cut_it["cut"] and asyncio.current_task().uncancel() == 0):
+                if text_buf["thinking"]:
+                    partial.append({"type": "thinking", "text": text_buf["thinking"]})
+                if text_buf["text"]:
+                    partial.append({"type": "text", "text": text_buf["text"] + "\n\n（已停止）"})
+                if partial:
+                    m = store.add_message(ctx.session_id, "assistant", partial, {"model": ctx.model_cfg["id"], "stopped": True})
+                    await ctx.emit({"type": "message", "session_id": ctx.session_id, "message": m})
+                raise
+            cut = True
         except Exception as e:
-            name = ctx.model_cfg.get("label", ctx.model_cfg["id"])
-            if isinstance(e, TimeoutError) and tmo is not None and tmo.expired():
-                e = StallTimeout(f"回應中途 {idle_s} 秒沒有動靜" if got else f"開始回應前 {first_s} 秒沒有動靜")
-            # 413 請求太大：多半是累積的工具圖。先只留最新一張圖重送；沒圖可收就當上下文太長去壓縮
-            if is_too_large_error(e) and not text_buf["text"] and big_retry < 2:
-                big_retry += 1
-                if _has_tool_images(messages):
-                    too_large = True
+            if _CUT.get(ctx.session_id) is cut_it:   # 處理錯誤（等重試、壓縮）時不收；重送這一步會重新登記
+                _CUT.pop(ctx.session_id)
+            if cut_it["cut"]:
+                # 插話收掉時連線跟著斷，有的服務商回成一般錯誤：一樣當成插話
+                asyncio.current_task().uncancel()
+                cut = True
+            else:
+                name = ctx.model_cfg.get("label", ctx.model_cfg["id"])
+                if isinstance(e, TimeoutError) and tmo is not None and tmo.expired():
+                    e = StallTimeout(f"回應中途 {idle_s} 秒沒有動靜" if got else f"開始回應前 {first_s} 秒沒有動靜")
+                # 413 請求太大：多半是累積的工具圖。先只留最新一張圖重送；沒圖可收就當上下文太長去壓縮
+                if is_too_large_error(e) and not text_buf["text"] and big_retry < 2:
+                    big_retry += 1
+                    if _has_tool_images(messages):
+                        too_large = True
+                        await ctx.emit({"type": "notice", "session_id": ctx.session_id,
+                                        "text": f"{name} 回 413（請求太大），先把較早的工具圖收起來再重送這一步…"})
+                        continue
+                    await ctx.emit({"type": "notice", "session_id": ctx.session_id, "text": f"{name} 回 413（請求太大），先壓縮再重送這一步…"})
+                    if await _compact_now(ctx, True, "請求太大（413）"):
+                        continue
+                # 連線中斷、逾時、伺服器 5xx、限流：還沒輸出正文就等一下重送同一步，次數在「設定 → 一般」
+                if is_transient_error(e) and not text_buf["text"] and api_retry < api_retries():
+                    api_retry += 1
+                    wait = retry_wait(e, api_retry)
+                    why = _short_err(e)
+                    retry_log.append({"reason": why, "wait": wait})
                     await ctx.emit({"type": "notice", "session_id": ctx.session_id,
-                                    "text": f"{name} 回 413（請求太大），先把較早的工具圖收起來再重送這一步…"})
+                                    "retry": {"n": api_retry, "max": api_retries(), "wait": wait, "reason": why},
+                                    "text": f"{name} 暫時失敗（{why}），{wait} 秒後自動重試（{api_retry}/{api_retries()}）"})
+                    await asyncio.sleep(wait)
                     continue
-                await ctx.emit({"type": "notice", "session_id": ctx.session_id, "text": f"{name} 回 413（請求太大），先壓縮再重送這一步…"})
-                if await _compact_now(ctx, True, "請求太大（413）"):
+                # 上下文超出模型上限：壓縮後重送這一步（最多兩次），不讓整個回合中斷
+                if is_overflow_error(e) and not text_buf["text"] and overflow_retry < 2:
+                    overflow_retry += 1
+                    await ctx.emit({"type": "notice", "session_id": ctx.session_id,
+                                    "text": "上下文超出模型上限，先壓縮再重送這一步…"})
+                    if await _compact_now(ctx, True, "上下文超出模型上限"):
+                        continue
+                # 這一步還沒輸出正文就失敗（服務商自己的重試、換 key、限流等待都用完了）：
+                # 回合中途也改用備用模型接著做，前面的工具結果都保留；每回合只換一次
+                fb = None if ctx.fell_back or text_buf["text"] else aux_model("fallback", None)
+                if fb and fb["id"] != ctx.model_cfg["id"] and fb.get("provider") in REG.providers:
+                    old = ctx.model_cfg.get("label", ctx.model_cfg["id"])
+                    ctx.fell_back = True
+                    ctx.model_cfg, ctx.effort = fb, fb.get("default_effort")
+                    provider = REG.providers[fb["provider"]]
+                    await ctx.emit({"type": "notice", "session_id": ctx.session_id,
+                                    "text": f"{old} 失敗（{str(e)[:160]}），這一回合改用備用模型 {fb.get('label', fb['id'])} 接著做"})
                     continue
-            # 連線中斷、逾時、伺服器 5xx、限流：還沒輸出正文就等一下重送同一步，次數在「設定 → 一般」
-            if is_transient_error(e) and not text_buf["text"] and api_retry < api_retries():
-                api_retry += 1
-                wait = retry_wait(e, api_retry)
-                why = _short_err(e)
-                retry_log.append({"reason": why, "wait": wait})
-                await ctx.emit({"type": "notice", "session_id": ctx.session_id,
-                                "retry": {"n": api_retry, "max": api_retries(), "wait": wait, "reason": why},
-                                "text": f"{name} 暫時失敗（{why}），{wait} 秒後自動重試（{api_retry}/{api_retries()}）"})
-                await asyncio.sleep(wait)
-                continue
-            # 上下文超出模型上限：壓縮後重送這一步（最多兩次），不讓整個回合中斷
-            if is_overflow_error(e) and not text_buf["text"] and overflow_retry < 2:
-                overflow_retry += 1
-                await ctx.emit({"type": "notice", "session_id": ctx.session_id,
-                                "text": "上下文超出模型上限，先壓縮再重送這一步…"})
-                if await _compact_now(ctx, True, "上下文超出模型上限"):
-                    continue
-            # 這一步還沒輸出正文就失敗（服務商自己的重試、換 key、限流等待都用完了）：
-            # 回合中途也改用備用模型接著做，前面的工具結果都保留；每回合只換一次
-            fb = None if ctx.fell_back or text_buf["text"] else aux_model("fallback", None)
-            if fb and fb["id"] != ctx.model_cfg["id"] and fb.get("provider") in REG.providers:
-                old = ctx.model_cfg.get("label", ctx.model_cfg["id"])
-                ctx.fell_back = True
-                ctx.model_cfg, ctx.effort = fb, fb.get("default_effort")
-                provider = REG.providers[fb["provider"]]
-                await ctx.emit({"type": "notice", "session_id": ctx.session_id,
-                                "text": f"{old} 失敗（{str(e)[:160]}），這一回合改用備用模型 {fb.get('label', fb['id'])} 接著做"})
-                continue
-            if isinstance(e, StallTimeout):
-                raise StallTimeout(f"{name} {e}" + (f"，已自動重試 {api_retry} 次" if api_retry else "")
-                                   + "。等待時間在「設定 → 一般」調整") from None
-            raise
+                if isinstance(e, StallTimeout):
+                    raise StallTimeout(f"{name} {e}" + (f"，已自動重試 {api_retry} 次" if api_retry else "")
+                                       + "。等待時間在「設定 → 一般」調整") from None
+                raise
         finally:
             SDK_RETRIES.reset(sdk_tok)
+            if _CUT.get(ctx.session_id) is cut_it:
+                _CUT.pop(ctx.session_id)
 
         store.log_op(ctx.session_id, "model", ctx.model_cfg.get("id"), (time.time() - t_req) * 1000,
                      (t_first - t_req) * 1000 if t_first else None)
@@ -1528,12 +1586,14 @@ async def run_model_loop(ctx: TurnContext) -> None:
         try:
             results: list = [None] * len(calls)
             for kind, idx in plan_segments(calls, ctx.cwd):
-                if kind == "parallel":
+                # 使用者插話了：正在跑的工具跑完就好，還沒開始的不跑，模型帶著插話重新決定
+                if kind == "parallel" and not _user_steer_waiting(ctx.session_id):
                     for i, r in zip(idx, await asyncio.gather(*[_run_tool(calls[i], ctx) for i in idx])):
                         results[i] = r
                 else:
                     for i in idx:
-                        results[i] = await _run_tool(calls[i], ctx)
+                        results[i] = (await _steer_skip(calls[i], ctx) if _user_steer_waiting(ctx.session_id)
+                                      else await _run_tool(calls[i], ctx))
         except asyncio.CancelledError:
             # 工具階段被停止：前面那則 assistant（模型剛說的話）要標成已停止，前端才會顯示
             store.mark_message_stopped(m["id"])

@@ -57,6 +57,17 @@ function draftFlush() {
   t.text = input.value;
   draftPut(t.sid, input.value);
 }
+// 還沒送出的圖片、附件也跟著對話走：同一個分頁換對話時收起來，切回這個對話再放回去（只存在這次開著的畫面裡）
+const ATTS = new Map();
+function attPark(t) {
+  const k = t.sid || '__new';
+  if ((t.attach || []).length || (t.files || []).length) ATTS.set(k, { attach: t.attach, files: t.files }); else ATTS.delete(k);
+}
+function attLoad(t) {
+  const k = t.sid || '__new';
+  const a = ATTS.get(k); ATTS.delete(k);
+  t.attach = a ? a.attach : []; t.files = a ? a.files : [];
+}
 // page：插件頁面的分頁（例如五子棋），這種分頁沒有對話
 const tabNew = (sid, page) => ({ sid: sid || null, page: page || '', msgs: [], follow: true, attach: [], files: [], draft: {}, liveThink: null, top: 0, loaded: false, text: page ? '' : draftGet(sid) });
 const tab = () => S.tabs[S.tab] || (S.tabs[S.tab] = tabNew(null));
@@ -1235,7 +1246,9 @@ async function openSession(sid) {
   draftFlush();
   leavePage();
   const t = tab();
+  attPark(t);
   t.sid = sid; t.msgs = []; t.loaded = false; t.top = 0; t.follow = true;
+  attLoad(t); renderAttach();
   t.text = draftGet(sid); input.value = t.text; autosize();
   if (sid && !cur()) await loadSessions().catch(() => {});
   localStorage.setItem('woof.sid', sid || '');
@@ -1251,7 +1264,9 @@ function newSession() {
   draftFlush();
   leavePage();
   const t = tab();
-  t.sid = null; t.msgs = []; t.loaded = true; t.top = 0; t.follow = true; t.attach = []; t.files = []; t.draft = {}; t.liveThink = null;
+  attPark(t);
+  t.sid = null; t.msgs = []; t.loaded = true; t.top = 0; t.follow = true; t.draft = {}; t.liveThink = null;
+  attLoad(t); renderAttach();
   t.text = draftGet(null); input.value = t.text; autosize();
   localStorage.setItem('woof.sid', '');
   showView('chat');
@@ -3333,7 +3348,8 @@ function addFiles(files) {
     if (f.size > max) { toast(`${f.name} 太大（${fmtBytes(f.size)}），單檔上限 ${fmtBytes(max)}`); continue; }
     if (isImg) {
       const r = new FileReader();
-      r.onload = () => { S.attach.push({ media_type: f.type, data: String(r.result).split(',')[1] }); renderAttach(); };
+      const into = S.attach;   // 讀完前換了對話：圖跟著原本那個對話
+      r.onload = () => { into.push({ media_type: f.type, data: String(r.result).split(',')[1] }); if (into === S.attach) renderAttach(); };
       r.readAsDataURL(f);
       continue;
     }
@@ -3359,10 +3375,11 @@ input.addEventListener('paste', async (e) => {
   const txt = (e.clipboardData || {}).getData ? e.clipboardData.getData('text/plain') : '';
   if (txt.length < PASTE_TO_FILE) return;
   e.preventDefault();
+  const into = S.files;   // 存檔途中換了對話：跟著原本那個對話
   try {
     const r = await api('POST', '/api/paste', { text: txt });
-    S.files.push({ path: r.path, name: r.name, bytes: r.bytes, paste: true });
-    renderAttach();
+    into.push({ path: r.path, name: r.name, bytes: r.bytes, paste: true });
+    if (into === S.files) renderAttach();
     notify('ok', `貼上內容存成檔案（${fmtBytes(r.bytes)}）`, '送出後模型需要時會用 read_file 讀');
   } catch (err) { input.value += txt; toast('存檔失敗，改成直接貼進輸入框：' + err.message); }
 });
@@ -3524,11 +3541,11 @@ const I18N = {
   en: { ph: 'Message… Enter to send, Shift+Enter for newline', busy: 'Running · Enter redirects · Ctrl+Enter queues · Esc stops' },
 };
 // 執行中送出：設定頁選 Enter 的預設動作；另外兩個動作在輸入框右下角以圖示鍵出現
-//   interrupt＝重新導向目前的執行（停掉再送）、steer＝插話（下一次工具呼叫後送進去）、queue＝排隊（這一回合結束後送）
+//   interrupt＝重新導向目前的執行（停掉再送）、steer＝插話（模型馬上停下這一步，帶著這則接著想）、queue＝排隊（這一回合結束後送）
 // Ctrl+Enter 一律排隊；有附圖時插話送不進去，改排隊；輸入框是空的就是停止。
 const BUSY_LABEL = { interrupt: '重新導向', steer: '插話', queue: '排隊' };
 const BUSY_SEND = { interrupt: '重新導向目前的執行', steer: '插話：送進目前回合', queue: '排隊訊息' };
-const BUSY_HINT = { interrupt: '停掉目前的回合，改送這一則', steer: '下一次工具呼叫後送進去，不中斷', queue: '這一回合結束後自動送出' };
+const BUSY_HINT = { interrupt: '停掉目前的回合，改送這一則', steer: '模型馬上停下這一步，帶著這則接著想；正在跑的工具先跑完，還沒開始的不跑', queue: '這一回合結束後自動送出' };
 // 預設排隊：執行中送訊息不要再「停掉再送」，也不要直接插進目前回合
 function busyMode() { const v = localStorage.getItem('woof.busy'); return ['queue', 'steer', 'interrupt'].includes(v) ? v : 'steer'; }
 function busyAction() { const m = busyMode(); return m === 'steer' && S.attach.length ? 'queue' : m; }

@@ -3430,7 +3430,7 @@ class AllowAllCoversDanger(unittest.TestCase):
             async def emit(self, ev):
                 raise AssertionError("不該再問：" + str(ev))
 
-        lp._allow_all.add(sid)
+        lp.set_allow_all(sid)
         try:
             ok, _ = asyncio.run(lp._approved({"name": "terminal", "id": "c1", "args": {"command": "rm -rf build"}}, Ctx()))
             self.assertTrue(ok)
@@ -3439,6 +3439,111 @@ class AllowAllCoversDanger(unittest.TestCase):
         finally:
             lp.reset_allow_all(sid)
             store.delete_session(sid)
+
+    def test_kept_in_session_until_mode_changes(self):
+        from woof.agent import loop as lp
+
+        sid = store.create_session("m", None, "放行保存")["id"]
+        try:
+            store.update_session(sid, perm="auto_ask")
+            lp.set_allow_all(sid)
+            # 記在資料庫的對話裡：重開 WOOF（記憶體清空）照樣有效
+            self.assertTrue(lp.allowed_all(store.get_session(sid)))
+            # 權限模式換掉：就算沒經過重設也不算
+            store.update_session(sid, perm="edits")
+            self.assertFalse(lp.allowed_all(store.get_session(sid)))
+            store.update_session(sid, perm="auto_ask")
+            lp.reset_allow_all(sid)
+            self.assertFalse(lp.allowed_all(store.get_session(sid)))
+            self.assertNotIn("allow_all", store.get_session(sid)["engine_state"])
+        finally:
+            store.delete_session(sid)
+
+
+class SteerCutsStep(unittest.TestCase):
+    """插話：模型這一步馬上停下（還沒出字也一樣），連線關掉；還沒開始的工具不跑；模型帶著插話接著想。"""
+
+    def setUp(self):
+        self.calls = calls = []
+        self.closed = closed = []
+        self.ran = ran = []
+
+        class Slow:
+            mode = ""
+            started = None
+
+            async def stream(self, model, system, messages, tools, effort):
+                calls.append(messages)
+                n = len(calls)
+                if Slow.mode == "prefill" and n == 1:
+                    Slow.started.set()
+                    try:
+                        await asyncio.sleep(30)   # 還在讀上下文，一個字都還沒出
+                        yield {"type": "text_delta", "text": "不該出現"}
+                    finally:
+                        closed.append(n)
+                    return
+                if Slow.mode == "tools" and n == 1:
+                    yield {"type": "message", "content": [
+                        {"type": "tool_call", "id": "a1", "name": "echo", "args": {"x": 1}},
+                        {"type": "tool_call", "id": "a2", "name": "echo", "args": {"x": 2}}]}
+                    return
+                yield {"type": "text_delta", "text": "收到"}
+                yield {"type": "message", "content": [{"type": "text", "text": "收到"}]}
+
+        self.Slow = Slow
+
+        async def echo(args, ctx):
+            from woof.agent import loop as lp
+
+            ran.append(args["x"])
+            lp.push_steer(ctx.session_id, [{"type": "text", "text": "先別做了"}], {"steer": True})
+            return {"output": "echo ok"}
+
+        REG.config = {"models": [{"id": "S", "provider": "slow", "label": "S"}], "default_model": "S"}
+        REG.providers = {"slow": Slow()}
+        REG.tools["echo"] = types.SimpleNamespace(name="echo", plugin="t", handler=echo, description="echo",
+                                                  schema={"type": "object"}, bridge=False)
+
+    def _run(self, mode, push_after_start):
+        from woof.agent import loop as lp
+
+        self.Slow.mode = mode
+        sid = store.create_session("S", None, "插話")["id"]
+        store.update_session(sid, perm="auto")
+
+        async def emit(ev):
+            pass
+
+        async def main():
+            self.Slow.started = asyncio.Event()
+            turn = asyncio.create_task(lp.run_turn(sid, [{"type": "text", "text": "做事"}], emit))
+            if push_after_start:
+                await asyncio.wait_for(self.Slow.started.wait(), 5)
+                lp.push_steer(sid, [{"type": "text", "text": "改做別的"}], {"steer": True})
+            await asyncio.wait_for(turn, 10)
+
+        t0 = time.time()
+        asyncio.run(main())
+        return sid, time.time() - t0
+
+    def test_cut_before_first_token(self):
+        sid, took = self._run("prefill", True)
+        self.assertLess(took, 5)
+        self.assertEqual(self.closed, [1])   # 串流被收掉，連線那一段的 finally 有跑
+        msgs = store.get_messages(sid)
+        self.assertEqual([m["role"] for m in msgs], ["user", "user", "assistant"])
+        self.assertTrue(msgs[1]["meta"].get("steer"))
+        self.assertFalse(msgs[2]["meta"].get("stopped"))
+        self.assertIn("改做別的", json.dumps(self.calls[1], ensure_ascii=False))
+
+    def test_skips_tools_not_started(self):
+        sid, _ = self._run("tools", False)
+        self.assertEqual(self.ran, [1])
+        tool = [m for m in store.get_messages(sid) if m["role"] == "tool"][0]["content"]
+        self.assertEqual(tool[0]["output"], "echo ok")
+        self.assertIn("沒有執行", tool[1]["output"])
+        self.assertIn("先別做了", json.dumps(self.calls[1], ensure_ascii=False))
 
 
 class CmdTimeoutNoCap(unittest.TestCase):

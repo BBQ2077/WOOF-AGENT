@@ -261,6 +261,15 @@ def _short_reason(e, n: int = 160) -> str:
 
 
 
+async def _close(resp) -> None:
+    """關掉串流回應（SDK 的串流有 close，測試的假串流可能只有 aclose 或都沒有）。"""
+    c = getattr(resp, "close", None) or getattr(resp, "aclose", None)
+    if c is not None:
+        r = c()
+        if asyncio.iscoroutine(r) or isinstance(r, asyncio.Future):
+            await r
+
+
 def _json_closed(text: str) -> bool:
     """參數 JSON 是否已經收尾（括號在字串外配平）：用來判斷同一個 index 來了新 id 是不是下一個呼叫。"""
     depth, in_str, esc, started = 0, False, False, False
@@ -539,44 +548,47 @@ class OpenAICompat:
         finish = ""
         resp = await client.chat.completions.create(**kw)
         alive = 0.0
-        async for chunk in resp:
-            if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
-                alive = time.monotonic()
-                yield {"type": "alive"}
-            if getattr(chunk, "usage", None):
-                usage = chunk.usage
-            if not chunk.choices:
-                continue
-            if getattr(chunk.choices[0], "finish_reason", None):
-                finish = chunk.choices[0].finish_reason
-            d = chunk.choices[0].delta
-            extra_fields = getattr(d, "model_extra", None) or {}
-            for item in extra_fields.get("reasoning_details") or []:
-                _merge_detail(details, item)
-            r = getattr(d, "reasoning_content", None) or extra_fields.get("reasoning_content") or extra_fields.get("reasoning")
-            if r:
-                thinking += r
-                yield {"type": "thinking_delta", "text": r}
-            if d.content:
-                text += d.content
-                yield {"type": "text_delta", "text": d.content}
-            for tc in d.tool_calls or []:
-                raw_i = tc.index if tc.index is not None else 0
-                slot = slot_of.setdefault(raw_i, raw_i)
-                name = tc.function.name if tc.function else None
-                cur = calls.get(slot)
-                # 有的中轉站一次發好幾個工具時都標同一個 index，只靠 id 分：帶名字的新 id 而且
-                # （名字不同，或上一個參數已經收尾）就是下一個呼叫，不然會黏成「vision_analyzevision_analyze」
-                if (cur and tc.id and cur["id"] and str(tc.id) != cur["id"] and name
-                        and (name != cur["name"] or _json_closed(cur["args"]))):
-                    slot = slot_of[raw_i] = max(calls) + 1
-                c = calls.setdefault(slot, {"id": "", "name": "", "args": ""})
-                if tc.id:
-                    c["id"] = str(tc.id)
-                if name:
-                    c["name"] = name   # 名字是整段送來的，有的服務每段都重送一次，用覆寫不用接
-                if tc.function and tc.function.arguments:
-                    c["args"] += tc.function.arguments
+        try:
+            async for chunk in resp:
+                if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
+                    alive = time.monotonic()
+                    yield {"type": "alive"}
+                if getattr(chunk, "usage", None):
+                    usage = chunk.usage
+                if not chunk.choices:
+                    continue
+                if getattr(chunk.choices[0], "finish_reason", None):
+                    finish = chunk.choices[0].finish_reason
+                d = chunk.choices[0].delta
+                extra_fields = getattr(d, "model_extra", None) or {}
+                for item in extra_fields.get("reasoning_details") or []:
+                    _merge_detail(details, item)
+                r = getattr(d, "reasoning_content", None) or extra_fields.get("reasoning_content") or extra_fields.get("reasoning")
+                if r:
+                    thinking += r
+                    yield {"type": "thinking_delta", "text": r}
+                if d.content:
+                    text += d.content
+                    yield {"type": "text_delta", "text": d.content}
+                for tc in d.tool_calls or []:
+                    raw_i = tc.index if tc.index is not None else 0
+                    slot = slot_of.setdefault(raw_i, raw_i)
+                    name = tc.function.name if tc.function else None
+                    cur = calls.get(slot)
+                    # 有的中轉站一次發好幾個工具時都標同一個 index，只靠 id 分：帶名字的新 id 而且
+                    # （名字不同，或上一個參數已經收尾）就是下一個呼叫，不然會黏成「vision_analyzevision_analyze」
+                    if (cur and tc.id and cur["id"] and str(tc.id) != cur["id"] and name
+                            and (name != cur["name"] or _json_closed(cur["args"]))):
+                        slot = slot_of[raw_i] = max(calls) + 1
+                    c = calls.setdefault(slot, {"id": "", "name": "", "args": ""})
+                    if tc.id:
+                        c["id"] = str(tc.id)
+                    if name:
+                        c["name"] = name   # 名字是整段送來的，有的服務每段都重送一次，用覆寫不用接
+                    if tc.function and tc.function.arguments:
+                        c["args"] += tc.function.arguments
+        finally:
+            await _close(resp)   # 中途收掉（插話、停止）時關掉連線，伺服器那邊才會停下，不會在背景繼續生成
 
         content: list[dict] = []
         if thinking or details:
@@ -653,64 +665,67 @@ class OpenAICompat:
         stop = ""
         resp = await client.responses.create(**kw)
         alive = 0.0
-        async for ev in resp:
-            if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
-                alive = time.monotonic()
-                yield {"type": "alive"}
-            kind = _get(ev, "type", "")
-            if kind == "response.output_text.delta":
-                d = _get(ev, "delta") or ""
-                text += d
-                yield {"type": "text_delta", "text": d}
-            elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
-                d = _get(ev, "delta") or ""
-                if d:
-                    bucket = sums if kind == "response.reasoning_summary_text.delta" else rtexts
-                    iid = _get(ev, "item_id") or ""
-                    bucket[iid] = bucket.get(iid, "") + d
-                    yield {"type": "thinking_delta", "text": d}
-            elif kind == "response.output_item.added":
-                item = _as_dict(_get(ev, "item"))
-                iid = item.get("id") or f"item_{_get(ev, 'output_index', len(items))}"
-                if item.get("type") == "function_call":
-                    items[iid] = {"type": "function_call", "id": iid, "name": item.get("name") or "",
-                                  "call_id": item.get("call_id") or "", "args": item.get("arguments") or ""}
-                elif item.get("type") == "reasoning":
-                    items[iid] = {"type": "reasoning", "id": iid,
-                                  "encrypted_content": item.get("encrypted_content") or ""}
-            elif kind == "response.function_call_arguments.delta":
-                it = items.get(_get(ev, "item_id") or "")
-                if it is not None:
-                    it["args"] += _get(ev, "delta") or ""
-            elif kind == "response.function_call_arguments.done":
-                it = items.get(_get(ev, "item_id") or "")
-                if it is not None and _get(ev, "arguments") is not None:
-                    it["args"] = _get(ev, "arguments")
-            elif kind == "response.output_item.done":
-                item = _as_dict(_get(ev, "item"))
-                iid = item.get("id") or ""
-                if item.get("type") == "function_call":
-                    it = items.setdefault(iid, {"type": "function_call", "id": iid, "name": "",
-                                                "call_id": "", "args": ""})
-                    it["name"] = item.get("name") or it["name"]
-                    it["call_id"] = item.get("call_id") or it["call_id"]
-                    if item.get("arguments") is not None:
-                        it["args"] = item["arguments"]
-                elif item.get("type") == "reasoning":
-                    it = items.setdefault(iid, {"type": "reasoning", "id": iid})
-                    if item.get("encrypted_content"):
-                        it["encrypted_content"] = item["encrypted_content"]
-            elif kind in ("response.completed", "response.incomplete"):
-                r = _as_dict(_get(ev, "response"))
-                usage = _get(r, "usage") or usage
-                if _get(r, "status") == "incomplete":
-                    reason = _get(_as_dict(_get(r, "incomplete_details")), "reason") or ""
-                    if reason in ("max_output_tokens", "max_tokens"):
-                        stop = "max_tokens"
-            elif kind in ("response.failed", "error"):
-                obj = _get(ev, "response") or ev
-                msg = _get(_as_dict(_get(obj, "error")) or obj, "message") or "Responses API 回報錯誤"
-                raise RuntimeError(f"Responses API 錯誤：{' '.join(str(msg).split())[:200]}")
+        try:
+            async for ev in resp:
+                if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
+                    alive = time.monotonic()
+                    yield {"type": "alive"}
+                kind = _get(ev, "type", "")
+                if kind == "response.output_text.delta":
+                    d = _get(ev, "delta") or ""
+                    text += d
+                    yield {"type": "text_delta", "text": d}
+                elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+                    d = _get(ev, "delta") or ""
+                    if d:
+                        bucket = sums if kind == "response.reasoning_summary_text.delta" else rtexts
+                        iid = _get(ev, "item_id") or ""
+                        bucket[iid] = bucket.get(iid, "") + d
+                        yield {"type": "thinking_delta", "text": d}
+                elif kind == "response.output_item.added":
+                    item = _as_dict(_get(ev, "item"))
+                    iid = item.get("id") or f"item_{_get(ev, 'output_index', len(items))}"
+                    if item.get("type") == "function_call":
+                        items[iid] = {"type": "function_call", "id": iid, "name": item.get("name") or "",
+                                      "call_id": item.get("call_id") or "", "args": item.get("arguments") or ""}
+                    elif item.get("type") == "reasoning":
+                        items[iid] = {"type": "reasoning", "id": iid,
+                                      "encrypted_content": item.get("encrypted_content") or ""}
+                elif kind == "response.function_call_arguments.delta":
+                    it = items.get(_get(ev, "item_id") or "")
+                    if it is not None:
+                        it["args"] += _get(ev, "delta") or ""
+                elif kind == "response.function_call_arguments.done":
+                    it = items.get(_get(ev, "item_id") or "")
+                    if it is not None and _get(ev, "arguments") is not None:
+                        it["args"] = _get(ev, "arguments")
+                elif kind == "response.output_item.done":
+                    item = _as_dict(_get(ev, "item"))
+                    iid = item.get("id") or ""
+                    if item.get("type") == "function_call":
+                        it = items.setdefault(iid, {"type": "function_call", "id": iid, "name": "",
+                                                    "call_id": "", "args": ""})
+                        it["name"] = item.get("name") or it["name"]
+                        it["call_id"] = item.get("call_id") or it["call_id"]
+                        if item.get("arguments") is not None:
+                            it["args"] = item["arguments"]
+                    elif item.get("type") == "reasoning":
+                        it = items.setdefault(iid, {"type": "reasoning", "id": iid})
+                        if item.get("encrypted_content"):
+                            it["encrypted_content"] = item["encrypted_content"]
+                elif kind in ("response.completed", "response.incomplete"):
+                    r = _as_dict(_get(ev, "response"))
+                    usage = _get(r, "usage") or usage
+                    if _get(r, "status") == "incomplete":
+                        reason = _get(_as_dict(_get(r, "incomplete_details")), "reason") or ""
+                        if reason in ("max_output_tokens", "max_tokens"):
+                            stop = "max_tokens"
+                elif kind in ("response.failed", "error"):
+                    obj = _get(ev, "response") or ev
+                    msg = _get(_as_dict(_get(obj, "error")) or obj, "message") or "Responses API 回報錯誤"
+                    raise RuntimeError(f"Responses API 錯誤：{' '.join(str(msg).split())[:200]}")
+        finally:
+            await _close(resp)   # 中途收掉（插話、停止）時關掉連線，伺服器那邊才會停下，不會在背景繼續生成
 
         thinking = "".join(sums.values()) or "".join(rtexts.values())
         details: list[dict] = []

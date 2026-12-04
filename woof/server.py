@@ -741,7 +741,7 @@ async def apply_preset(sid: str, body: dict):
         es.pop("pending_off", None)
         es.pop("pending_gen", None)
     es["preset"] = p["id"]
-    reset_allow_all(sid)
+    es.pop("allow_all", None)   # 換權限模式：「這個對話都允許」取消
     s2 = store.update_session(sid, perm=p["perm"], engine_state=es) or s
     await broadcast({"type": "session_updated", "session": s2})
     return {"ok": True, "perm": p["perm"], "off": off, "pending": sent, "preset": p["id"]}
@@ -3127,7 +3127,7 @@ async def ws_endpoint(ws: WebSocket):
                     await broadcast({"type": "notice", "session_id": sid, "text": "已用你這則訊息回答剛才的提問"})
                     continue
                 switch_from = None
-                steer_note = "已插入，這一步結束後送給模型"
+                steer_note = "已插話：模型馬上停下這一步，帶著你這則接著想（正在跑的工具先跑完，還沒開始的不跑）"
                 async with TURN_LOCK:
                     from woof.agent import tasks as _tasks
 
