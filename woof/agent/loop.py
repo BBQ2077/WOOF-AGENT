@@ -976,6 +976,48 @@ def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) ->
         _save_steer()
     if not (meta or {}).get("internal"):
         _cut_now(session_id)
+        _wake(session_id)
+
+# 工具在等東西（process wait、前景指令）時掛的叫醒鈴：使用者插話就響，工具馬上不等了，不用自己一直查
+_WAKE: dict[str, set] = {}
+
+
+def _wake(session_id: str) -> None:
+    with _steer_lock:
+        bells = list(_WAKE.get(session_id, ()))
+    try:
+        here = asyncio.get_running_loop()
+    except RuntimeError:
+        here = None
+    for lp, ev in bells:
+        if lp is here:
+            ev.set()
+        else:
+            lp.call_soon_threadsafe(ev.set)
+
+
+class steer_bell:
+    """with steer_bell(sid) as ev：這段期間使用者插話，ev 就被設起來（已經有插話在排隊的話一開始就是設起來的）。"""
+
+    def __init__(self, session_id: str) -> None:
+        self.sid = session_id
+        self.item = (asyncio.get_running_loop(), asyncio.Event())
+
+    def __enter__(self) -> asyncio.Event:
+        with _steer_lock:
+            _WAKE.setdefault(self.sid, set()).add(self.item)
+            queued = any(not (it.get("meta") or {}).get("internal") for it in _steer.get(self.sid, []))
+        if queued:
+            self.item[1].set()
+        return self.item[1]
+
+    def __exit__(self, *a) -> None:
+        with _steer_lock:
+            s = _WAKE.get(self.sid)
+            if s is not None:
+                s.discard(self.item)
+                if not s:
+                    _WAKE.pop(self.sid, None)
 
 
 # 正在等模型回應的步驟：session_id →｛task, cut｝。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），

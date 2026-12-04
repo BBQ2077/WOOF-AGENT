@@ -373,19 +373,16 @@ class OpenAICompat:
         while True:
             entry = pool.get()
             base = str(model.get("base_url") or "")
-            if entry is None and not pool.entries and any(h in base for h in ("://127.0.0.1", "://localhost", "://[::1]")):
-                # 本機端點（例如本機 Ollama）不需要 key
-                async for ev in self._once("none", model, system, messages, tools, effort):
-                    yield ev
-                return
-            if entry is None:
+            # 本機端點（例如本機 Ollama、GGUFRun）不需要 key；出錯一樣走下面的處理（思考強度降級等）
+            keyless = entry is None and not pool.entries and any(h in base for h in ("://127.0.0.1", "://localhost", "://[::1]"))
+            if entry is None and not keyless:
                 if not pool.entries:
                     raise RuntimeError(f"「{model.get('label', model.get('id'))}」還沒設定 API key（金鑰池「{pool.name}」是空的），"
                                        "請到「設定 → API 金鑰」貼上")
                 raise RuntimeError(_pool_down_text(pool))
             started = False
             try:
-                async for ev in self._once(entry.key, model, system, messages, tools, effort):
+                async for ev in self._once("none" if keyless else entry.key, model, system, messages, tools, effort):
                     if img_guess and not started:
                         caps.learn(model["id"], no_vision=True, no_vision_why=img_guess)
                         yield {"type": "notice", "text": f"{model.get('label', model['id'])} 圖片轉成文字後就成功，判定不能直接看圖並記住"
@@ -476,7 +473,7 @@ class OpenAICompat:
                 if not isinstance(e, openai.APIStatusError):
                     raise
                 tried += 1
-                if e.status_code == 402:
+                if e.status_code == 402 and entry is not None:
                     # 額度用完：這把 key 記到服務商說的重置時間（沒說就一天），期間不再送請求；還有別把 key 就換下一把
                     body = f"{e.message} {json.dumps(e.body, ensure_ascii=False) if e.body else ''}"
                     until = _reset_at(body) or time.time() + 86400

@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from woof import caps
 
-LOCAL_TTL = 30          # 本機：伺服器可能換了上下文重開，隔 30 秒再查
+LOCAL_TTL = 300         # 本機：伺服器可能換了上下文重開，送出前距離上次查超過 5 分鐘才再查
 CLOUD_TTL = 86400       # 雲端：一天查一次
 _seen: dict[str, float] = {}
 
@@ -100,7 +100,8 @@ async def refresh(model: dict, key: str | None) -> None:
     now = time.time()
     if now - _seen.get(mid, 0) < (LOCAL_TTL if local else CLOUD_TTL):
         return
-    _seen[mid] = now
+    if not local:
+        _seen[mid] = now
     name = model.get("model") or mid
     try:
         async with httpx.AsyncClient(timeout=5 if local else 15, follow_redirects=True) as c:
@@ -108,6 +109,7 @@ async def refresh(model: dict, key: str | None) -> None:
             if local:
                 root = base[:-3] if base.endswith("/v1") else base
                 r = await c.get(root + "/props")
+                _seen[mid] = now   # 本機有連上才算查過：WOOF 先開、伺服器後開時，第一次送出會再查
                 if r.status_code == 200:
                     got = from_props(r.json())
             if not got:
@@ -120,6 +122,13 @@ async def refresh(model: dict, key: str | None) -> None:
     old = caps.learned(mid)
     if got and any(old.get(k) != v for k, v in got.items()):
         caps.learn(mid, **got)
+
+
+async def refresh_local_all(models: list[dict]) -> None:
+    """WOOF 啟動時把本機端點的模型都查一次（伺服器沒開就略過）。"""
+    for m in models:
+        if m.get("enabled") is not False and is_local(str(m.get("base_url") or "")):
+            await refresh(m, None)
 
 
 def forget_seen(model_id: str | None = None) -> None:

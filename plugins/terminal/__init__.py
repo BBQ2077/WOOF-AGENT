@@ -43,13 +43,55 @@ def _python_hint(out: str) -> str:
             "系統 PATH 上的 python 沒有這些，改叫這一顆就好，不要重裝重試同一支指令。）")
 
 
-def _user_steered(session_id: str) -> bool:
-    """這個對話有使用者插話在排隊（背景指令結束這類內部通知不算）。"""
+class _ended_bell:
+    """with _ended_bell(task) as ev：指令結束時 ev 被設起來（結束是在讀輸出的執行緒發生的）。"""
+
+    def __init__(self, task) -> None:
+        self.task = task
+        self.loop = asyncio.get_running_loop()
+        self.ev = asyncio.Event()
+        self.cb = lambda _t: self.loop.call_soon_threadsafe(self.ev.set)
+
+    def __enter__(self) -> asyncio.Event:
+        self.task.on_exit.append(self.cb)
+        if self.task.ended is not None:
+            self.ev.set()
+        return self.ev
+
+    def __exit__(self, *a) -> None:
+        try:
+            self.task.on_exit.remove(self.cb)
+        except ValueError:
+            pass
+
+
+class _no_bell:
+    def __enter__(self) -> asyncio.Event:
+        return asyncio.Event()
+
+    def __exit__(self, *a) -> None:
+        pass
+
+
+def _steer_bell(ctx, sub: bool):
+    """主對話：使用者插話會響的鈴；子代理不理插話，給一個不會響的。"""
+    if sub:
+        return _no_bell()
     try:
-        from woof.agent.loop import peek_steer
+        from woof.agent.loop import steer_bell
     except Exception:
-        return False
-    return any(not (it.get("meta") or {}).get("internal") for it in peek_steer(session_id))
+        return _no_bell()
+    return steer_bell(ctx.session_id)
+
+
+async def _nap(secs: float, *bells: asyncio.Event) -> None:
+    """睡 secs 秒，任何一個鈴響就提早醒。"""
+    waits = [asyncio.ensure_future(b.wait()) for b in bells]
+    try:
+        await asyncio.wait(waits, timeout=max(secs, 0), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for w in waits:
+            w.cancel()
 
 
 def _tail(text: str, limit: int) -> str:
@@ -165,16 +207,18 @@ def register(woof):
         deadline = time.time() + timeout
         steered = False
         try:
-            while task.ended is None and time.time() < deadline:
-                await asyncio.sleep(0.25)
-                if pending:
-                    chunk = "".join(pending)
-                    pending.clear()
-                    await ctx.output(chunk)
-                # 主對話裡使用者插話了：指令轉背景繼續跑，這一步先結束，插話馬上送給模型（不用等指令跑完）
-                if not sub and _user_steered(ctx.session_id):
-                    steered = True
-                    break
+            with _ended_bell(task) as end, _steer_bell(ctx, sub) as steer:
+                while task.ended is None and time.time() < deadline:
+                    # 0.25 秒是把輸出送到工具卡的間隔；指令結束、使用者插話會馬上叫醒
+                    await _nap(min(0.25, deadline - time.time()), end, steer)
+                    if pending:
+                        chunk = "".join(pending)
+                        pending.clear()
+                        await ctx.output(chunk)
+                    # 主對話裡使用者插話了：指令轉背景繼續跑，這一步先結束，插話馬上送給模型（不用等指令跑完）
+                    if steer.is_set():
+                        steered = True
+                        break
         except asyncio.CancelledError:
             procs.stop_task(task.id)
             raise
@@ -230,18 +274,24 @@ def register(woof):
             done = steered = False
             turn = getattr(ctx, "turn", None)
             sub = bool(turn is not None and (getattr(turn, "session", None) or {}).get("parent"))
-            for _ in range(secs * 4):
-                done = await procs.wait_task(task, 0.25)
-                log = procs.read_log(task)
-                if len(log) > seen:
-                    await ctx.output(log[seen:][-4000:].replace("\r\n", "\n"))
-                    seen = len(log)
-                if done:
-                    break
-                # 使用者插話：不等了，任務照樣在背景跑，插話馬上送給模型
-                if not sub and _user_steered(ctx.session_id):
-                    steered = True
-                    break
+            deadline = time.time() + secs
+            with _ended_bell(task) as end, _steer_bell(ctx, sub) as steer:
+                while True:
+                    # 每秒讀一次 log 送到工具卡；任務結束、使用者插話會馬上叫醒
+                    await _nap(min(1.0, deadline - time.time()), end, steer)
+                    log = procs.read_log(task)
+                    if len(log) > seen:
+                        await ctx.output(log[seen:][-4000:].replace("\r\n", "\n"))
+                        seen = len(log)
+                    done = task.ended is not None
+                    if done:
+                        break
+                    # 使用者插話：不等了，任務照樣在背景跑，插話馬上送給模型
+                    if steer.is_set():
+                        steered = True
+                        break
+                    if time.time() >= deadline:
+                        break
             if done:
                 task.seen_end = True
             state = (f"已結束 exit={task.exit_code}" if done

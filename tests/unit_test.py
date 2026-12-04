@@ -218,13 +218,13 @@ class EffortWire(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return f"http://127.0.0.1:{srv.server_address[1]}/v1", srv
 
-    def _stream(self, base, effort_want, mid):
+    def _stream(self, base, effort_want, mid, keyless=False):
         from woof.keypool import KeyEntry, KeyPool
 
         mod = ResponsesAPI._plugin()
         model = self.caps.apply({"id": mid, "provider": "openai_compat", "model": "gpt-6-luna", "label": "LUNA",
                                  "base_url": base, "effort_style": "openai", "vision": False})
-        pool = KeyPool("t", [KeyEntry("test-key", "t")])
+        pool = KeyPool("t", [] if keyless else [KeyEntry("test-key", "t")])
         prov = mod.OpenAICompat(types.SimpleNamespace(settings={}, keys=lambda *a: pool))
 
         async def go():
@@ -244,6 +244,17 @@ class EffortWire(unittest.TestCase):
         srv.seen.clear()
         self._stream(base, "max", "lv")                              # 記住了：下次直接送 high
         self.assertEqual(srv.seen, ["high"])
+
+    def test_local_without_key_steps_down_too(self):
+        # 本機 llama.cpp（沒設 key）：模板不支援的強度一樣往下降，不是直接報錯
+        def reject(b):
+            e = b.get("reasoning_effort")
+            return (f'reasoning_effort "{e}" is not supported by the chat template, supported levels: low, high, xhigh'
+                    if e in ("max", "medium") else "")
+        base, srv = self._serve(reject)
+        evs = self._stream(base, "max", "lk", keyless=True)
+        self.assertEqual(srv.seen, ["max", "xhigh"])
+        self.assertEqual("".join(e.get("text", "") for e in evs if e["type"] == "text_delta"), "ok")
 
     def test_off_sends_none_then_other_spellings(self):
         def reject(b):

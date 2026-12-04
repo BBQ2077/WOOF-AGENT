@@ -1660,6 +1660,8 @@ async def mcp_enabled(body: dict):
 async def _auto_discover_on_start():
     asyncio.create_task(_recover_runs())   # 接回上次沒做完的（含排隊訊息、背景指令通知）
     asyncio.create_task(_discover_all(force=False))
+    from . import limits
+    asyncio.create_task(limits.refresh_local_all([m for m in REG.config.get("models", []) if m.get("provider") == "openai_compat"]))
     asyncio.create_task(_watch_bg_tasks())
     asyncio.create_task(cron.loop(_cron_run, broadcast))
     asyncio.create_task(_snapshot_housekeeping())
