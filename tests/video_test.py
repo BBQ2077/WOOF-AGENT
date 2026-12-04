@@ -212,16 +212,22 @@ class WatchLocal(unittest.TestCase):
         shutil.copyfile(self.vid, vid)
         (d / "sub.zh.vtt").write_text("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n你好\n", "utf-8")
 
-        async def fetch(url, root, say):
+        got = []
+
+        async def fetch(url, root, say, height, audio):
+            got.append((height, audio))
             return vid, {"title": "T"}
         old, V.video.fetch = V.video.fetch, fetch
         try:
             r = self.run_tool({"url": "https://example.com/v", "frames": 2})
+            r2 = self.run_tool({"url": "https://example.com/v", "frames": 2, "audio": True, "height": 99999})
         finally:
             V.video.fetch = old
         self.assertFalse(r.get("is_error"), r["output"])
-        self.assertIn(f"影片檔：{vid}；字幕檔：{d / 'sub.zh.vtt'}", r["output"])
+        self.assertIn(f"影片檔：{vid}（只有畫面，沒有音軌；要聲音用 audio=true 重抓）；字幕檔：{d / 'sub.zh.vtt'}", r["output"])
         self.assertIn("你好", r["output"])
+        self.assertIn(f"影片檔：{vid}（有音軌）", r2["output"])
+        self.assertEqual(got, [(VD.HEIGHT, False), (4320, True)])
 
 
 class _Srv:
@@ -402,6 +408,74 @@ class Download(unittest.TestCase):
         self.assertTrue(any("改用 yt-dlp" in x for x in self.said))
         self.assertIn("-N", calls[-1])                                    # 切片格式時 yt-dlp 平行抓
 
+
+    def test_format_choice(self):
+        self.assertEqual(VD.FMT, "bv*[height<=480]/b[height<=480]/wv*/w")
+        self.assertEqual(VD.fmt(720, True), "bv[height<=720]+ba/b[height<=720]/wv+ba/w")
+        self.assertEqual(VD.sort(720), "res:720,+size")
+
+    def _media(self):
+        v, a = self.d / "src_v.mp4", self.d / "src_a.m4a"
+        subprocess.run([FF, "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=10",
+                        "-pix_fmt", "yuv420p", str(v)], check=True)
+        subprocess.run([FF, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                        "-c:a", "aac", str(a)], check=True)
+        return v, a
+
+    def _fetch_av(self, ranged=True, own=True):
+        import hashlib
+        import json
+        v, a = self._media()
+        sv, sa = _Srv(v.read_bytes(), ranged=ranged), _Srv(a.read_bytes(), ranged=ranged)
+        streams = [{"format_id": "v1", "url": sv.url, "protocol": "http" if own else "m3u8_native", "ext": "mp4"},
+                   {"format_id": "a1", "url": sa.url, "protocol": "https" if own else "m3u8_native", "ext": "m4a"}]
+        info = {"requested_formats": streams, "ext": "mp4", "extractor_key": "Generic"}
+        calls = []
+
+        async def run(cmd, timeout, on_line=None, idle=None):
+            if cmd[0] != "yt-dlp":
+                return await real(cmd, timeout, on_line, idle)
+            calls.append(cmd)
+            if "-J" in cmd:
+                return 0, json.dumps(info), ""
+            out = Path(cmd[cmd.index("-P") + 1])
+            stem = cmd[cmd.index("-o") + 1].split(".")[0]
+            shutil.copyfile(v if stem == "stream0" else a, out / (stem + (".mp4" if stem == "stream0" else ".m4a")))
+            return 0, "", ""
+
+        real = VD._run
+        old = VD._ytdlp, VD._run
+        VD._ytdlp, VD._run = (lambda: ["yt-dlp"]), run
+        try:
+            path, _ = asyncio.run(VD.fetch(sv.url, self.d, self.say, 360, True))
+        finally:
+            VD._ytdlp, VD._run = old
+            sv.close()
+            sa.close()
+        self.assertEqual(path.parent.name, hashlib.sha1(f"{sv.url}#360+a".encode()).hexdigest()[:12])   # 跟純畫面分開放
+        return path, calls
+
+    def _has_audio(self, path):
+        err = subprocess.run([FF, "-hide_banner", "-i", str(path)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace").stderr
+        return "Audio:" in err and "Video:" in err
+
+    @unittest.skipUnless(FF, "沒有 ffmpeg")
+    def test_audio_downloads_both_and_merges(self):
+        path, calls = self._fetch_av()
+        self.assertEqual(path.name, "video.mp4")
+        self.assertTrue(self._has_audio(path))
+        self.assertEqual(len(calls), 1)                                   # 只問資訊，兩條串流都由 WOOF 下載
+        self.assertEqual(calls[0][calls[0].index("-f") + 1], VD.fmt(360, True))
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["info.json", "video.mp4"])
+        self.assertTrue(any("下載音軌" in x for x in self.said))
+
+    @unittest.skipUnless(FF, "沒有 ffmpeg")
+    def test_audio_segmented_uses_ytdlp_per_stream(self):
+        path, calls = self._fetch_av(own=False)
+        self.assertTrue(self._has_audio(path))
+        fids = [c[c.index("-f") + 1] for c in calls if "-J" not in c]
+        self.assertEqual(fids, ["v1", "a1"])                              # 各抓一條，合併由 WOOF 的 ffmpeg 做
 
 class Idle(unittest.TestCase):
     def test_no_output_for_idle_seconds_stops(self):

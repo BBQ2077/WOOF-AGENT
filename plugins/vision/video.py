@@ -2,7 +2,8 @@
 
 - yt-dlp 不裝進 WOOF：用 `uv run --with yt-dlp --exclude-newer "7 days"` 跑，只用發佈滿 7 天的版本
   （被駭的版本通常幾天內就下架）。沒有 uv 時，WOOF 的 Python 裡有 yt_dlp 就用它。
-- 只抓 480p 以下的純畫面（不用合併音軌），存在 data/spill/video/<網址雜湊>/，同一支再看不重抓，放 1 天就刪。
+- 預設只抓 480p 以下的純畫面；height 可改畫質上限，audio 連音軌一起抓（畫面、音軌各自下載，WOOF 用 ffmpeg 直接複製串流合成一個檔，
+  不靠 yt-dlp 合併，所以不需要 ffprobe）。存在 data/spill/video/<網址雜湊>/，同一支同樣設定再看不重抓，放 1 天就刪。
 - 下載：一整個檔案的格式由 WOOF 分段平行下載（PARTS 條連線各要一段，影片站常對每條連線限速）；
   伺服器不支援分段（回整個檔案而不是 206）就單線下載。開始後太慢就重讀影片資訊找其他鏡像站一起下載（見 download）。
   WOOF 自己下載失敗才交給 yt-dlp；切片格式（HLS／DASH）交給 yt-dlp -N 平行抓切片。
@@ -30,8 +31,7 @@ from PIL import Image, ImageDraw, ImageFont
 COOLDOWN = "7 days"
 MAX_FRAMES = 16
 SUB_CHARS = 6000
-FMT = "bv*[height<=480]/b[height<=480]/wv*/w"
-SORT = "res:480,+size"
+HEIGHT = 480   # 預設畫質上限
 PARTS, PIECE, IDLE = 8, 4 << 20, 60
 # 開始 TRY_SEC 秒後合計不到 SLOW（位元組／秒）就重讀 REROLL 次影片資訊找其他鏡像站
 SLOW, TRY_SEC, REROLL, PROBE = 2 << 20, 5, 3, 1 << 20
@@ -329,9 +329,55 @@ def _cached(d: Path) -> Path | None:
     return vids[0]
 
 
-async def fetch(url: str, root: Path, say) -> tuple[Path, dict]:
-    """下載到 root/<雜湊>/：video.*、sub.*、info.json。say(text) 回報進度。"""
-    d = root / hashlib.sha1(url.encode()).hexdigest()[:12]
+def fmt(height: int = HEIGHT, audio: bool = False) -> str:
+    """畫質上限 height；audio＝純畫面加最好的音軌（各自下載再合併），沒有分開的串流就抓有聲音的單檔。"""
+    h = int(height)
+    if audio:
+        return f"bv[height<={h}]+ba/b[height<={h}]/wv+ba/w"
+    return f"bv*[height<={h}]/b[height<={h}]/wv*/w"
+
+
+def sort(height: int = HEIGHT) -> str:
+    return f"res:{int(height)},+size"
+
+
+FMT, SORT = fmt(), sort()
+
+
+def _streams(info: dict) -> list[dict]:
+    return info.get("requested_formats") or [info]
+
+
+def _done(d: Path, stem: str) -> Path | None:
+    for p in d.glob(f"{stem}.*"):
+        if p.suffix not in (".part", ".ytdl", ".json", ".temp"):
+            return p
+    return None
+
+
+async def merge(ff: str, video: Path, audio: Path, d: Path) -> Path:
+    """畫面加音軌合成一個檔（直接複製串流，不重新編碼）；mp4 裝不下的編碼改用 mkv。"""
+    err = ""
+    for ext in ("mp4", "mkv"):
+        tmp = d / f"merge.{ext}"
+        rc, _, err = await _run([ff, "-v", "error", "-y", "-i", str(video), "-i", str(audio),
+                                 "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", str(tmp)], 600)
+        if rc == 0 and tmp.is_file():
+            out = d / f"video.{ext}"
+            os.replace(tmp, out)
+            video.unlink(missing_ok=True)
+            audio.unlink(missing_ok=True)
+            return out
+        tmp.unlink(missing_ok=True)
+    raise RuntimeError(f"合併畫面和音軌失敗：{_last_err(err)}")
+
+
+async def fetch(url: str, root: Path, say, height: int = HEIGHT, audio: bool = False) -> tuple[Path, dict]:
+    """下載到 root/<雜湊>/：video.*、sub.*、info.json。say(text) 回報進度。
+    畫質、有沒有音軌不同就是不同的資料夾；有音軌時畫面和音軌各自下載（stream0、stream1），再合成 video.*。"""
+    key = url if (int(height), audio) == (HEIGHT, False) else f"{url}#{int(height)}{'+a' if audio else ''}"
+    d = root / hashlib.sha1(key.encode()).hexdigest()[:12]
+    f, srt = fmt(height, audio), sort(height)
     async with _LOCKS.setdefault(d.name, asyncio.Lock()):
         d.mkdir(parents=True, exist_ok=True)
         v = _cached(d)
@@ -341,55 +387,73 @@ async def fetch(url: str, root: Path, say) -> tuple[Path, dict]:
         if not yt:
             raise RuntimeError("看網址影片要 uv（https://docs.astral.sh/uv/），或在 WOOF 的 Python 裝 yt-dlp")
         await say("讀影片資訊…")
-        # 帶上畫質條件：頂層就是選好的那個檔案（網址、協定、要帶的標頭）
-        rc, out, err = await _run(yt + ["-J", "--no-playlist", "-f", FMT, "-S", SORT, url], 120)
+        # 帶上畫質條件：頂層（或 requested_formats）就是選好的檔案（網址、協定、要帶的標頭）
+        rc, out, err = await _run(yt + ["-J", "--no-playlist", "-f", f, "-S", srt, url], 120)
         if rc or not out.strip():
             raise RuntimeError(f"yt-dlp 讀不到影片：{_last_err(err)}")
         info = json.loads(out)
         if info.get("is_live"):
             raise RuntimeError("直播中的影片看不了")
         (d / "info.json").write_text(json.dumps(info, ensure_ascii=False), "utf-8")
-        base = yt + ["--load-info-json", str(d / "info.json"), "-P", str(d), "-f", FMT, "-S", SORT]
+        streams = _streams(info)
+        stems = ["video"] if len(streams) == 1 else [f"stream{i}" for i in range(len(streams))]
         lang, auto = _pick_sub(info)
         subs = (["--write-auto-subs" if auto else "--write-subs", "--sub-langs", lang,
                  "--sub-format", "vtt/srt/best", "-o", "subtitle:sub"] if lang else [])
-        await say("下載中…")
-        if info.get("url") and info.get("protocol") in ("http", "https"):
-            async def more() -> tuple[str, dict] | None:
-                # 重讀一次影片資訊，可能分到別的鏡像站；要同一個格式才算
-                rc, out, _ = await _run(yt + ["-J", "--no-playlist", "-f", FMT, "-S", SORT, url], 120)
-                j = json.loads(out) if rc == 0 and out.strip() else {}
-                if j.get("format_id") == info.get("format_id") and j.get("protocol") in ("http", "https") and j.get("url"):
-                    return j["url"], j.get("http_headers") or {}
-                return None
-
+        bili = str(info.get("extractor_key", "")).lower().startswith("bilibili")
+        await say("下載中…" if len(streams) == 1 else "下載中（畫面、音軌分開下載再合併）…")
+        own = all(x.get("url") and x.get("protocol") in ("http", "https") for x in streams)
+        if own:
             try:
-                await download(info["url"], info.get("http_headers") or {}, d / f"video.{info.get('ext') or 'mp4'}", say, more)
+                for i, (x, stem) in enumerate(zip(streams, stems)):
+                    async def more(i=i, fid=x.get("format_id")) -> tuple[str, dict] | None:
+                        # 重讀一次影片資訊，可能分到別的鏡像站；要同一個格式才算
+                        rc, out, _ = await _run(yt + ["-J", "--no-playlist", "-f", f, "-S", srt, url], 120)
+                        j = _streams(json.loads(out)) if rc == 0 and out.strip() else []
+                        j = j[i] if len(j) > i else {}
+                        if j.get("format_id") == fid and j.get("protocol") in ("http", "https") and j.get("url"):
+                            return j["url"], j.get("http_headers") or {}
+                        return None
+
+                    if len(streams) > 1:
+                        await say("下載畫面…" if i == 0 else "下載音軌…")
+                    await download(x["url"], x.get("http_headers") or {}, d / f"{stem}.{x.get('ext') or 'mp4'}", say, more)
             except Exception as e:
                 await say(f"分段下載失敗（{str(e)[:120]}），改用 yt-dlp 下載…")
+                own = False
             else:
                 if subs:
-                    await _run(base + ["--skip-download", "--quiet"] + subs, 120)
-                return _cached(d), info
-        cmd = base + ["-o", "video.%(ext)s", "-N", str(PARTS), "--quiet", "--progress", "--newline",
-                      "--progress-template", "download:%(progress._percent_str)s"] + subs
-        if str(info.get("extractor_key", "")).lower().startswith("bilibili"):
-            cmd += ["--add-headers", "Range:bytes=0-"]   # B 站部分 CDN 沒這個會回 567
-        shown = [-10.0]
+                    await _run(yt + ["--load-info-json", str(d / "info.json"), "-P", str(d), "-f", f, "-S", srt,
+                                     "--skip-download", "--quiet"] + subs, 120)
+        if not own:
+            for i, (x, stem) in enumerate(zip(streams, stems)):
+                fid = f if len(streams) == 1 else str(x.get("format_id"))
+                cmd = yt + ["--load-info-json", str(d / "info.json"), "-P", str(d), "-f", fid, "-S", srt,
+                            "-o", f"{stem}.%(ext)s", "-N", str(PARTS), "--quiet", "--progress", "--newline",
+                            "--progress-template", "download:%(progress._percent_str)s"] + (subs if i == 0 else [])
+                if bili:
+                    cmd += ["--add-headers", "Range:bytes=0-"]   # B 站部分 CDN 沒這個會回 567
+                shown = [-10.0]
+                what = "" if len(streams) == 1 else ("畫面 " if i == 0 else "音軌 ")
 
-        async def prog(line: str) -> None:
-            m = re.search(r"([\d.]+)%", line)
-            if m and float(m.group(1)) - shown[0] >= 10:
-                shown[0] = float(m.group(1))
-                await say(f"下載 {m.group(1)}%")
+                async def prog(line: str, shown=shown, what=what) -> None:
+                    m = re.search(r"([\d.]+)%", line)
+                    if m and float(m.group(1)) - shown[0] >= 10:
+                        shown[0] = float(m.group(1))
+                        await say(f"下載{what}{m.group(1)}%")
 
-        try:
-            rc, _, err = await _run(cmd, 6 * 3600, prog, IDLE)
-        except TimeoutError:
-            raise RuntimeError(f"下載超過 {IDLE} 秒沒有進度") from None
+                try:
+                    rc, _, err = await _run(cmd, 6 * 3600, prog, IDLE)
+                except TimeoutError:
+                    raise RuntimeError(f"下載超過 {IDLE} 秒沒有進度") from None
+                if rc or not _done(d, stem):
+                    raise RuntimeError(f"下載失敗：{_last_err(err)}")
+        if len(streams) > 1:
+            await say("合併畫面和音軌…")
+            await merge(await ffmpeg(), _done(d, stems[0]), _done(d, stems[1]), d)
         v = _cached(d)
-        if rc or not v:
-            raise RuntimeError(f"下載失敗：{_last_err(err)}")
+        if not v:
+            raise RuntimeError("下載失敗：找不到下載好的影片檔")
         return v, info
 
 

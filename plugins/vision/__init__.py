@@ -531,7 +531,9 @@ def register(woof):
             if url:
                 if not url.lower().startswith(("http://", "https://")):
                     return {"output": "url 只接受 http:// 或 https://", "is_error": True}
-                path, info = await video.fetch(url, DATA / "spill" / "video", say)
+                h = args.get("height")
+                h = video.HEIGHT if h in (None, "") else max(144, min(int(h), 4320))
+                path, info = await video.fetch(url, DATA / "spill" / "video", say, h, bool(args.get("audio")))
             else:
                 path = Path(raw).expanduser()
                 if not path.is_absolute():
@@ -557,7 +559,8 @@ def register(woof):
                  f"畫面：{len(times)} 格拼成一張，左上角是時間" + ("" if (sw, sh) == im.size else f"，縮成 {sw}×{sh}")]
         if url:
             subs = sorted(p for p in path.parent.glob("sub.*") if p.suffix in (".vtt", ".srt"))
-            lines.append(f"影片檔：{path}" + (f"；字幕檔：{subs[0]}" if subs else "")
+            sound = "有音軌" if args.get("audio") else "只有畫面，沒有音軌；要聲音用 audio=true 重抓"
+            lines.append(f"影片檔：{path}（{sound}）" + (f"；字幕檔：{subs[0]}" if subs else "")
                          + f"（放 {retention.VIDEO_DAYS} 天自動刪；要剪片、抽音訊等其他處理直接用這個檔，再看畫面用 path）")
             if args.get("times"):
                 lo, hi = min(times) - 5, max(times) + 5
@@ -679,6 +682,8 @@ def register(woof):
             "frames": {"type": "integer", "description": f"抽幾格，預設 9，最多 {video.MAX_FRAMES}；格數越少每格越大"},
             "times": {"type": "array", "items": {"type": "number"}, "description": "只看這幾秒的畫面（不用 start／end／frames）"},
             "question": {"type": "string", "description": "看完要回答的問題"},
+            "audio": {"type": "boolean", "description": "網址影片連音軌一起下載（之後要抽音訊、剪有聲片段時用）；預設只抓畫面"},
+            "height": {"type": "integer", "description": f"網址影片畫質上限（像素高），預設 {video.HEIGHT}"},
         }},
         watch_video,
     )
