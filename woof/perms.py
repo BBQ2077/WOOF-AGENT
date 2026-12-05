@@ -205,18 +205,47 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
     return False
 
 
-def _script_of(cmd: str, cwd: str) -> list[str]:
-    """指令執行的是本機腳本（.py .sh .bat .ps1 .js）時，把腳本內容也拿來檢查。"""
+_SCRIPT_EXT = r"\.(?:py|sh|bash|bat|cmd|ps1|psm1|js|mjs|cjs|ts|mts|cts)"
+_SCRIPT = re.compile(r'"([^"]+' + _SCRIPT_EXT + r')"|\'([^\']+' + _SCRIPT_EXT + r")'|([^\s'\"]+" + _SCRIPT_EXT + r")\b", re.I)
+_CD_ARG = re.compile(r"(?:^|\s)(?:cd|pushd|chdir|set-location|sl)\s+(?:/d\s+)?(\"[^\"]+\"|'[^']+'|\S+)", re.I)
+
+
+def _abs_path(p: str, here: str) -> str:
+    """指令裡寫的路徑換成實際位置：/c/…（bash）、~、相對路徑（照目前所在的資料夾）"""
     import os
 
-    out = []
-    for t in re.findall(r"[^\s'\"]+\.(?:py|sh|bash|bat|cmd|ps1|js|mjs|cjs)\b", cmd, re.I):
-        p = t if os.path.isabs(t) or re.match(r"[a-zA-Z]:", t) else os.path.join(cwd or os.getcwd(), t)
-        try:
-            if os.path.getsize(p) <= 512_000:
-                out.append(open(p, encoding="utf-8", errors="replace").read())
-        except OSError:
-            pass
+    p = p.strip("'\"").replace("\\", "/")
+    m = re.match(r"^/([a-zA-Z])(/|$)", p)
+    if m:
+        p = m.group(1) + ":/" + p[3:]
+    if p.startswith("~"):
+        p = os.path.expanduser("~") + p[1:]
+    if not (re.match(r"[a-zA-Z]:", p) or p.startswith("/")):
+        p = os.path.join(here or os.getcwd(), p)
+    return os.path.normpath(p)
+
+
+def _script_of(cmd: str, cwd: str) -> list[str]:
+    """指令執行的是本機腳本（.py .sh .bat .ps1 .js .ts…）時，把腳本內容也拿來檢查。
+    跟著指令裡的 cd／pushd 走（cd 專案 && node scratch/x.mjs），不然會到別的資料夾找、找不到就漏掉"""
+    import os
+
+    out, seen = [], set()
+    here = _abs_path(cwd, "") if cwd else os.getcwd()
+    for seg in re.split(r"&&|\|\||;|\n|\|", cmd):
+        mcd = _CD_ARG.search(seg)
+        if mcd:
+            here = _abs_path(mcd.group(1), here)
+        for m in _SCRIPT.finditer(seg):
+            p = _abs_path(next(g for g in m.groups() if g), here)
+            if p in seen:
+                continue
+            seen.add(p)
+            try:
+                if os.path.getsize(p) <= 512_000:
+                    out.append(open(p, encoding="utf-8", errors="replace").read())
+            except OSError:
+                pass
     return out
 
 

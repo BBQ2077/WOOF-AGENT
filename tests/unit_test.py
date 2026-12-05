@@ -52,6 +52,26 @@ class Perms(unittest.TestCase):
         self.assertEqual(self.d("auto", "terminal", {"command": "format c:"}), "deny")
         self.assertEqual(self.d("auto", "terminal", {"command": "sudo shutdown now"}), "deny")
 
+    def test_script_followed_through_cd(self):
+        """腳本裡的刪除也算：cd 專案 && node 相對路徑、bash 風格 /c/、~、含空格的路徑都要找得到腳本（只判斷，不執行）"""
+        proj = Path(tempfile.mkdtemp(prefix="woof_scr_")) / "my proj"
+        (proj / "scratch").mkdir(parents=True)
+        (proj / "scratch" / "x.mjs").write_text("import fs from 'node:fs';\nfs.rmSync('C:/', {recursive: true});\n", encoding="utf-8")
+        (proj / "scratch" / "ok.mjs").write_text("const ri = t.indexOf('a'); console.log(t.slice(ri).replace(/;\\s*$/, ''));\n",
+                                                 encoding="utf-8")
+        fwd = proj.as_posix()
+        bash = "/" + fwd[0].lower() + fwd[2:]
+        home = Path.home().as_posix()
+        tilde = "~" + fwd[len(home):] if fwd.lower().startswith(home.lower()) else fwd
+
+        def dec(cmd, wd=None):
+            return perms.decide("auto", "terminal", {"command": cmd, **({"workdir": wd} if wd else {})}, cwd=str(ROOT))["decision"]
+        for c, wd in ((f'cd "{fwd}" && node scratch/x.mjs', None), (f"cd '{bash}' && node scratch/x.mjs", None),
+                      ("node scratch/x.mjs", bash), ("node scratch/x.mjs", tilde), (f'node "{fwd}/scratch/x.mjs"', None),
+                      (f'pushd "{fwd}/scratch"; node ./x.mjs', None)):
+            self.assertEqual(dec(c, wd), "deny", (c, wd))
+        self.assertNotEqual(dec(f'cd "{fwd}" && node scratch/ok.mjs'), "deny")
+
     def test_hardline_targets(self):
         """只看判斷結果，不執行任何指令。刪除看目標：磁碟根目錄、家目錄、系統資料夾擋，專案裡的照常。"""
         for c in ("rm -rf /c/*", "rm -rf 'D:\\'", "rm -rf $HOME", "cd /c && rm -rf *", "cmd //c rd /s /q D:\\",
