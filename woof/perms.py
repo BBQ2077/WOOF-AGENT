@@ -93,8 +93,11 @@ HARDLINE = [
 ]
 HARD_DEL = "刪除整顆磁碟、家目錄或系統資料夾"
 # 會刪東西的寫法（bash、cmd、PowerShell、Python、Node）
+# 短的指令名（rm、del、ri…）後面接 = , ) ( . [ : 是程式碼裡的變數或函式名（const ri=…、slice(ri,mi)），不是指令
+_NOT_CMD = r"(?!\s*=(?!=)|[,)(.\[:])"
 _DEL_VERB = re.compile(
-    r"(?<![\w.-])(?:rm|shred|srm|rimraf|sdelete)\b|(?<![\w.-])(?:rd|rmdir|del|erase)\b|\bremove-item\b|(?<![\w.-])ri\b"
+    r"(?<![\w.$-])(?:rm|shred|srm|rimraf|sdelete)\b" + _NOT_CMD + r"|(?<![\w.$-])(?:rd|rmdir|del|erase)\b" + _NOT_CMD
+    + r"|\bremove-item\b|(?<![\w.$-])ri\b" + _NOT_CMD +
     r"|\bfind\b.*\s-delete\b|\bfind\b.*-exec\s+rm\b|\brobocopy\b.*\s/(?:mir|purge)\b"
     r"|\brmtree\b|\bos\.remove|\bos\.unlink|\bunlink\(|\.rmsync\b|\.rmdirsync\b|\bfs\.rm\b|\bremove_dir_all\b|\bdeletetree\b")
 _CMD_VERB = re.compile(r"(?<![\w.-])(?:rd|rmdir|del|erase|robocopy|cmd)\b")   # cmd 語法：/s /q 是參數不是磁碟
@@ -186,7 +189,7 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
         # $X/ 、${X}/*：變數是空的就變成刪根目錄（常見的大災難寫法）
         if re.search(r"\$\{?\w+\}?['\"]?/\*?(?=$|[\s'\"])", seg):
             return True
-        toks = [x for x in re.split(r"[\s=]+|(?<=\()", seg) if x]   # rmtree('C:/') 拆出 'C:/')
+        toks = [x for x in re.split(r"[\s=,]+|(?<=\()", seg) if x]   # rmtree('C:/')、rmSync('C:/',{…}) 拆出 C:/
         for t in toks:
             if t.startswith("-") and not t.startswith("-/"):
                 continue

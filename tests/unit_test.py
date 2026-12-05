@@ -56,8 +56,13 @@ class Perms(unittest.TestCase):
         """只看判斷結果，不執行任何指令。刪除看目標：磁碟根目錄、家目錄、系統資料夾擋，專案裡的照常。"""
         for c in ("rm -rf /c/*", "rm -rf 'D:\\'", "rm -rf $HOME", "cd /c && rm -rf *", "cmd //c rd /s /q D:\\",
                   "powershell Get-ChildItem C:\\ | Remove-Item -Recurse -Force", "format d: /q", "rm -rf \"$DIR/\"*",
-                  "python -c \"import shutil; shutil.rmtree('C:/')\"", "vssadmin delete shadows /all"):
+                  "python -c \"import shutil; shutil.rmtree('C:/')\"", "vssadmin delete shadows /all",
+                  "node -e \"require('fs').rmSync('C:/',{recursive:true})\"", "get-childitem C:/ | ri -recurse"):
             self.assertEqual(self.d("auto", "terminal", {"command": c}), "deny", c)
+        # 程式碼裡叫 ri、rd、rm 的變數不是刪除指令；正規表示式 /;\s*$/ 裡的 ; 和 / 也不是
+        for c in ("node -e \"const ri=t.indexOf('x')+15, mi=2; const raw=JSON.parse(t.slice(ri,mi).replace(/;\\s*$/,''))\"",
+                  "node -e \"const rd=1, ri=2; console.log(rd/ri)\"", "$ri = 1; ls /"):
+            self.assertNotEqual(self.d("auto", "terminal", {"command": c}), "deny", c)
         self.assertEqual(self.d("auto", "terminal", {"command": "rm -rf *", "workdir": "C:/"}), "deny")
         for c in ("rm -rf build", "cmd //c rd /s /q build", "rm -rf ~/proj/tmp", "cd /c/x/proj && rm -rf *", "find . -name '*.pyc' -delete",
                   "du -sh /c/*", "rm -rf $X"):

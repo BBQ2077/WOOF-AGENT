@@ -1007,10 +1007,16 @@ async def patch_session(sid: str, body: dict):
         from . import perms
         allowed["perm"] = allowed["perm"] if allowed["perm"] in perms.MODES else perms.settings()["default_mode"]
         reset_allow_all(sid)
+    old_model = (store.get_session(sid) or {}).get("model") if "model" in allowed else None
     s = store.update_session(sid, **allowed)
     if s is None:
         raise HTTPException(404)
     await broadcast({"type": "session_updated", "session": s})
+    if "model" in allowed and allowed["model"] and allowed["model"] != old_model:
+        # 換了模型：舊模型正在寫的摘要停掉，下一則訊息用新模型壓縮
+        if any(await REG.events.collect("compact_stop", sid, "model", str(allowed["model"]))):
+            await broadcast({"type": "notice", "session_id": sid,
+                             "text": "換了模型，舊模型正在寫的摘要已停止；下一則訊息用新模型壓縮"})
     return s
 
 
@@ -1026,6 +1032,7 @@ async def _purge_sessions(ids: list[str]) -> int:
         t = RUNS.get(x)
         if t and not t.done():
             t.cancel()
+        await REG.events.collect("compact_stop", x, "delete", "")   # 背景壓縮、排著的重寫一起停（不然會讀到刪掉的圖）
         procs.stop_session_tasks(x, include_background=True)
         for tid in [k for k, v in procs.TASKS.items() if v.session_id == x]:
             procs.TASKS.pop(tid, None)
@@ -3094,6 +3101,14 @@ async def compact_session(sid: str):
     ctx.emit = emit
     done = await REG.events.collect("force_compact", ctx)
     return {"ok": any(done), "reason": getattr(ctx, "compact_reason", ""), "count": getattr(ctx, "compact_count", 0)}
+
+
+@app.post("/api/sessions/{sid}/compact/stop")
+async def compact_stop(sid: str):
+    """停止這個對話正在寫的摘要：這一則照原文送，下一則訊息再自動壓縮"""
+    if store.get_session(sid) is None:
+        raise HTTPException(404)
+    return {"ok": any(await REG.events.collect("compact_stop", sid, "user", ""))}
 
 
 @app.websocket("/ws")

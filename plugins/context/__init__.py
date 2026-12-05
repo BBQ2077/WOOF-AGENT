@@ -30,6 +30,11 @@ import time
 from types import SimpleNamespace
 
 _bg: dict[str, asyncio.Task] = {}
+STALL_RETRIES = 2   # 摘要模型逾時（開始回應前、回應中途沒動靜）最多重送幾次
+# 正在寫摘要的那一份（自己一個 task：停止壓縮只取消它，回合照常往下）→ (task, 用的模型 id, 啟動它的 task)
+_jobs: dict[str, tuple] = {}
+# 使用者按了停止（或換了模型）：記下當時最後一則使用者訊息，同一則訊息裡不再自動壓縮，下一則訊息才再壓
+_stopped: dict[str, int] = {}
 # 自動壓縮連續沒成功的次數：失敗過就不在回合中每一步重試（每次都要付錢），等這一步結束後再試一次；
 # 那一次模型還是寫不出來，就用程式整理的摘要（_fallback_text），上下文不會一直堆。成功就歸零
 _fails: dict[str, int] = {}
@@ -550,23 +555,35 @@ def register(woof):
     async def _call(ctx, req: dict, msgs: list[dict], stat: list[int]):
         from woof.agent import loop
 
-        n = 0
+        n = stalls = errs = 0
         while True:
             try:
+                # SDK 不自己偷偷重試：重送幾次都在這裡算、畫面看得到；第 n 次重送等待上限照「重試時每次多等」加長
                 return await loop.complete(req["use"], req["system"], msgs, tools=req["specs"], effort=req["effort"],
-                                           session_id=ctx.session_id, kind="compact")
+                                           session_id=ctx.session_id, kind="compact", retry=n, sdk_retry=0)
             except loop.ToolCallInstead:
                 return None
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                # 連線、限流、伺服器暫時出錯：跟主對話一樣等一下重送同一份（設定 → 一般的重試次數）
-                if n >= loop.api_retries() or not loop.is_transient_error(e):
+                # 連線、限流、伺服器暫時出錯：等一下重送同一份（設定 → 一般的重試次數）。
+                # 逾時（模型沒動靜）最多重送 STALL_RETRIES 次：每次都要等好幾分鐘，這次就先放棄，下一則訊息再壓
+                if not loop.is_transient_error(e):
                     raise
+                if isinstance(e, loop.StallTimeout):
+                    stalls += 1
+                    if stalls > STALL_RETRIES:
+                        raise
+                    left = f"{stalls}/{STALL_RETRIES}"
+                else:
+                    errs += 1
+                    if errs > loop.api_retries():
+                        raise
+                    left = f"{errs}/{loop.api_retries()}"
                 n += 1
                 wait = loop.retry_wait(e, n)
                 await ctx.emit({"type": "notice", "session_id": ctx.session_id,
-                                "text": f"摘要模型暫時失敗（{str(e)[:120]}），{wait} 秒後重送（{n}/{loop.api_retries()}）"})
+                                "text": f"摘要模型暫時失敗（{str(e)[:120]}），{wait} 秒後重送（{left}）"})
                 await asyncio.sleep(wait)
             finally:
                 u = loop.AUX_USAGE.pop(ctx.session_id, None) or {}
@@ -664,7 +681,7 @@ def register(woof):
         """在背景壓縮；同一個對話已經有一個在跑就不再開"""
         sid = ctx.session_id
         t = _bg.get(sid)
-        if t and not t.done():
+        if (t and not t.done()) or _paused(sid):
             return
         _bg[sid] = asyncio.create_task(_precompact(sid, ctx.model_cfg, ctx.registry, ctx.emit,
                                                    mid=bool(getattr(ctx, "mid_turn", False))))
@@ -683,7 +700,10 @@ def register(woof):
         """在背景請模型重寫程式整理的摘要（不擋對話）；同一個對話已經排了就不再排"""
         sid = ctx.session_id
         t = _redo_t.get(sid)
-        if t and not t.done() and t is not asyncio.current_task():
+        me = asyncio.current_task()
+        j = _jobs.get(sid)
+        owner = j[2] if j and j[0] is me else None   # 摘要在自己的 task 寫：啟動它的那個（重寫 task 本身）也算自己
+        if t and not t.done() and t is not me and t is not owner:
             return
         model, registry, emit = ctx.model_cfg, ctx.registry, ctx.emit
 
@@ -736,6 +756,49 @@ def register(woof):
         except Exception:
             pass
 
+    def _last_user(sid: str) -> int:
+        from woof import store
+
+        for m in reversed(store.get_messages(sid)):
+            if m["role"] == "user" and not (m.get("meta") or {}).get("internal"):
+                return int(m["id"])
+        return 0
+
+    def _paused(sid: str) -> bool:
+        """使用者停止過壓縮、之後還沒傳新訊息：這一則照原文送，不再自動壓縮"""
+        if sid not in _stopped:
+            return False
+        if _stopped[sid] == _last_user(sid):
+            return True
+        _stopped.pop(sid, None)
+        return False
+
+    async def stop(sid: str, why: str = "user", model: str = "") -> bool:
+        """停止這個對話正在寫的摘要（使用者按停止、換了模型、對話被刪）。
+        換模型時，正在跑的是別的模型（輔助模型指定的不算）才停；排著的背景重寫一起取消，之後照新模型重排"""
+        from woof.agent.loop import aux_model
+
+        job = _jobs.get(sid)
+        if why == "model":
+            if aux_model("compact", None) or not job or job[1] == model:
+                return False
+        hit = False
+        if job and not job[0].done():
+            job[0].cancel()
+            hit = True
+        # 背景那個 task 可能有回合在等它（取消它回合會一起被停）：只取消裡面寫摘要的那一份，它自己會正常結束；對話刪了才整個取消
+        for d in (_redo_t, _bg) if why == "delete" else (_redo_t,):
+            t = d.get(sid)
+            if t and not t.done() and t is not asyncio.current_task():
+                t.cancel()
+                hit = True
+        if why == "delete":
+            for d in (_bg, _redo_t, _redo_snap, _fails, _stopped, _jobs, _last_done, _locks):
+                d.pop(sid, None)
+        elif hit:
+            _stopped[sid] = _last_user(sid)
+        return hit
+
     async def prepare_turn(ctx):
         from woof.agent.loop import COMPACTING
 
@@ -744,6 +807,8 @@ def register(woof):
         running = bool(pending_bg and not pending_bg.done())
         force = bool(getattr(ctx, "force_compact", False))
         manual = bool(getattr(ctx, "manual", False))
+        if not manual and _paused(sid):
+            return None
         if not force and not manual and not getattr(ctx, "is_bg", False):
             # 回合開始、回合中每一步：超過門檻就交給背景寫摘要，這一步照常送（不等）；
             # 背景寫好後，下一次送出自動換成「摘要＋最近幾則」。用量到等待線還沒好，才停下來等
@@ -759,11 +824,13 @@ def register(woof):
                 return None
             if running:
                 await pending_bg
+                if _paused(sid):
+                    return None
                 if _used_ratio(sid, ctx.model_cfg) < _wait_at():
                     return True
         elif force and not manual and running:
             await pending_bg   # 上下文已經爆了，背景那份正在寫：等它好就用，不重複壓縮
-            return True
+            return None if _paused(sid) else True
         if manual and sid in COMPACTING:
             ctx.compact_reason = "這個對話正在壓縮，等這次做完；不會重複壓縮"
             return
@@ -773,13 +840,29 @@ def register(woof):
                 ctx.compact_reason = "剛壓縮完，不用再壓一次"
                 return
             try:
-                if manual or getattr(ctx, "is_bg", False):
+                # 寫摘要放在自己的 task：按「停止」只取消它，回合（或手動壓縮的請求）照常往下；回合本身被停就一起停
+                job = asyncio.create_task(_compact(ctx))
+                _jobs[sid] = (job, str(ctx.model_cfg.get("id") or ""), asyncio.current_task())
+                try:
+                    await asyncio.wait({job}, timeout=GUARD_TIMEOUT if manual or getattr(ctx, "is_bg", False) else None)
+                except asyncio.CancelledError:
+                    job.cancel()
+                    raise
+                finally:
+                    if _jobs.get(sid, (None,))[0] is job:
+                        _jobs.pop(sid, None)
+                if not job.done():
+                    job.cancel()
+                    raise RuntimeError(f"壓縮超過 {GUARD_TIMEOUT // 60} 分鐘沒做完，這次放棄；可以再壓一次")
+                if job.cancelled():
+                    ctx.compact_reason = "已停止壓縮"
                     try:
-                        done = await asyncio.wait_for(_compact(ctx), GUARD_TIMEOUT)
-                    except asyncio.TimeoutError:
-                        raise RuntimeError(f"壓縮超過 {GUARD_TIMEOUT // 60} 分鐘沒做完，這次放棄；可以再壓一次") from None
-                else:
-                    done = await _compact(ctx)
+                        await ctx.emit({"type": "notice", "session_id": sid,
+                                        "text": "壓縮已停止：這一則照原文送，下一則訊息再自動壓縮（用那時選的模型）"})
+                    except Exception:
+                        pass
+                    return None
+                done = job.result()
                 if done:
                     _last_done[sid] = time.time()
                     _fails.pop(sid, None)
@@ -1078,6 +1161,15 @@ def register(woof):
             return None
         return bool(await prepare_turn(ctx))   # 自動壓縮失敗過（_fails）：回合中每一步不重試，回合結束再試
 
+    async def compact_stop(sid: str, why: str = "user", model: str = ""):
+        return await stop(sid, why, model)
+
+    async def on_session(action: str, s: dict):
+        if action == "delete" and s:
+            await stop(s["id"], "delete")
+
+    woof.on("compact_stop", compact_stop, order=20)
+    woof.on("on_session", on_session, order=20)
     woof.on("prepare_turn", prepare_turn, order=20)
     woof.on("after_turn", after_turn, order=20)
     woof.on("force_compact", force_compact, order=20)

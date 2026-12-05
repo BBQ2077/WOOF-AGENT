@@ -1852,6 +1852,9 @@ body.pane2 #paneA{padding:0}
 .bgrun .bg-who{flex:none;color:var(--acc);font-weight:600}
 .bgrun .bg-tx{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-family:var(--mono);font-size:11px;color:var(--faint)}
 .bgrun .bg-age{flex:none;margin-left:auto;color:var(--faint);font-variant-numeric:tabular-nums}
+.bgrun .bg-stop{flex:none;border:1px solid var(--line);background:none;color:var(--text);border-radius:var(--r-sm);padding:0 8px;font-size:11px;line-height:18px;cursor:pointer}
+.bgrun .bg-stop:hover{background:var(--hover)}
+.bgrun .bg-stop:disabled{opacity:.5;cursor:default}
 
 /* 回覆裡的本機檔案路徑：可點 */
 .md a.flink{color:var(--acc);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px;cursor:pointer;word-break:break-all}

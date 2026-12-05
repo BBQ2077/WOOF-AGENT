@@ -631,20 +631,24 @@ class ToolCallInstead(RuntimeError):
 
 async def complete(model_cfg: dict, system: str, messages: list[dict], max_text: int = 0, *,
                    tools: list[dict] | None = None, effort: Any = "__model__", session_id: str | None = None,
-                   kind: str = "aux") -> str:
+                   kind: str = "aux", retry: int = 0, sdk_retry: int | None = None) -> str:
     """一次性的模型呼叫（壓縮摘要、看圖等輔助工作用）。平常不帶工具。
     tools／effort／session_id：壓縮沿用主對話的快取時用——工具清單和思考強度要跟上一步一字不差，
-    模型若改去呼叫工具就丟 ToolCallInstead（不執行）。"""
+    模型若改去呼叫工具就丟 ToolCallInstead（不執行）。
+    retry＝呼叫端自己重試的第幾次（等待上限照「重試時每次多等」加長）；sdk_retry＝0 時 SDK 不自己偷偷重試。"""
     sd_tok, kd_tok = cachediag.SESSION.set(session_id), cachediag.KIND.set(kind)
+    sr_tok = SDK_RETRIES.set(sdk_retry) if sdk_retry is not None else None
     try:
         return await _complete(model_cfg, system, messages, tools, model_cfg.get("effort") if effort == "__model__" else effort,
-                               session_id)
+                               session_id, retry)
     finally:
         cachediag.SESSION.reset(sd_tok)
         cachediag.KIND.reset(kd_tok)
+        if sr_tok is not None:
+            SDK_RETRIES.reset(sr_tok)
 
 
-async def _complete(model_cfg: dict, system: str, messages: list[dict], tools, effort, session_id) -> str:
+async def _complete(model_cfg: dict, system: str, messages: list[dict], tools, effort, session_id, retry: int = 0) -> str:
     backend = model_cfg.get("provider")
     provider = REG.providers.get(backend)
     if provider is None:
@@ -652,7 +656,7 @@ async def _complete(model_cfg: dict, system: str, messages: list[dict], tools, e
                            "請在「設定 → 輔助模型」換一個")
     final = None
     from woof.tokens import estimate_messages, estimate_text
-    first_s, idle_s = wait_limits(estimate_messages(messages) + estimate_text(system))
+    first_s, idle_s = wait_limits(estimate_messages(messages) + estimate_text(system), retry)
     got = False
     # 呼叫端可以在 model_cfg 放 effort（例如寵物、五子棋照自己的設定）；沒放就不送，用模型預設
     try:
@@ -890,7 +894,7 @@ async def _approved(call: dict, ctx: TurnContext) -> tuple[bool, str]:
         s2 = set_allow_all(sid)
         if s2:
             await ctx.emit({"type": "session_updated", "session": s2})
-    return decision in ("allow", "always"), "使用者拒絕執行這個工具。"
+    return decision in ("allow", "always"), "使用者拒絕執行這個工具。不要換寫法、寫成腳本或改用其他工具做同一件事；需要的話問使用者。"
 
 
 async def _steer_skip(call: dict, ctx: TurnContext) -> dict:

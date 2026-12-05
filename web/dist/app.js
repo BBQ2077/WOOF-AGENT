@@ -1053,7 +1053,7 @@ function bgRunInfo() {
   const kids = S.sessions.filter((k) => k.parent === s.id && (S.running.has(k.id) || k.busy));
   const self = S.running.has(s.id) || s.busy;
   const a = S.act[s.id] || {};
-  if (s.compacting) return { who: '', label: '正在壓縮', text: '把較早的訊息寫成摘要，做完前不會重複壓縮', at: a.at || 0 };
+  if (s.compacting) return { who: '', label: '正在壓縮', text: '把較早的訊息寫成摘要，做完前不會重複壓縮', at: a.at || 0, stop: true };
   if (!kids.length && !self) return null;
   const lv = S.live[s.id];
   // 主對話正在串流字的時候不用這行（畫面本來就在動）
@@ -1070,7 +1070,10 @@ function renderBgRun() {
   if (el._k !== k) {
     el._k = k;
     el.innerHTML = `<i class="run"></i><span class="bg-who">${esc(i.label || (i.who ? `還在跑：${i.who}` : '還在跑'))}</span>`
-      + (i.text ? `<span class="bg-tx" title="${esc(i.text)}">${esc(i.text)}</span>` : '') + '<span class="bg-age"></span>';
+      + (i.text ? `<span class="bg-tx" title="${esc(i.text)}">${esc(i.text)}</span>` : '') + '<span class="bg-age"></span>'
+      + (i.stop ? '<button class="bg-stop" title="這一則照原文送，下一則訊息再自動壓縮（用那時選的模型）">停止</button>' : '');
+    const b = $('.bg-stop', el);
+    if (b) b.onclick = () => stopCompact(S.sid, b);
   }
   el.hidden = false;
   const age = $('.bg-age', el);
@@ -4488,6 +4491,14 @@ document.addEventListener('keydown', (e) => {
   if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); setSide(document.body.classList.contains('side-off')); }
 });
 
+async function stopCompact(sid, btn) {
+  if (!sid) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api('POST', '/api/sessions/' + sid + '/compact/stop');
+    if (!r.ok) notify('info', '沒有在壓縮', '這個對話目前沒有正在寫的摘要');
+  } catch (e) { notify('error', '停止壓縮失敗', e.message); if (btn) btn.disabled = false; }
+}
 const COMPACT_REQ = new Set();   // 這個畫面送出、還沒回來的手動壓縮（擋連按；後端另有鎖）
 async function compactNow() {
   if (!S.sid) { notify('warn', '還沒有對話可以壓縮'); return; }
@@ -4500,6 +4511,7 @@ async function compactNow() {
     const r = await api('POST', '/api/sessions/' + sid + '/compact');
     if (r.ok) { notify('ok', `已壓縮較早的 ${r.count} 則訊息`, '原始訊息還在，只是送給模型時改用摘要。'); await loadSessions(); renderMeter(); }
     else if (/^壓縮失敗/.test(r.reason || '')) notify('error', '壓縮失敗', `${r.reason.replace(/^壓縮失敗：/, '')}\n可以再按一次壓縮重試。`);
+    else if (r.reason === '已停止壓縮') notify('info', '已停止壓縮', '原文照送；之後可以再按壓縮，或等下一則訊息自動壓縮');
     else notify('info', '這次沒有壓縮', r.reason || '內容還不夠長，不需要壓縮');
   } catch (e) { notify('error', '壓縮失敗', `${e.message}\n可以再按一次壓縮重試。`); }
   finally {

@@ -2225,4 +2225,12 @@ window.WOOF_EN = {
 "私人資料夾": "Private folders",
 "私人資料夾例外": "Private folder exceptions",
 "這些資料夾不算私人，照一般規則。一行一個。": "These folders are not treated as private. One per line.",
+"正在壓縮": "Compacting",
+"把較早的訊息寫成摘要，做完前不會重複壓縮": "Summarizing earlier messages; won't start another until this one finishes",
+"這一則照原文送，下一則訊息再自動壓縮（用那時選的模型）": "This message is sent uncompacted; the next message compacts automatically (with the model selected then)",
+"沒有在壓縮": "Not compacting",
+"這個對話目前沒有正在寫的摘要": "This conversation has no summary being written",
+"停止壓縮失敗": "Couldn't stop compacting",
+"已停止壓縮": "Compacting stopped",
+"原文照送；之後可以再按壓縮，或等下一則訊息自動壓縮": "Sent uncompacted; press Compact again later, or let the next message compact automatically",
 };

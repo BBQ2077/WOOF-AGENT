@@ -177,6 +177,8 @@ class Flow(unittest.TestCase):
         C._bg.clear()
         C._redo_t.clear()
         C._redo_snap.clear()
+        C._jobs.clear()
+        C._stopped.clear()
         short = C.SHORT_SRC_TOK
         C.SHORT_SRC_TOK = 10 ** 9                        # 這裡的假摘要只有幾行，不檢查長度（test_two_bad_answers 另外測）
         self.addCleanup(setattr, C, "SHORT_SRC_TOK", short)
@@ -214,9 +216,9 @@ class Flow(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def fake_complete(self, replies):
-        async def complete(model, system, messages, tools=None, effort=None, session_id=None, kind=None):
+        async def complete(model, system, messages, tools=None, effort=None, session_id=None, kind=None, retry=0, sdk_retry=None):
             self.calls.append({"system": system, "messages": messages, "tools": tools, "effort": effort, "kind": kind,
-                               "ask": messages[-1]["content"][0]["text"]})
+                               "ask": messages[-1]["content"][0]["text"], "retry": retry, "sdk_retry": sdk_retry})
             n = sum(tokens.estimate_messages([m]) for m in messages)
             loop.AUX_USAGE[session_id] = {"input_tokens": n, "cache_read": n - 100}
             r = replies.pop(0)
@@ -642,6 +644,97 @@ class Background(unittest.TestCase):
         self.assertFalse(out["result"])
         self.assertFalse(out["bg_running"])
         self.assertIn("做 A", self.summ()["text"])
+
+    def test_stop_while_waiting(self):
+        """到等待線、回合在等摘要：按停止只停壓縮，這一步照原文送；同一則訊息裡不再壓，下一則訊息才壓"""
+        self.set_used(95000)
+        n = []
+
+        async def stuck(model, system, messages, *a, **k):
+            n.append(1)
+            await asyncio.Event().wait()
+
+        async def main():
+            with unittest.mock.patch.object(loop, "complete", stuck):
+                step = asyncio.create_task(self.hooks["mid_turn"](self.ctx))
+                await asyncio.sleep(0.05)
+                self.assertFalse(step.done())
+                self.assertTrue(await self.hooks["compact_stop"](self.sid, "user", ""))
+                r = await asyncio.wait_for(step, 2)
+                again = await self.hooks["mid_turn"](self.ctx)        # 同一回合下一步：不再壓
+                store.add_message(self.sid, "user", [{"type": "text", "text": "下一則"}])
+                nxt = asyncio.create_task(self.hooks["mid_turn"](self.ctx))
+                await asyncio.sleep(0.05)
+                started = len(n)
+                await self.hooks["compact_stop"](self.sid, "user", "")
+                await asyncio.wait_for(nxt, 2)
+                return r, again, started
+        r, again, started = asyncio.run(main())
+        self.assertFalse(r)
+        self.assertFalse(again)
+        self.assertEqual(started, 2)                                  # 下一則訊息又開始壓
+        self.assertEqual(self.summ()["text"], PREV)
+        self.assertIn("壓縮已停止", self.notices())
+
+    def test_model_switch_stops_old_model(self):
+        self.set_used(60000)
+
+        async def stuck(model, system, messages, *a, **k):
+            await asyncio.Event().wait()
+
+        async def main():
+            with unittest.mock.patch.object(loop, "complete", stuck):
+                await self.hooks["mid_turn"](self.ctx)                # 背景開始用 m 壓
+                await asyncio.sleep(0.05)
+                same = await self.hooks["compact_stop"](self.sid, "model", "m")
+                other = await self.hooks["compact_stop"](self.sid, "model", "m2")
+                await asyncio.wait_for(C._bg[self.sid], 2)            # 背景那個 task 自己正常結束
+                return same, other
+        self.assertEqual(asyncio.run(main()), (False, True))
+        self.assertEqual(self.summ()["text"], PREV)
+
+    def test_delete_stops_background(self):
+        self.set_used(60000)
+
+        async def stuck(model, system, messages, *a, **k):
+            await asyncio.Event().wait()
+
+        async def main():
+            with unittest.mock.patch.object(loop, "complete", stuck):
+                await self.hooks["mid_turn"](self.ctx)
+                await asyncio.sleep(0.05)
+                bg = C._bg[self.sid]
+                await self.hooks["compact_stop"](self.sid, "delete", "")
+                await asyncio.sleep(0.05)
+                return bg.done()
+        self.assertTrue(asyncio.run(main()))
+        self.assertNotIn(self.sid, C._bg)
+
+
+class StallRetry(unittest.TestCase):
+    """摘要模型逾時最多重送 2 次；每次等待上限照「重試時每次多等」加長；SDK 不自己偷偷重試"""
+    run_with, summ, notices, fake_complete = Flow.run_with, Flow.summ, Flow.notices, Flow.fake_complete
+
+    def setUp(self):
+        Flow.setUp(self)
+        p = unittest.mock.patch.object(loop, "retry_wait", lambda e, n: 0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_stall_gives_up_after_two(self):
+        st = loop.StallTimeout("沒動靜")
+        self.run_with([st, st, st, "@@ 插 5\n3. 不該到這"])
+        self.assertEqual([c["retry"] for c in self.calls], [0, 1, 2])
+        self.assertEqual({c["sdk_retry"] for c in self.calls}, {0})
+        self.assertIn("（2/2）", self.notices())
+        self.assertNotIn("不該到這", self.summ()["text"])             # 第三次逾時就放棄（手動壓縮改用程式整理的摘要）
+
+    def test_other_errors_follow_api_retries(self):
+        err = TimeoutError("連線逾時")   # 不是 StallTimeout：照一般的重試次數
+        with unittest.mock.patch.object(loop, "api_retries", lambda: 3):
+            self.run_with([err, err, err, "@@ 插 5\n3. 第四次寫好"])
+        self.assertEqual(len(self.calls), 4)
+        self.assertIn("第四次寫好", self.summ()["text"])
 
 
 
