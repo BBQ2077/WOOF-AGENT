@@ -69,6 +69,33 @@ class Perms(unittest.TestCase):
         self.assertEqual(perms.decide("auto_ask", "terminal", {"command": "rm -rf ~/work"}, cwd=os.path.expanduser("~/work/proj"))["decision"], "ask")
         self.assertEqual(perms.decide("edits", "terminal", {"command": "rm -rf /d/tools/runtimes/old"})["decision"], "ask")
 
+    def test_delete_edge_forms(self):
+        """括號、{ }、if 裡的 cd，xargs、重導向、rm.exe、背景 &、/usr 這類不確定位置的路徑"""
+        wd = os.path.expanduser("~/work/proj")
+
+        def dec(c):
+            return perms.decide("auto_ask", "terminal", {"command": c}, cwd=wd)["decision"]
+        for c in ("(cd / && rm -rf *)", "{ cd /; rm -rf *; }", "rm.exe -rf /", "rm -rf build & cd / && rm -rf *"):
+            self.assertEqual(dec(c), "deny", c)
+        for c in ("(cd ~/Documents/x && rm -rf *)", "if true; then cd /d/data/a/b; fi; rm -rf *", "xargs rm -rf < list.txt",
+                  "rm -rf /usr/lib/a/b/c", "cd /usr/lib && rm -rf a/b", "rm -rf build 2>&1 D:/x", "rm.exe -rf /d/data",
+                  "rm -rf C:/$Recycle.Bin/x/y", "rm -rf 'C:/Program Files (x86)/a/b'", "rm -rf C:/Windows.old/x/y", "rm -rf $(pwd)/../x"):
+            self.assertEqual(dec(c), "ask", c)
+        for c in ("rm -rf build > /dev/null 2>&1", "rm -rf build &> /dev/null", "rm -rf build >>log.txt", "rm.exe -rf build",
+                  "cd sub && rm -rf out", "rm -rf build dist .cache", "const rm = 1; ls /", "cd /d/tools/runtimes && rm -rf old"):
+            self.assertEqual(dec(c), "auto", c)
+
+    def test_code_operators_not_root(self):
+        """程式碼裡的 ROOT / sid、a * b、說明文字裡的 format D:YYYY 不是刪磁碟；寫成字串的 '/' 照樣擋"""
+        from woof import perms
+        for c in ("shutil.rmtree(ROOT / sid, ignore_errors=True)", "# kill / skill rmtree. A", "shutil.rmtree(out * 2)"):
+            self.assertFalse(perms._hard_delete(c, ""), c)
+        for c in ("shutil.rmtree('/')", "fs.rmSync('/', {recursive:true})", "os.system('rm -rf /')", "rm -rf /", "rd /s /q \\"):
+            self.assertTrue(perms._hard_delete(c, ""), c)
+        self.assertFalse(perms._match(perms.HARDLINE, "Converts to the PDF date format D:YYYYMMDD"))
+        for c in ("format C:", "format c: /q", "format d:/fs:ntfs"):
+            self.assertTrue(perms._match(perms.HARDLINE, c), c)
+
     def test_script_only_when_run(self):
         """只有真的執行的腳本才看內容：ls、grep、cp、diff 提到檔名不算；程式碼裡的 lambda f: 不是 F 槽（只判斷，不執行）"""
         d = Path(tempfile.mkdtemp(prefix="woof_scr_"))

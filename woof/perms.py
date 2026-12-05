@@ -61,7 +61,7 @@ TOOL_CAT = {
 # 危險指令：全自動以外，會自動執行的時候改成先問
 DANGER = [
     # git rm 只是從版本庫移除（檔案救得回來），不算；rm -f 刪單一檔案也不算
-    (r"(?<!\bgit )\brm\s+(?:-{1,2}[\w-]+\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b", "rm -rf 遞迴刪除"),
+    (r"(?<!\bgit )\brm(?:\.exe)?\s+(?:-{1,2}[\w-]+\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b", "rm -rf 遞迴刪除"),
     (r"\b(del|erase)\b(?=.*(?:\s/s\b|\*))", "del /s 大量刪除"),   # /q 只是不問確認，刪單一檔案常用，不算
     (r"\b(rd|rmdir)\s+.*?/s", "rmdir /s 刪除資料夾"),
     (r"Remove-Item\b.*-Recurse", "Remove-Item -Recurse 遞迴刪除"),
@@ -84,7 +84,7 @@ DANGER = [
 HARDLINE = [
     (r":\(\)\s*\{\s*:\|:&\s*\};:", "fork bomb"),
     (r"\bmkfs(\.\w+)?\b", "格式化磁碟"),
-    (r"\bformat(?:\.com)?\s+[a-z]:", "格式化磁碟"),
+    (r"\bformat(?:\.com)?\s+[a-z]:(?=$|[\s/\\'\"])", "格式化磁碟"),
     (r"\b(format-volume|clear-disk|initialize-disk|remove-partition|reset-physicaldisk)\b", "格式化／清除磁碟"),
     (r"\bdiskpart\b.*(\s/s\s|\bclean\b|\bformat\b|\bdelete\s+(partition|volume|disk)\b)|\b(clean|format\b.*fs=|delete\s+(partition|volume))\b.*\|\s*diskpart\b", "diskpart 清除磁碟"),
     (r"\bdd\b.*\bof=(/dev/(sd|nvme|hd|disk)|\\\\\.\\physicaldrive)", "直接覆寫磁碟"),
@@ -93,18 +93,18 @@ HARDLINE = [
 ]
 HARD_DEL = "刪除整顆磁碟、家目錄或系統資料夾"
 # 會刪東西的寫法（bash、cmd、PowerShell、Python、Node）
-# 短的指令名（rm、del、ri…）後面接 = , ) ( . [ : 是程式碼裡的變數或函式名（const ri=…、slice(ri,mi)），不是指令
-_NOT_CMD = r"(?!\s*=(?!=)|[,)(.\[:])"
+# 短的指令名（rm、del、ri…）後面接 = , ) ( . [ : 是程式碼裡的變數或函式名（const ri=…、slice(ri,mi)），不是指令；rm.exe 照樣是指令
+_NOT_CMD = r"(?!\s*=(?!=)|[,)(\[:]|\.(?!exe\b))"
 _DEL_VERB = re.compile(
-    r"(?<![\w.$-])(?:rm|shred|srm|rimraf|sdelete)\b" + _NOT_CMD + r"|(?<![\w.$-])(?:rd|rmdir|del|erase)\b" + _NOT_CMD
-    + r"|\bremove-item\b|(?<![\w.$-])ri\b" + _NOT_CMD +
+    r"(?<![\w.$-])(?:rm|srm|rd|rmdir|del|erase|ri)\b" + _NOT_CMD + r"|(?<![\w.$-])(?:shred|rimraf|sdelete)\b"
+    + r"|\bremove-item\b" +
     r"|\bfind\b.*\s-delete\b|\bfind\b.*-exec\s+rm\b|\brobocopy\b.*\s/(?:mir|purge)\b"
     r"|\brmtree\b|\bos\.remove|\bos\.unlink|\bunlink\(|\.rmsync\b|\.rmdirsync\b|\bfs\.rm\b|\bremove_dir_all\b|\bdeletetree\b")
 # shell 的刪除指令（不含 os.remove、rmtree 這類程式碼裡的）：不帶引號的 f: 只有跟在這些後面才是磁碟
-_SHELL_DEL = re.compile(r"(?<![\w.$-])(?:rm|shred|srm|rimraf|sdelete|rd|rmdir|del|erase|ri)\b" + _NOT_CMD
-                        + r"|\bremove-item\b|\bfind\b.*\s-delete\b|\brobocopy\b")
+_SHELL_DEL = re.compile(r"(?<![\w.$-])(?:rm|srm|rd|rmdir|del|erase|ri)\b" + _NOT_CMD
+                        + r"|(?<![\w.$-])(?:shred|rimraf|sdelete)\b|\bremove-item\b|\bfind\b.*\s-delete\b|\brobocopy\b")
 _CMD_VERB = re.compile(r"(?<![\w.-])(?:rd|rmdir|del|erase|robocopy|cmd)\b")   # cmd 語法：/s /q 是參數不是磁碟
-_CWD_VERB = re.compile(r"(?:^|\s)(?:cd|pushd|chdir|set-location|sl)\s+(?:/d\s+)?(\S+)")
+_CWD_VERB = re.compile(r"(?:^|[\s({])(?:cd|pushd|chdir|set-location|push-location|sl)\s+(?:/d\s+)?([^\s)}]+)")
 _HERE = {"*", ".", "./", "./*", "*.*", ".*", "./.*"}
 
 
@@ -181,7 +181,7 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
     home = _home()
     s = _expand(cmd, home)
     here = _norm_path(_expand(cwd, home)) if cwd else ""
-    for seg in re.split(r"&&|\|\||;|\n", s):
+    for seg in _SEG.split(s):
         mcd = _CWD_VERB.search(seg)
         if mcd and not _DEL_VERB.search(seg):
             here = _norm_path(mcd.group(1))
@@ -200,7 +200,7 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
             raw = t.strip("'\"`()[],;")
             if cmd_style and re.fullmatch(r"/[a-z]", raw):   # cmd 的 /s /q 是參數，不是磁碟
                 continue
-            if not shell and re.fullmatch(r"[a-zA-Z]:", t):   # 程式碼裡的 lambda f:、{a: …}，不是磁碟（寫成字串 'D:' 照樣算）
+            if not shell and re.fullmatch(r"[a-zA-Z]:|[/\\*.]", t):   # 程式碼裡的 lambda f:、ROOT / sid、a * b，不是磁碟（寫成字串 'D:'、'/' 照樣算）
                 continue
             if _protected(_norm_path(t), home):
                 return True
@@ -213,7 +213,9 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
 
 _SCRIPT_EXT = r"\.(?:py|sh|bash|bat|cmd|ps1|psm1|js|mjs|cjs|ts|mts|cts)"
 _SCRIPT = re.compile(r'"([^"]+' + _SCRIPT_EXT + r')"|\'([^\']+' + _SCRIPT_EXT + r")'|([^\s'\"]+" + _SCRIPT_EXT + r")\b", re.I)
-_CD_ARG = re.compile(r"(?:^|\s)(?:cd|pushd|chdir|set-location|sl)\s+(?:/d\s+)?(\"[^\"]+\"|'[^']+'|\S+)", re.I)
+_CD_ARG = re.compile(r"(?:^|[\s({])(?:cd|pushd|chdir|set-location|push-location|sl)\s+(?:/d\s+)?(\"[^\"]+\"|'[^']+'|[^\s)}]+)", re.I)
+# 指令分段：&&、||、;、換行、背景執行的 &（2>&1、&> 不算）
+_SEG = re.compile(r"&&|\|\||;|\n|(?<![>&<])&(?![>&])")
 
 
 def _abs_path(p: str, here: str) -> str:
@@ -251,7 +253,7 @@ def _script_of(cmd: str, cwd: str) -> list[str]:
 
     out, seen = [], set()
     here = _abs_path(cwd, "") if cwd else os.getcwd()
-    for seg in re.split(r"&&|\|\||;|\n|\|", cmd):
+    for seg in re.split(_SEG.pattern + r"|\|", cmd):
         mcd = _CD_ARG.search(seg)
         if mcd:
             here = _abs_path(mcd.group(1), here)
@@ -284,7 +286,8 @@ def _clear_outside(base: str, root: str) -> bool:
     parts = [x for x in p.split("/") if x]
     if len(parts) < 4 or not re.fullmatch(r"[a-z]:", parts[0]):   # 磁碟 + 至少 3 層
         return False
-    if parts[1] in ("windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information", "recovery"):
+    if parts[1].startswith(("windows", "program files", "programdata", "$", "system volume information", "recovery", "boot", "efi",
+                            "perflogs", "msocache", "config.msi", "onedrivetemp")):   # 系統資料夾（含 Windows.old、$Recycle.Bin…）
         return False
     home = os.path.normcase(os.path.realpath(os.path.expanduser("~"))).replace("\\", "/").rstrip("/")
     if p.startswith(home + "/"):
@@ -310,47 +313,55 @@ def _inside_only(cmd: str, cwd: str) -> bool:
 
     if not cwd:
         return False
-    # 變數、指令代換、上層、管線：執行前不知道會變成什麼。只看刪除那段和換資料夾那段，
-    # 其他段（echo exit=$?、grep … | head）不影響要刪的目標
-    unsure = re.compile(r"[$%`]|\.\.|\|")
+    # 變數、指令代換、上層、管線、括號、從檔案讀清單（xargs、<）：執行前不知道會變成什麼。
+    # 只看刪除那段和換資料夾那段，其他段（echo exit=$?、grep … | head）不影響要刪的目標
+    unsure = re.compile(r"[$%`|<(){}]|\.\.|\bxargs\b")
 
     def real(p):
         p = p.replace("\\", "/")
+        if p.startswith("?"):
+            return p
         m = re.match(r"^/([a-zA-Z])(/|$)", p)
         if m:
             p = m.group(1) + ":/" + p[3:]
         if p.startswith("~"):
             p = os.path.expanduser("~") + p[1:]
+        if p.startswith("/"):   # /usr、/tmp：Git Bash 對到安裝資料夾、WSL 又是另一處，不知道實際在哪
+            return "?" + p
         return os.path.normcase(os.path.realpath(p))
 
     root = real(cwd)
+    if root.startswith("?"):
+        return False
     here = root
-    for seg in re.split(r"&&|\|\||;|\n", cmd):
-        words = seg.split()
-        if not words:
+    for seg in _SEG.split(cmd):
+        if not seg.strip():
             continue
-        if words[0].lower() in ("cd", "pushd", "set-location", "push-location", "sl", "chdir"):
-            if unsure.search(seg):
+        mcd = _CD_ARG.search(seg)
+        if mcd:
+            if unsure.search(re.sub(r"^[\s({]+|[\s)}]+$", "", seg)) or _DEL_VERB.search(seg.lower()):
                 return False
-            arg = [w for w in words[1:] if w.lower() != "/d"]
-            if len(arg) != 1:
+            arg = [w for w in seg[mcd.end(1):].split() if w not in (")", "}")]
+            if arg:
                 return False
-            p = arg[0].strip("'\"")
-            here = real(p if os.path.isabs(p) or re.match(r"[a-zA-Z]:|/[a-zA-Z](/|$)|~", p) else os.path.join(here, p))
+            p = mcd.group(1).strip("'\"")
+            here = real(p if re.match(r"[a-zA-Z]:|[/\\\\]|~", p) else os.path.join(here, p))
             continue
         if not _DEL_VERB.search(seg.lower()):
             continue
         if unsure.search(seg):
             return False
         cmd_style = bool(_CMD_VERB.search(seg.lower())) and not re.search(r"(?<![\w.-])rm\b", seg.lower())
-        targets = [w.strip("'\"") for w in words if w.lower() not in _DEL_WORDS and not w.startswith("-")
-                   and not (cmd_style and re.fullmatch(r"/[a-zA-Z]", w))]
+        # 輸出重導向（> /dev/null、2>&1、>>log）不是要刪的目標
+        words = re.sub(r"\d*&>>?\s*\S+|\d*>>?&\d+|\d*>>?\s*(?![-&])\S+", " ", seg).split()
+        targets = [w.strip("'\"") for w in words if w.lower() not in _DEL_WORDS and w.lower() not in ("rm.exe", "then", "do", "else")
+                   and not w.startswith("-") and not (cmd_style and re.fullmatch(r"/[a-zA-Z]", w))]
         if not targets:
             return False
         for t in targets:
             if t.strip("/\\") in ("", "*", ".", ".*", "*.*") or re.fullmatch(r"\.?[/\\]\*?", t):   # 整個工作資料夾的內容
                 return False
-            full = t if os.path.isabs(t) or re.match(r"[a-zA-Z]:|/[a-zA-Z](/|$)|~", t) else os.path.join(here, t)
+            full = t if re.match(r"[a-zA-Z]:|[/\\\\]|~", t) else os.path.join(here, t)
             parts = re.split(r"[/\\]", full.replace("\\", "/"))
             gi = next((i for i, x in enumerate(parts) if _glob.has_magic(x)), None)
             base = real("/".join(parts[:gi]) if gi is not None else full)
