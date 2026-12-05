@@ -100,6 +100,9 @@ _DEL_VERB = re.compile(
     + r"|\bremove-item\b|(?<![\w.$-])ri\b" + _NOT_CMD +
     r"|\bfind\b.*\s-delete\b|\bfind\b.*-exec\s+rm\b|\brobocopy\b.*\s/(?:mir|purge)\b"
     r"|\brmtree\b|\bos\.remove|\bos\.unlink|\bunlink\(|\.rmsync\b|\.rmdirsync\b|\bfs\.rm\b|\bremove_dir_all\b|\bdeletetree\b")
+# shell 的刪除指令（不含 os.remove、rmtree 這類程式碼裡的）：不帶引號的 f: 只有跟在這些後面才是磁碟
+_SHELL_DEL = re.compile(r"(?<![\w.$-])(?:rm|shred|srm|rimraf|sdelete|rd|rmdir|del|erase|ri)\b" + _NOT_CMD
+                        + r"|\bremove-item\b|\bfind\b.*\s-delete\b|\brobocopy\b")
 _CMD_VERB = re.compile(r"(?<![\w.-])(?:rd|rmdir|del|erase|robocopy|cmd)\b")   # cmd 語法：/s /q 是參數不是磁碟
 _CWD_VERB = re.compile(r"(?:^|\s)(?:cd|pushd|chdir|set-location|sl)\s+(?:/d\s+)?(\S+)")
 _HERE = {"*", ".", "./", "./*", "*.*", ".*", "./.*"}
@@ -186,6 +189,7 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
         if not _DEL_VERB.search(seg):
             continue
         cmd_style = bool(_CMD_VERB.search(seg)) and not re.search(r"(?<![\w.-])rm\b", seg)
+        shell = bool(_SHELL_DEL.search(seg.lower()))
         # $X/ 、${X}/*：變數是空的就變成刪根目錄（常見的大災難寫法）
         if re.search(r"\$\{?\w+\}?['\"]?/\*?(?=$|[\s'\"])", seg):
             return True
@@ -195,6 +199,8 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
                 continue
             raw = t.strip("'\"`()[],;")
             if cmd_style and re.fullmatch(r"/[a-z]", raw):   # cmd 的 /s /q 是參數，不是磁碟
+                continue
+            if not shell and re.fullmatch(r"[a-zA-Z]:", t):   # 程式碼裡的 lambda f:、{a: …}，不是磁碟（寫成字串 'D:' 照樣算）
                 continue
             if _protected(_norm_path(t), home):
                 return True
@@ -225,6 +231,19 @@ def _abs_path(p: str, here: str) -> str:
     return os.path.normpath(p)
 
 
+# 會執行腳本的程式（第一個字是這些，或第一個字就是腳本本身，才算在執行；ls、grep、cp、diff 只是提到檔名）
+_RUNNER = re.compile(r"(?:python[\d.]*w?|py|node(?:js)?|deno|bun|tsx|ts-node|bash|sh|zsh|dash|pwsh|powershell|cmd|"
+                     r"source|\.|&|call|start|uv|uvx|npx|wsl|env|sudo|nohup|time|timeout|exec|cscript|wscript)(?:\.exe)?", re.I)
+
+
+def _runs_script(seg: str, start: int) -> bool:
+    words = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', seg[:start])
+    words = [w for w in words if not re.match(r"^\w+=", w)]   # FOO=1 python x.py
+    if not words:
+        return True   # 腳本本身就是第一個字（./x.sh、x.bat）
+    return bool(_RUNNER.fullmatch(re.split(r"[/\\]", words[0].strip("'\""))[-1]))
+
+
 def _script_of(cmd: str, cwd: str) -> list[str]:
     """指令執行的是本機腳本（.py .sh .bat .ps1 .js .ts…）時，把腳本內容也拿來檢查。
     跟著指令裡的 cd／pushd 走（cd 專案 && node scratch/x.mjs），不然會到別的資料夾找、找不到就漏掉"""
@@ -237,6 +256,8 @@ def _script_of(cmd: str, cwd: str) -> list[str]:
         if mcd:
             here = _abs_path(mcd.group(1), here)
         for m in _SCRIPT.finditer(seg):
+            if not _runs_script(seg, m.start()):
+                continue
             p = _abs_path(next(g for g in m.groups() if g), here)
             if p in seen:
                 continue

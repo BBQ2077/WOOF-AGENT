@@ -52,6 +52,23 @@ class Perms(unittest.TestCase):
         self.assertEqual(self.d("auto", "terminal", {"command": "format c:"}), "deny")
         self.assertEqual(self.d("auto", "terminal", {"command": "sudo shutdown now"}), "deny")
 
+    def test_script_only_when_run(self):
+        """只有真的執行的腳本才看內容：ls、grep、cp、diff 提到檔名不算；程式碼裡的 lambda f: 不是 F 槽（只判斷，不執行）"""
+        d = Path(tempfile.mkdtemp(prefix="woof_scr_"))
+        (d / "bad.py").write_text("import shutil\nshutil.rmtree('C:/')\n", encoding="utf-8")
+        (d / "bad.sh").write_text("rm -rf /\n", encoding="utf-8")
+        (d / "test_x.py").write_text("import os\nfix = lambda f: os.remove(f) is None\n", encoding="utf-8")
+        p = d.as_posix()
+
+        def dec(c):
+            return perms.decide("auto", "terminal", {"command": c}, cwd=str(ROOT))["decision"]
+        for c in (f"cd {p} && ls -la bad.py bad.sh; grep -c x bad.py; cp bad.py b2.py; diff -q bad.py b2.py",
+                  f"cd {p} && python -m pytest test_x.py -q", "python -c \"import os; list(map(lambda f: os.remove(f), ['a.txt']))\""):
+            self.assertNotEqual(dec(c), "deny", c)
+        for c in (f"cd {p} && python bad.py", f"cd {p} && FOO=1 uv run bad.py", f"cd {p} && ./bad.sh", f"cd {p} && sudo sh ./bad.sh",
+                  "python -c \"list(map(lambda f: shutil.rmtree('D:'), x))\"", "rd /s /q f:", "rm -rf d:"):
+            self.assertEqual(dec(c), "deny", c)
+
     def test_inside_delete_with_other_segments(self):
         """刪工作資料夾裡的東西，同一行其他段有 $?、管線不影響；刪除那段或 cd 那段本身看不出目標才問（只判斷，不執行）"""
         wd = "D:/proj/myapp"
