@@ -212,6 +212,7 @@ class FrozenTools(unittest.TestCase):
         self.gen["image"] = "img-b"
         note, told = self.loop.settings_note(store.get_session(self.sid))
         self.assertIn("tb", note)
+        self.assertIn('{"name":"tb","description":"tb 說明","parameters":{"type":"object"}}', note)   # 附完整說明，不用再 tool_describe
         self.assertIn("ta", note)
         self.assertIn("img-b", note)
         self.assertEqual(self.specs(), first)      # 清單不動

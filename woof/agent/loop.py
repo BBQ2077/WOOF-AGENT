@@ -290,6 +290,13 @@ async def tool_specs_for(ctx: TurnContext) -> list[dict]:
     return specs
 
 
+def tool_defs(names: list[str]) -> str:
+    """中途打開的工具的完整說明（名稱、說明、參數），寫進設定變更，模型不用再 tool_describe。"""
+    want = set(names)
+    return "\n".join(json.dumps({"name": t["name"], "description": t["description"], "parameters": t.get("schema") or {}},
+                                ensure_ascii=False, separators=(",", ":")) for t in REG.tool_specs() if t["name"] in want)
+
+
 def _has_call(specs: list[dict]) -> bool:
     return any(t.get("name") == "tool_call" for t in specs)
 
@@ -474,7 +481,7 @@ def settings_note(session: dict) -> tuple[str, dict]:
         g_on = sorted(n for n in was - set(dis) if n in REG.tools and n not in mine_off)
         g_off = sorted(n for n in set(dis) - was if n in REG.tools and n not in mine_on)
         if g_on:
-            lines.append(_P("tools_add_note", names="、".join(g_on)))
+            lines.append(_P("tools_add_note", names="、".join(g_on), defs=tool_defs(g_on)))
         if g_off:
             lines.append(_P("tools_off_note", names="、".join(g_off)))
     if has_call is not None:
@@ -482,7 +489,7 @@ def settings_note(session: dict) -> tuple[str, dict]:
     add = [n for n in (es.get("tools_add") or []) if n in REG.tools]
     new_add = [n for n in add if n not in (told.get("tools_add") or [])]
     if new_add:
-        lines.append(_P("tools_add_note", names="、".join(new_add)))
+        lines.append(_P("tools_add_note", names="、".join(new_add), defs=tool_defs(new_add)))
     if add or told.get("tools_add"):
         told["tools_add"] = add
     if not lines:

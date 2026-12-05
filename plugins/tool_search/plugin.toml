@@ -8,7 +8,7 @@ enabled = true
 type = "select"
 default = "自動"
 options = ["自動", "開啟", "關閉"]
-label = "自動＝延遲的工具說明合計超過門檻才啟用；開啟＝有可延遲的工具就啟用；關閉＝全部工具照常送出。沒關閉時工具清單一律帶 tool_describe、tool_call，對話中途開的工具不用換清單"
+label = "自動＝延遲的工具說明合計超過門檻才啟用；開啟＝有可延遲的工具就啟用；關閉＝全部工具照常送出。沒關閉時工具清單一律帶 tool_call，對話中途開的工具不用換清單"
 
 [settings.defer]
 type = "text"

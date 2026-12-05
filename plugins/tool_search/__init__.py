@@ -104,11 +104,11 @@ def register(woof):
         ]
 
     def _light_bridge() -> list[dict]:
-        """沒有延遲的工具時也留 tool_describe、tool_call（約 180 token，走快取）：對話中途打開的工具
-        不用換工具清單（換了整段快取重算），透過它們就能用，壓縮時才正式放進清單。"""
-        d, c = _bridge_specs([])[1:]
-        d = {**d, "description": "取得還不在工具清單裡的工具（對話中途打開的，設定變更會寫出名稱）的完整參數說明。用 tool_call 之前先呼叫。"}
-        return [d, c]
+        """沒有延遲的工具時也留 tool_call（約 90 token，走快取）：對話中途打開的工具不用換工具清單
+        （換了整段快取重算），完整參數說明寫在設定變更裡，透過它就能用，壓縮時才正式放進清單。"""
+        c = _bridge_specs([])[2]
+        return [{**c, "description": "執行還不在工具清單裡的工具（對話中途打開的，設定變更裡附了參數說明）。"
+                                    "calls 每一筆是 {name, arguments}；互不相關的呼叫可以一次放多筆（最多 10 筆）。"}]
 
     def tool_specs(specs, ctx):
         mode = str(woof.settings.get("mode") or "自動")
