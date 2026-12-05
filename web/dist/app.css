@@ -125,6 +125,12 @@ kbd{font-family:var(--mono);font-size:10px;color:var(--faint);border:1px solid v
 .md blockquote{border-left:3px solid var(--line2);padding-left:12px;color:var(--dim);margin:8px 0}
 .md a{color:var(--acc);text-decoration:none}.md a:hover{text-decoration:underline}
 .md img{max-width:100%;border-radius:var(--r)}
+.extblk{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;cursor:pointer;background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}
+.extblk.key{background:var(--err-bg);color:var(--err-text)}
+.extask ul{margin:6px 0 10px;padding-left:20px}
+.extask .exturl{padding:8px 10px;border:1px solid var(--line);border-radius:var(--r);word-break:break-all;font-size:12px;line-height:1.6;max-height:200px;overflow:auto}
+mark.u-key{background:color-mix(in srgb,var(--bad) 22%,transparent);color:var(--err-text);border-radius:3px}
+mark.u-warn{background:color-mix(in srgb,var(--warn) 25%,transparent);color:inherit;border-radius:3px}
 .md hr{border:0;border-top:1px solid var(--line);margin:14px 0}
 .cursor{display:inline-block;width:7px;height:1.05em;background:var(--text);vertical-align:text-bottom;margin-left:2px;animation:pulse 1s infinite;border-radius:1px}
 .think{margin:2px 0 5px;border-left:2px solid var(--line2);padding-left:10px}

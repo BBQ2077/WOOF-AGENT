@@ -811,11 +811,96 @@ function localHref(h) {
   const name = p.split(/[\\/]/).pop();
   return sandbox && REL_FILE.test(name) ? { rel: name } : null;   // sandbox:/mnt/data/x.html：只認檔名，在工作目錄找
 }
+// ── 外部網址檢查 ──
+// 模型如果被網頁、檔案裡藏的指令騙了，可能把資料塞進圖片或連結網址送出去；圖片一顯示就會向網址發請求。
+// 一般網址照常顯示，只有看起來夾帶資料的先擋下，使用者看過標色的網址再決定要不要載入／開啟。
+const URL_KEY_RE = /sk-ant-[A-Za-z0-9_-]{20,}|sk-(?:proj-|or-v1-)?[A-Za-z0-9_-]{20,}|nvapi-[A-Za-z0-9_-]{20,}|fc-[A-Za-z0-9]{20,}|tvly-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|hf_[A-Za-z0-9]{30,}|xai-[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}/g;
+const URL_SECRET_PARAM = /[?&#;](?:api[_-]?key|apikey|key|secret|token|access[_-]?token|access[_-]?key|password|passwd|auth)=([^&#]{12,})/gi;
+const URL_BLOB = /[A-Za-z0-9+/_=-]{48,}/g;
+const EXT_OK = new Set();   // 這次開著 WOOF 期間使用者看過、放行的網址
+const isExtUrl = (u) => /^\s*(?:https?:)?\/\//i.test(u) && !/^\s*(?:https?:)?\/\/(?:127\.0\.0\.1|localhost|\[::1\])[:/]/i.test(u);
+function urlRisk(u) {
+  const hits = [];
+  const add = (s, e, lvl, why) => hits.push({ s, e, lvl, why });
+  const host = (u.match(/^\s*(?:https?:)?\/\/[^/?#]*/i) || [''])[0].length;
+  for (const m of u.matchAll(URL_KEY_RE)) add(m.index, m.index + m[0].length, 'key', '金鑰格式（sk-、ghp_、AIza… 這類）');
+  for (const m of u.matchAll(URL_SECRET_PARAM)) { const s = m.index + m[0].length - m[1].length; add(s, s + m[1].length, 'key', '參數名稱是金鑰、密碼、token'); }
+  for (const m of u.slice(host).matchAll(URL_BLOB)) {   // 網域本身不算
+    if (!/\d/.test(m[0]) || !/[A-Za-z]/.test(m[0])) continue;
+    add(host + m.index, host + m.index + m[0].length, 'warn', '一長串編碼資料（可能只是圖片 ID、檔名，也可能是夾帶的資料）');
+  }
+  for (const m of u.matchAll(/[?&]([^=&#]*)=([^&#]*)/g)) {
+    let v = m[2];
+    try { v = decodeURIComponent(v.replace(/\+/g, ' ')); } catch {}
+    if ((/[^\x00-\x7f]/.test(v) && v.length >= 12) || (/\s/.test(v) && v.length >= 40)) {
+      const s = m.index + m[0].length - m[2].length; add(s, s + m[2].length, 'warn', '參數裡夾著一段文字');
+    }
+  }
+  hits.sort((a, b) => a.s - b.s || (a.lvl === 'key' ? -1 : 1));
+  return { hits, key: hits.some((h) => h.lvl === 'key'), whys: [...new Set(hits.map((h) => h.why))] };
+}
+function urlMarked(u, hits) {
+  let out = '', at = 0;
+  for (const h of hits) {
+    if (h.s < at) continue;   // 重疊的段落只標一次（金鑰優先）
+    out += esc(u.slice(at, h.s)) + `<mark class="u-${h.lvl}">${esc(u.slice(h.s, h.e))}</mark>`;
+    at = h.e;
+  }
+  return out + esc(u.slice(at));
+}
+async function askExt(u, what) {
+  const r = urlRisk(u);
+  return modal({
+    title: what === 'img' ? '已擋下外部圖片' : '這個連結的網址有可疑內容', wide: true, danger: r.key,
+    body: `<div class="extask"><p>${what === 'img' ? '載入圖片＝向這個網址發一次請求' : '開啟連結＝把這個網址送給對方網站'}，網址裡的內容對方都收得到。`
+      + '模型如果被網頁或檔案裡藏的指令騙了，可能把對話、檔案或金鑰塞進網址送出去。</p>'
+      + `<ul>${r.whys.map((w) => `<li>${esc(w)}</li>`).join('')}</ul><div class="exturl mono">${urlMarked(u, r.hits)}</div>`
+      + '<p class="foot"><mark class="u-key">紅色</mark>＝金鑰或密碼，很可能是外洩，不要放行。<mark class="u-warn">黃色</mark>＝也可能只是 ID、檔名，'
+      + '認得這個網站、內容看起來正常再放行。放行的網址這次開著 WOOF 期間不再擋。</p></div>',
+    ok: what === 'img' ? '載入圖片' : '開啟連結', cancel: '不要',
+  });
+}
+// md() 畫完以後：被擋的圖片換成提示，點了看原因再決定
+function guardExt(box) {
+  $$('[data-ext-url]', box).forEach((el) => {
+    const u = el.dataset.extUrl, attr = el.dataset.extAttr;
+    const put = () => { el.setAttribute(attr, u); el.removeAttribute('data-ext-url'); el.removeAttribute('data-ext-attr'); el.hidden = false; };
+    if (EXT_OK.has(u)) return put();
+    el.hidden = true;
+    const r = urlRisk(u);
+    let host = '';
+    try { host = new URL(u, location.href).host; } catch {}
+    const tip = document.createElement('span');
+    tip.className = 'extblk' + (r.key ? ' key' : '');
+    tip.textContent = `已擋下外部圖片 · ${host} · ${r.key ? '網址裡疑似有金鑰' : '網址裡有可疑內容'}（點一下看原因）`;
+    tip.onclick = async () => { if (await askExt(u, 'img')) { EXT_OK.add(u); tip.remove(); put(); } };
+    el.before(tip);
+  });
+}
+// 對話裡的外部連結：可疑的先跳說明，沒問題照常開
+async function openExtChecked(href, ev) {
+  if (!isExtUrl(href) || EXT_OK.has(href) || !urlRisk(href).hits.length) { if (!ev) window.open(href, '_blank'); return; }
+  if (ev) ev.preventDefault();
+  if (await askExt(href, 'link')) { EXT_OK.add(href); window.open(href, '_blank'); }
+}
+document.addEventListener('click', (e) => {
+  const a = e.target.closest && e.target.closest('.md a[href]');
+  if (a && !a.classList.contains('flink')) openExtChecked(a.getAttribute('href'), e);
+}, true);
 function mdLocalHook() {
   if (MD_LOCAL.hook) return;
   MD_LOCAL.hook = true;
   DOMPurify.addHook('uponSanitizeAttribute', (node, d) => {
-    if (!MD_LOCAL.on || (d.attrName !== 'href' && d.attrName !== 'src')) return;
+    if (!MD_LOCAL.on) return;
+    // 會自己發請求的屬性：srcset 裡的網址檢查不到，直接拿掉；style 裡的 url() 一樣
+    if (d.attrName === 'srcset' || (d.attrName === 'style' && /url\s*\(|image-set|@import/i.test(d.attrValue))) { d.keepAttr = false; return; }
+    const loads = d.attrName === 'src' || d.attrName === 'poster' || d.attrName === 'background'
+      || ((d.attrName === 'href' || d.attrName === 'xlink:href') && node.nodeName !== 'A');
+    if (loads && isExtUrl(d.attrValue) && !EXT_OK.has(d.attrValue.trim()) && urlRisk(d.attrValue.trim()).hits.length) {
+      node.setAttribute('data-ext-url', d.attrValue.trim()); node.setAttribute('data-ext-attr', d.attrName);
+      d.keepAttr = false; return;
+    }
+    if (d.attrName !== 'href' && d.attrName !== 'src') return;
     const l = localHref(d.attrValue);
     if (!l) return;
     if (d.attrName === 'src') { if (node.nodeName === 'IMG' && l.path) d.attrValue = fileUrl(l.path); return; }
@@ -885,7 +970,7 @@ function md(text, live) {
   if (html == null) {
     mdLocalHook();
     MD_LOCAL.on = true;
-    try { html = DOMPurify.sanitize(marked.parse(shown), { ADD_ATTR: ['target'] }); } finally { MD_LOCAL.on = false; }
+    try { html = DOMPurify.sanitize(marked.parse(shown), { ADD_ATTR: ['target'], FORBID_TAGS: ['style'] }); } finally { MD_LOCAL.on = false; }
     if (!live) { if (MD_HTML.size > 400) MD_HTML.clear(); MD_HTML.set(shown, html); }
   }
   const box = document.createElement('div');
@@ -893,6 +978,7 @@ function md(text, live) {
   box.innerHTML = html;
   $$('a', box).forEach((a) => a.setAttribute('target', '_blank'));
   linkPaths(box);
+  guardExt(box);
   attachMedia(box, text);
   // live＝串流中每一格都會重畫，程式碼上色很貴又看不出來，等定稿那次才做
   if (!live) $$('pre code', box).forEach((c) => {
@@ -5356,7 +5442,7 @@ function chatCtxItems(e) {
   }
   const a = !fl && e.target.closest('a[href]');
   if (a) {
-    items.push({ label: '開啟連結', run: () => window.open(a.href, '_blank') });
+    items.push({ label: '開啟連結', run: () => openExtChecked(a.href) });
     items.push({ icon: 'copy', label: '複製連結', run: () => copyText(a.href) });
   }
   const im = e.target.closest('img');

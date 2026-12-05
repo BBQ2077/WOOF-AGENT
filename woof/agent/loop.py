@@ -204,7 +204,8 @@ async def build_parts(ctx: TurnContext) -> list[dict]:
     parts = [{"key": "base", "source": "基礎提示詞", "text": ov if ov is not None else base_prompt(),
               "overridden": ov is not None}]
     parts.append({"key": "env", "source": "系統", "text": f"{model_identity(ctx.model_cfg)}\n對話開始日期：{now}；現在的日期與時間請用 current_time 工具查詢。\n工作目錄：{ctx.cwd}（相對路徑以這裡為準）"
-                  + (("\n" + _bt) if (_bt := _prompt_get("batch_tools")) else "")})
+                  + (("\n" + _bt) if (_bt := _prompt_get("batch_tools")) else "")
+                  + (("\n" + _tr) if (_tr := _prompt_get("trust")) else "")})
     # 提示詞檔（人物檔、設定檔、使用者檔、記憶檔）是核心的，不掛在任何插件上：
     # 關掉某個插件不該讓它們跟著從系統提示消失
     from woof import promptfiles as _pf
@@ -1106,6 +1107,15 @@ def _defang(text: str) -> str:
     return text
 
 
+def _defang_out(out):
+    """工具結果可能是純文字，也可能是圖文混合的清單（MCP、看圖）：裡面的文字都要處理。"""
+    if isinstance(out, str):
+        return _defang(out)
+    if isinstance(out, list):
+        return [{**x, "text": _defang(x["text"])} if isinstance(x, dict) and isinstance(x.get("text"), str) else x for x in out]
+    return out
+
+
 def _user_tag_from(session_id: str, rows: list[dict]) -> int:
     """從哪一則訊息起加標記。有這個功能以前的對話，從現在最後一則起：已經送過的訊息一個字都不改，快取和 Claude 的思考才不會斷。"""
     s = store.get_session(session_id) or {}
@@ -1137,8 +1147,7 @@ def history(session_id: str) -> list[dict]:
             if tag:
                 content = [*content, {"type": "text", "text": "【/內部指令】", "_wrap": True}]
         elif m["role"] == "tool" and int(m["id"]) >= tag_from:
-            content = [{**b, "output": _defang(b["output"])} if b.get("type") == "tool_result" and isinstance(b.get("output"), str)
-                       else b for b in content]
+            content = [{**b, "output": _defang_out(b["output"])} if b.get("type") == "tool_result" else b for b in content]
         elif m["role"] == "user":
             if tag:
                 content = _tagged("steer_tag" if meta.get("steer") else "user_tag", content)
