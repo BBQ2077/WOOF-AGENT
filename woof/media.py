@@ -27,6 +27,16 @@ MEDIA = DATA / "media"
 _IMG = re.compile(r"(^|[-_/.:])(image|img|imagen|dall-?e|gpt-image|flux|sdxl|stable-diffusion|seedream|ideogram|recraft)([-_/.:\d]|$)", re.I)
 _VID = re.compile(r"(^|[-_/.:])(video|veo|kling|sora|seedance|hailuo|wan2|cogvideo|gemini-omni)([-_/.:\d]|$)", re.I)
 KIND_LABEL = {"image": "生圖", "video": "影片"}
+GEN_LABEL = None   # 生圖／影片插件載入後設成 (kind) -> 目前生成模型的名稱
+GEN_TOOL = {"image": "image_generate", "video": "video_generate"}
+
+
+def gen_labels() -> dict:
+    """目前負責生圖、生影片的模型名稱（工具沒載入的不列）。"""
+    from .loader import REG
+    if not GEN_LABEL:
+        return {}
+    return {k: GEN_LABEL(k) for k, t in GEN_TOOL.items() if t in REG.tools}
 
 
 def kind_of(m: dict | None) -> str:

@@ -77,6 +77,12 @@ def register(woof):
         return {"output": f"已生成影片（{m.get('label', m['id'])}，{r['video_seconds']} 秒長）{adj}：{r['path']}{keep(r['path'], args, tctx)}\n"
                           f"回覆使用者時寫上 MEDIA:{r['path']} 讓介面顯示這段影片。"}
 
+    def label(kind: str) -> str:
+        m = pick(kind)
+        return str(m.get("label") or m["id"]) if m else ""
+
+    media.GEN_LABEL = label   # 設定變更（loop.settings_note）用：中途換了生成模型就在訊息後面補一句
+
     def who(kind: str) -> str:
         """說明裡寫出實際負責生成的模型，免得對話模型以為是自己在畫。"""
         m = pick(kind)

@@ -263,23 +263,44 @@ async def tool_specs_for(ctx: TurnContext) -> list[dict]:
     sid = getattr(ctx, "session_id", None)
     if not sid:
         return specs
-    # 工具清單在請求的最前面，清單一變整段快取重算。使用者明確改的（開關工具、停用插件、全域停用、換模型）照改；
-    # 背景的變動（MCP 伺服器晚連上、斷線重連後工具順序變了、延遲載入清單更新）等到下次壓縮才換，
-    # 這段期間新出現的工具照樣能用 tool_search／tool_call 叫到
+    # 工具清單在請求的最前面，清單一變整段快取重算。這個對話裡選「現在打開／現在關」、換對話模型照改；
+    # 設定頁全域開關、換生圖模型、背景的變動（MCP 晚連上、重連、延遲載入清單更新）等到下次壓縮才換：
+    # 新開的工具在設定變更裡告訴模型、用 tool_call 叫；關掉的留在清單上，執行時擋下（_run_tool 每次都查）。
+    # 清單裡沒有 tool_call（延遲載入關了）時，全域新開的工具叫不到，只好照改
     es = (live or {}).get("engine_state") or {}
     key = json.dumps([ctx.model_cfg.get("id"), int(es.get("compress_count") or 0), sorted(ctx.tool_exclude),
-                      sorted(getattr(ctx, "tool_off", ()) or ()), sorted(getattr(ctx, "tool_include", ()) or ()),
-                      sorted(disabled_tools())], ensure_ascii=False)
+                      sorted(getattr(ctx, "tool_off", ()) or ()), sorted(getattr(ctx, "tool_include", ()) or ())],
+                     ensure_ascii=False)
+    dis = sorted(disabled_tools())
     old = _TOOLS_FROZEN.get(sid)
-    if old and old[0] == key:
-        return old[1]
+    if old and old[0] == key and (old[1] == dis or _has_call(old[2])):
+        return old[2]
     if len(_TOOLS_FROZEN) > 200:
         _TOOLS_FROZEN.clear()
-    _TOOLS_FROZEN[sid] = (key, specs)
+    _TOOLS_FROZEN[sid] = (key, dis, specs)
+    cur = store.get_session(sid) if live is not None else None
+    if cur is not None:   # 工具說明重新產生了：裡面已經是目前的生成模型名稱，之後只有再換才補設定變更
+        from woof import media
+        es2 = dict(cur.get("engine_state") or {})
+        told = dict(es2.get("told") or {})
+        gen = media.gen_labels()
+        if told.get("gen") != gen or told.get("dis") != dis:
+            es2["told"] = {**told, "gen": gen, "dis": dis}
+            store.update_session(sid, engine_state=es2)
     return specs
 
 
-_TOOLS_FROZEN: dict[str, tuple[str, list[dict]]] = {}   # 對話 → (明確設定的指紋, 上次送的工具清單)
+def _has_call(specs: list[dict]) -> bool:
+    return any(t.get("name") == "tool_call" for t in specs)
+
+
+def frozen_has_call(sid: str) -> bool | None:
+    """這個對話目前凍結的工具清單有沒有 tool_call；還沒凍結（剛開、WOOF 重開過）回 None。"""
+    old = _TOOLS_FROZEN.get(sid)
+    return _has_call(old[2]) if old else None
+
+
+_TOOLS_FROZEN: dict[str, tuple[str, list[str], list[dict]]] = {}   # 對話 → (明確設定的指紋, 當時的全域停用, 上次送的工具清單)
 
 
 async def tool_overview(ctx: TurnContext) -> list[dict]:
@@ -318,7 +339,7 @@ async def tool_overview(ctx: TurnContext) -> list[dict]:
         chars, tok = tool_cost(n, t["description"], t.get("schema"))
         deferred = n not in reasons and n not in sent
         out.append({"name": n, "plugin": getattr(tool, "plugin", ""), "description": t["description"],
-                    "enabled": n not in reasons, "reason": reasons.get(n, "") or ("延遲載入：用到時才載入說明" if deferred else ""),
+                    "bridge": bool(getattr(tool, "bridge", False)), "enabled": n not in reasons, "reason": reasons.get(n, "") or ("延遲載入：用到時才載入說明" if deferred else ""),
                     "deferred": deferred, "chars": chars, "tokens_est": 0 if deferred else tok,
                     "session_on": n in inc and n not in reasons,
                     "session_off": reasons.get(n) == "這個對話關了",
@@ -436,6 +457,28 @@ def settings_note(session: dict) -> tuple[str, dict]:
             st = next((x for x in styles.all_styles() if x["id"] == sty), None)
             lines.append(_P("style_note", name=st["name"] if st else sty, text=(st or {}).get("text") or ""))
         told["style"] = sty
+    # 工具清單凍結著（壓縮才換）時，中途換的生成模型、設定頁開關的工具補在這裡；
+    # 還沒凍結的（新對話、WOOF 重開過）這一則會照目前設定重組清單，不用另外說
+    from woof import media
+    has_call = frozen_has_call(session.get("id") or "")
+    gen = media.gen_labels()
+    if has_call is not None and "gen" in told:
+        for k, lab in gen.items():
+            if lab and lab != (told["gen"] or {}).get(k):
+                lines.append(_P("gen_model_note", kind=media.KIND_LABEL[k], label=lab))
+    told["gen"] = gen
+    dis = sorted(disabled_tools())
+    if has_call and "dis" in told:
+        mine_on, mine_off = set(es.get("tools_on") or []), set(es.get("tools_off") or [])
+        was = set(told["dis"] or [])
+        g_on = sorted(n for n in was - set(dis) if n in REG.tools and n not in mine_off)
+        g_off = sorted(n for n in set(dis) - was if n in REG.tools and n not in mine_on)
+        if g_on:
+            lines.append(_P("tools_add_note", names="、".join(g_on)))
+        if g_off:
+            lines.append(_P("tools_off_note", names="、".join(g_off)))
+    if has_call is not None:
+        told["dis"] = dis
     add = [n for n in (es.get("tools_add") or []) if n in REG.tools]
     new_add = [n for n in add if n not in (told.get("tools_add") or [])]
     if new_add:

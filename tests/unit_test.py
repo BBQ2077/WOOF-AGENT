@@ -175,6 +175,69 @@ class ToolDesc(unittest.TestCase):
         self.assertEqual(r.tool_specs()[0]["description"], "由 img-b 產生")
 
 
+class FrozenTools(unittest.TestCase):
+    """進行中的對話：設定頁開關工具、換生圖模型不換工具清單（快取不斷），改在設定變更裡告訴模型。"""
+
+    def setUp(self):
+        from woof import media
+        from woof.agent import loop
+        from woof.loader import REG, EventBus, Tool
+        self.loop, self.REG, self.media = loop, REG, media
+        self.saved = (dict(REG.tools), REG.config, REG.events, media.GEN_LABEL)
+        REG.tools.clear()
+        for n in ("ta", "tb", "tool_call", "image_generate"):
+            REG.tools[n] = Tool(n, f"{n} 說明", {"type": "object"}, None, "x")
+        REG.tools["tool_call"].bridge = True
+        REG.config = {**self.saved[1], "disabled_tools": ["tb"]}
+        REG.events = EventBus()
+        self.gen = {"image": "img-a"}
+        media.GEN_LABEL = lambda k: self.gen.get(k, "")
+        loop._TOOLS_FROZEN.clear()
+        self.sid = store.create_session("m", None, "t")["id"]
+
+    def tearDown(self):
+        self.REG.tools.clear()
+        self.REG.tools.update(self.saved[0])
+        self.REG.config, self.REG.events, self.media.GEN_LABEL = self.saved[1], self.saved[2], self.saved[3]
+        self.loop._TOOLS_FROZEN.clear()
+
+    def specs(self):
+        ctx = types.SimpleNamespace(session_id=self.sid, model_cfg={"id": "m"}, tool_exclude=set())
+        return [t["name"] for t in asyncio.run(self.loop.tool_specs_for(ctx))]
+
+    def test_global_toggle_keeps_list(self):
+        first = self.specs()
+        self.assertNotIn("tb", first)
+        self.REG.config["disabled_tools"] = ["ta"]   # 設定頁：開 tb、關 ta
+        self.gen["image"] = "img-b"
+        note, told = self.loop.settings_note(store.get_session(self.sid))
+        self.assertIn("tb", note)
+        self.assertIn("ta", note)
+        self.assertIn("img-b", note)
+        self.assertEqual(self.specs(), first)      # 清單不動
+        es = dict(store.get_session(self.sid)["engine_state"])
+        es["compress_count"] = 1                    # 壓縮後才換
+        store.update_session(self.sid, engine_state=es)
+        after = self.specs()
+        self.assertIn("tb", after)
+        self.assertNotIn("ta", after)
+
+    def test_no_tool_call_changes_now(self):
+        del self.REG.tools["tool_call"]             # 延遲載入關了：清單裡沒有 tool_call
+        self.assertNotIn("tb", self.specs())
+        self.REG.config["disabled_tools"] = []
+        note, _ = self.loop.settings_note(store.get_session(self.sid))
+        self.assertNotIn("tb", note)                # 這一則清單直接換，不用另外說
+        self.assertIn("tb", self.specs())
+
+    def test_overview_marks_bridge(self):
+        s = store.get_session(self.sid)
+        ctx = types.SimpleNamespace(session=s, session_id=self.sid, tool_exclude=set(), tool_include=set(), tool_off=set())
+        rows = {r["name"]: r for r in asyncio.run(self.loop.tool_overview(ctx))}
+        self.assertTrue(rows["tool_call"]["bridge"])
+        self.assertFalse(rows["ta"]["bridge"])
+
+
 class Effort(unittest.TestCase):
     def test_resolve(self):
         self.assertEqual(effort.resolve(["low", "medium", "high"], "xhigh"), "high")

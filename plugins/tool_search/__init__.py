@@ -103,16 +103,21 @@ def register(woof):
                  "required": ["calls"]}},
         ]
 
+    def _light_bridge() -> list[dict]:
+        """沒有延遲的工具時也留 tool_describe、tool_call（約 180 token，走快取）：對話中途打開的工具
+        不用換工具清單（換了整段快取重算），透過它們就能用，壓縮時才正式放進清單。"""
+        d, c = _bridge_specs([])[1:]
+        d = {**d, "description": "取得還不在工具清單裡的工具（對話中途打開的，設定變更會寫出名稱）的完整參數說明。用 tool_call 之前先呼叫。"}
+        return [d, c]
+
     def tool_specs(specs, ctx):
         mode = str(woof.settings.get("mode") or "自動")
         plain = [t for t in specs if t["name"] not in BRIDGE]
         if mode == "關閉":
             return plain
         deferred = [t for t in plain if _deferrable(t["name"])]
-        if not deferred:
-            return plain
-        if mode == "自動" and estimate_tools(deferred) < float(woof.settings.get("threshold") or 1500):
-            return plain
+        if not deferred or (mode == "自動" and estimate_tools(deferred) < float(woof.settings.get("threshold") or 1500)):
+            return plain + _light_bridge()
         keep = [t for t in plain if t not in deferred]
         return keep + _bridge_specs(deferred)
 
