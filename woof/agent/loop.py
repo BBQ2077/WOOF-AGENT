@@ -819,9 +819,9 @@ async def _approved(call: dict, ctx: TurnContext) -> tuple[bool, str]:
     if r["decision"] == "deny":
         return False, _P("perm_denied", reason=r["reason"])
     # 「這個對話都允許」＝使用者對這個對話整個放行，危險指令也算（絕對禁止、黑名單在上面已經擋掉，不受影響）
-    if r["decision"] == "auto" or allowed_all(st):
+    if r["decision"] == "auto" or (allowed_all(st) and not r.get("force")):
         return True, ""
-    if not headless and not r["reason"].startswith("危險指令"):
+    if not headless and not r["reason"].startswith("危險指令") and not r.get("force"):
         verdict = await _auto_review(name, call.get("args") or {}, ctx)
         if verdict:
             await ctx.emit({"type": "notice", "session_id": sid, "text": f"自動審核放行 {name}：{verdict}"})

@@ -2216,4 +2216,9 @@ window.WOOF_EN = {
 "diskpart 清除磁碟": "diskpart disk wipe",
 "刪除系統還原點、備份": "Delete restore points / backups",
 "刪除開機設定": "Delete boot configuration",
+"讀取瀏覽器存的密碼、Cookie": "Read browser passwords / cookies",
+"讀取SSH 私鑰": "Read SSH private keys",
+"讀取加密錢包": "Read crypto wallets",
+"讀取Windows 憑證、密碼庫": "Read Windows credentials / vaults",
+"讀取金鑰、帳密檔": "Read key / credential files",
 };

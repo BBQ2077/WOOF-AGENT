@@ -291,6 +291,81 @@ def hard_block(cmd: str, cwd: str = "") -> str:
     return ""
 
 
+# 私密檔案：任何模式都不能讀、複製、上傳（瀏覽器密碼與 Cookie、私鑰、錢包、Windows 憑證、金鑰檔）
+_B = r"(?:^|[/\s'\"=(])"
+_E = r"(?=$|[\s'\")\],;|&])"
+SECRET_FILES = [
+    (_B + r"(?:login data(?: for account)?|logins\.json|key[34]\.db|cookies\.sqlite)" + _E
+     + r"|/user data/(?:[^/\s]+/)*(?:cookies|web data|local state)" + _E, "瀏覽器存的密碼、Cookie"),
+    (_B + r"id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?" + _E + r"|/\.ssh/(?!config\b|known_hosts|authorized_keys|environment\b)[^\s/'\"]+(?<!\.pub)" + _E
+     + r"|\.ppk" + _E, "SSH 私鑰"),
+    (r"wallet\.dat\b|/electrum/wallets/|/exodus/exodus\.wallet|nkbihfbeogaeaoehlefnkodbefgpgknn", "加密錢包"),
+    (r"/microsoft/(?:credentials|protect|vault)(?:/|" + _E + r")|/system32/config/(?:sam|security|system)" + _E, "Windows 憑證、密碼庫"),
+    (_B + r"keys\.toml" + _E + r"|\.git-credentials\b|/\.aws/credentials\b|" + _B + r"[._]netrc" + _E, "金鑰、帳密檔"),
+]
+# 只是「用」私鑰不是讀出來：ssh -i、ssh-add、改權限、看在不在
+_SECRET_USE = {"ssh", "ssh-add", "ssh-keygen", "chmod", "icacls", "ls", "dir", "stat", "test", "test-path", "["}
+_CONTENT_ARGS = {"content", "new_string", "old_string", "text", "prompt", "message", "query", "question", "description", "summary",
+                 "task", "goal", "context", "note", "body"}
+
+
+def _strings(v, skip=()) -> list[str]:
+    if isinstance(v, str):
+        return [v]
+    if isinstance(v, dict):
+        return [s for k, x in v.items() if k not in skip for s in _strings(x, skip)]
+    if isinstance(v, (list, tuple)):
+        return [s for x in v for s in _strings(x, skip)]
+    return []
+
+
+def secret_file(name: str, args: dict, cwd: str = "") -> str:
+    """要讀、複製、上傳私密檔案時回傳是哪一類；沒有回空字串。"""
+    home = _home()
+    cmd = _cmd_of(name, args)
+    if cmd:
+        for seg in re.split(r"&&|\|\||;|\||\n", cmd):
+            words = seg.split()
+            if not words or words[0].lower() in _SECRET_USE:
+                continue
+            s = _expand(re.sub(r"(?i)(?:-i|identityfile[= ])\s*['\"]?[^\s'\"]+", " ", seg), home).replace("\\", "/")
+            why = _match(SECRET_FILES, s)
+            if why:
+                return why
+        return ""
+    for v in _strings(args, _CONTENT_ARGS):
+        if len(v) < 2000:
+            why = _match(SECRET_FILES, _expand(v, home).replace("\\", "/"))
+            if why:
+                return why
+    return ""
+
+
+# 對外請求帶著金鑰：網址或參數裡有金鑰格式、token= 這類參數、keys.toml 裡的 key
+_URL = re.compile(r"(?i)https?://[^\s'\"<>`]+")
+_SECRET_PARAM = re.compile(r"(?i)[?&#;](?:api[_-]?key|apikey|key|secret|token|access[_-]?token|access[_-]?key|password|passwd|auth)=[^&#\s]{12,}")
+
+
+def key_out(name: str, args: dict) -> str:
+    from . import redact
+
+    cat = category(name, args)
+    if cat not in ("exec", "network", "mcp", "other"):
+        return ""
+    strs = [_cmd_of(name, args)] if _cmd_of(name, args) else _strings(args)
+    fmt = redact._PATTERNS[0][0]
+    for s in strs:
+        for u in _URL.findall(s):
+            if fmt.search(u) or _SECRET_PARAM.search(u):
+                return "網址裡有金鑰或 token"
+        if cat == "network" and fmt.search(s):
+            return "送出的內容裡有金鑰格式"
+    known = [k for k in redact._known() if len(k) >= 16]
+    if any(k in s for s in strs for k in known):
+        return "送出的內容裡有 keys.toml 裡的 key"
+    return ""
+
+
 def _ask_timeout(v) -> int:
     """問使用者時等幾秒才略過；0＝一直等，上限一天。"""
     try:
@@ -372,6 +447,9 @@ def decide(mode: str, name: str, args: dict | None, headless: bool = False, cwd:
     table = cfg["custom"] if mode == "custom" else TABLE[mode]
     d = table.get(cat, "ask")
     reason = f"{MODES[mode][0]}：{CATS[cat][0]}{'直接執行' if d == 'auto' else '先問' if d == 'ask' else '不允許'}"
+    sec = secret_file(name, args, cwd)
+    if sec:
+        return {"decision": "deny", "category": cat, "reason": f"不能讀取私密檔案（{sec}）", "hard": True}
     cmd = _cmd_of(name, args)
     if cmd:
         hard = hard_block(cmd, str(args.get("workdir") or cwd or ""))
@@ -389,6 +467,11 @@ def decide(mode: str, name: str, args: dict | None, headless: bool = False, cwd:
             # 只是刪工作資料夾裡面的東西（rm -rf build 這類）不用問；刪到外面或看不出來照樣問
             if whys and not (set(whys) <= _DEL_DANGER and _inside_only(cmd, str(args.get("workdir") or cwd or ""))):
                 d, reason = "ask", f"危險指令：{whys[0]}"
+    leak = key_out(name, args) if d != "deny" else ""
+    if leak:   # 任何模式都要你親自看過，「這個對話都允許」、自動審核也不放
+        if headless:
+            return {"decision": "deny", "category": cat, "reason": f"{leak}，排程等無人值守的對話直接擋下"}
+        return {"decision": "ask", "category": cat, "reason": f"{leak}，要你確認才送出", "force": True}
     if d == "ask" and headless:
         d = "auto" if cfg["headless"] == "approve" else "deny"
         reason += "（排程等無人值守的對話，" + ("直接放行）" if d == "auto" else "沒人能確認，直接擋下）")
@@ -419,4 +502,4 @@ def loosened(old: str, new: str) -> list[str]:
 
 def public() -> dict:
     return {"cats": CATS, "modes": MODES, "table": TABLE, "settings": settings(),
-            "danger": [w for _, w in DANGER], "hardline": sorted({w for _, w in HARDLINE} | {HARD_DEL})}
+            "danger": [w for _, w in DANGER], "hardline": sorted({w for _, w in HARDLINE} | {HARD_DEL} | {f"讀取{w}" for _, w in SECRET_FILES})}
