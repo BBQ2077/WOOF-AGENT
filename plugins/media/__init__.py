@@ -77,10 +77,16 @@ def register(woof):
         return {"output": f"已生成影片（{m.get('label', m['id'])}，{r['video_seconds']} 秒長）{adj}：{r['path']}{keep(r['path'], args, tctx)}\n"
                           f"回覆使用者時寫上 MEDIA:{r['path']} 讓介面顯示這段影片。"}
 
+    def who(kind: str) -> str:
+        """說明裡寫出實際負責生成的模型，免得對話模型以為是自己在畫。"""
+        m = pick(kind)
+        return (f"由生成模型 {m.get('label', m['id'])} 產生，不是你這個對話模型；你只負責寫 prompt。" if m
+                else f"目前沒有可用的{media.KIND_LABEL[kind]}模型。")
+
     woof.add_tool(
         "image_generate",
-        "生成圖片（給 images 就是圖生圖或多圖合成）。prompt 寫清主體、場景、風格、光線、構圖。回覆時寫 MEDIA:<路徑> 讓使用者"
-        "看到。",
+        lambda: "生成圖片（給 images 就是圖生圖或多圖合成），" + who("image") + "prompt 寫清主體、場景、風格、光線、構圖。"
+        "回覆時寫 MEDIA:<路徑> 讓使用者看到。",
         {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "畫面描述"},
             "ratio": {"type": "string", "description": "長寬比，如 16:9；不填用預設"},
@@ -92,7 +98,7 @@ def register(woof):
     )
     woof.add_tool(
         "video_generate",
-        "生成短影片，要等 1～3 分鐘，使用者明確要影片才用。回覆時寫 MEDIA:<路徑>。",
+        lambda: "生成短影片，" + who("video") + "要等 1～3 分鐘，使用者明確要影片才用。回覆時寫 MEDIA:<路徑>。",
         {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "畫面、動作、鏡頭、光線"},
             "seconds": {"type": "integer", "description": "秒數；不填用預設"},

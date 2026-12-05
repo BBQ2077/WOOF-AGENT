@@ -26,7 +26,7 @@ from .agent.loop import (AGENT_RUNS, COMPACTING, sub_alive, flush_steer, mark_in
                          resolve_approval, resume_session, run_turn)
 from . import config
 from .config import DATA, PLUGINS, WEB_DIST, load_config, load_keys, save_config, save_keys
-from .loader import REG
+from .loader import REG, tool_desc
 from .prompts import get as _prompt_get
 
 log = logging.getLogger("woof.server")
@@ -1141,8 +1141,8 @@ async def list_tools():
         if getattr(t, "bridge", False):
             continue  # 工具延遲載入的橋接工具，由插件自己決定送不送
         sp = specs.get(t.name) or {}
-        chars, tok = tool_cost(t.name, t.description, sp.get("schema"))
-        out.append({"name": t.name, "plugin": t.plugin, "description": t.description,
+        chars, tok = tool_cost(t.name, tool_desc(t), sp.get("schema"))
+        out.append({"name": t.name, "plugin": t.plugin, "description": tool_desc(t),
                     "enabled": t.name not in off, "chars": chars, "tokens_est": tok})
     return out
 

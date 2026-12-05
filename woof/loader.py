@@ -63,10 +63,15 @@ def _kind(m: dict) -> str:
 @dataclass
 class Tool:
     name: str
-    description: str
+    description: Any   # 字串，或每次送出時才產生說明的函式（說明要跟著設定變的工具用）
     schema: dict
     handler: Callable[..., Awaitable[Any]]
     plugin: str
+
+
+def tool_desc(t) -> str:
+    d = getattr(t, "description", "")
+    return str(d() if callable(d) else d or "")
 
 
 @dataclass
@@ -239,7 +244,7 @@ class Registry:
         return models[0] if models else None
 
     def tool_specs(self) -> list[dict]:
-        return [{"name": t.name, "description": t.description, "schema": t.schema} for t in self.tools.values()]
+        return [{"name": t.name, "description": tool_desc(t), "schema": t.schema} for t in self.tools.values()]
 
     def _no_key(self, m: dict) -> bool:
         """API 型模型、金鑰池是空的、又不是本機端點 → 缺 key。"""

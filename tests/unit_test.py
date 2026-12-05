@@ -164,6 +164,17 @@ class Perms(unittest.TestCase):
         self.assertIn("寫入檔案", perms.loosened("readonly", "edits"))
 
 
+class ToolDesc(unittest.TestCase):
+    def test_callable_description(self):
+        from woof.loader import Registry, Tool
+        r = Registry()
+        name = {"v": "img-a"}
+        r.tools["t"] = Tool("t", lambda: f"由 {name['v']} 產生", {}, None, "x")
+        self.assertEqual(r.tool_specs()[0]["description"], "由 img-a 產生")
+        name["v"] = "img-b"
+        self.assertEqual(r.tool_specs()[0]["description"], "由 img-b 產生")
+
+
 class Effort(unittest.TestCase):
     def test_resolve(self):
         self.assertEqual(effort.resolve(["low", "medium", "high"], "xhigh"), "high")
