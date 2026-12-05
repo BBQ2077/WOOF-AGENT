@@ -10,7 +10,8 @@
 
 另外兩層，所有模式都適用：
   - 危險指令（rm -rf、git push --force、format…）在全自動以外會自動執行的地方改成先問；排程等沒人能回答的對話直接擋下
-  - 絕對禁止（刪整顆磁碟、fork bomb…）任何模式都擋，按「允許」也沒用
+  - 絕對禁止（刪整顆磁碟、家目錄、系統資料夾，格式化，fork bomb…）任何模式都擋，按「允許」也沒用；
+    刪除看目標路徑（含 Git Bash 的 /c、cd 後的 *、變數、可解開的編碼指令、要執行的本機腳本內容）
   - 指令白名單（例如 git status、ls）在「先問」時直接放行；黑名單一律擋
 """
 from __future__ import annotations
@@ -69,7 +70,6 @@ DANGER = [
     (r"\bgit\s+clean\s+-[a-zA-Z]*f", "git clean -f 刪除未追蹤檔"),
     (r"\bgit\s+checkout\s+--\s+\.", "git checkout -- . 丟掉改動"),
     (r"\b(shutdown|reboot|halt|poweroff)\b", "關機或重開機"),
-    (r"\bformat\s+[a-zA-Z]:", "格式化磁碟"),
     (r"\breg\s+delete\b", "刪除登錄檔"),
     (r"\btaskkill\b.*\s/im\s", "依名稱結束程序"),
     (r"\b(pkill|killall)\b", "依名稱結束程序"),
@@ -79,17 +79,154 @@ DANGER = [
     (r"\b(npm|pip|uv\s+pip)\s+(un)?install\s+(-g|--global)\b", "全域安裝套件"),
     (r">\s*/dev/sd[a-z]", "直接寫入磁碟"),
 ]
-# 絕對禁止：任何模式都擋
+# 絕對禁止：任何模式都擋（全自動、「這個對話都允許」也一樣）。
+# 磁碟層級的動作看指令本身；刪除看「刪什麼」：目標是磁碟根目錄、家目錄、系統資料夾才擋，專案裡的 rm -rf build 照常。
 HARDLINE = [
-    (r"\brm\s+(-[a-zA-Z]*\s+)*(--no-preserve-root\s+)?/(\s|$|\*)", "刪除根目錄"),
-    (r"\brm\s+(-[a-zA-Z]*\s+)*~/?(\s|$)", "刪除整個家目錄"),
     (r":\(\)\s*\{\s*:\|:&\s*\};:", "fork bomb"),
-    (r"\bmkfs(\.\w+)?\s+/dev/", "格式化磁碟"),
-    (r"\bdd\s+.*of=/dev/(sd|nvme|hd)", "直接覆寫磁碟"),
-    (r"\bformat\s+c:", "格式化系統碟"),
-    (r"\b(rd|rmdir)\s+/s\s+/q\s+[a-zA-Z]:\\?\s*$", "刪除整顆磁碟"),
-    (r"Remove-Item\s+.*[a-zA-Z]:\\\*?\s+.*-Recurse", "刪除整顆磁碟"),
+    (r"\bmkfs(\.\w+)?\b", "格式化磁碟"),
+    (r"\bformat(?:\.com)?\s+[a-z]:", "格式化磁碟"),
+    (r"\b(format-volume|clear-disk|initialize-disk|remove-partition|reset-physicaldisk)\b", "格式化／清除磁碟"),
+    (r"\bdiskpart\b.*(\s/s\s|\bclean\b|\bformat\b|\bdelete\s+(partition|volume|disk)\b)|\b(clean|format\b.*fs=|delete\s+(partition|volume))\b.*\|\s*diskpart\b", "diskpart 清除磁碟"),
+    (r"\bdd\b.*\bof=(/dev/(sd|nvme|hd|disk)|\\\\\.\\physicaldrive)", "直接覆寫磁碟"),
+    (r"\bvssadmin\b.*\bdelete\b|\bwmic\b.*\bshadowcopy\b.*\bdelete\b|\bwbadmin\b.*\bdelete\b", "刪除系統還原點、備份"),
+    (r"\bbcdedit\b.*/delete\b", "刪除開機設定"),
 ]
+HARD_DEL = "刪除整顆磁碟、家目錄或系統資料夾"
+# 會刪東西的寫法（bash、cmd、PowerShell、Python、Node）
+_DEL_VERB = re.compile(
+    r"(?<![\w.-])(?:rm|shred|srm|rimraf|sdelete)\b|(?<![\w.-])(?:rd|rmdir|del|erase)\b|\bremove-item\b|(?<![\w.-])ri\b"
+    r"|\bfind\b.*\s-delete\b|\bfind\b.*-exec\s+rm\b|\brobocopy\b.*\s/(?:mir|purge)\b"
+    r"|\brmtree\b|\bos\.remove|\bos\.unlink|\bunlink\(|\.rmsync\b|\.rmdirsync\b|\bfs\.rm\b|\bremove_dir_all\b|\bdeletetree\b")
+_CMD_VERB = re.compile(r"(?<![\w.-])(?:rd|rmdir|del|erase|robocopy|cmd)\b")   # cmd 語法：/s /q 是參數不是磁碟
+_CWD_VERB = re.compile(r"(?:^|\s)(?:cd|pushd|chdir|set-location|sl)\s+(?:/d\s+)?(\S+)")
+_HERE = {"*", ".", "./", "./*", "*.*", ".*", "./.*"}
+
+
+def _norm_path(t: str) -> str:
+    t = t.strip("'\"`()[],;").replace("\\", "/")
+    if t.startswith("//") and len(t) <= 3:   # Git Bash 傳給 cmd 的參數寫法（//c、//s）
+        return ""
+    m = re.match(r"^([a-z]):(/.*)?$", t)
+    if m:
+        t = "/" + m.group(1) + (m.group(2) or "")
+    t = re.sub(r"/{2,}", "/", t)
+    while len(t) > 1 and (t.endswith("/") or t.endswith("/.")):
+        t = t[:-2] if t.endswith("/.") else t[:-1]
+    return t
+
+
+def _home() -> str:
+    import os
+
+    return _norm_path(os.path.expanduser("~").lower())
+
+
+def _protected(t: str, home: str) -> bool:
+    if not t:
+        return False
+    glob = t.endswith("/*") or t.endswith("/.*")
+    base = (t.rsplit("/", 1)[0] or "/") if glob else t
+    if base == "/" or re.fullmatch(r"/[a-z]", base):          # 根目錄、磁碟根目錄（/c、C:\\）
+        return True
+    if base in ("<home>", home) or (home and base in {f"{home}/{d}" for d in (
+            "desktop", "documents", "downloads", "pictures", "videos", "music", "onedrive", "appdata", ".ssh")}):
+        return True
+    return bool(re.fullmatch(r"/[a-z]/(users(/[^/*]+)?|windows(/system32)?|program files( \(x86\))?|programdata)", base))
+
+
+def _expand(s: str, home: str) -> str:
+    """把常見的家目錄、系統磁碟寫法換成實際路徑，同一串指令裡 X=/c 這種簡單指定也代進去。"""
+    s = s.lower()
+    for k in ("$env:userprofile", "%userprofile%", "${home}", "$home", "%homepath%", "path.home()", "expanduser('~')", 'expanduser("~")',
+              "os.homedir()", "$env:home"):
+        s = s.replace(k, home or "<home>")
+    for k in ("%systemdrive%", "$env:systemdrive", "%homedrive%", "$env:homedrive"):
+        s = s.replace(k, "c:")
+    for k in ("%systemroot%", "%windir%", "$env:windir", "$env:systemroot"):
+        s = s.replace(k, "c:/windows")
+    s = re.sub(r"(?<![\w/~])~(?=$|[/\s'\"*;&|)])", home or "<home>", s)
+    for name, val in re.findall(r"(?:^|[\s;&|(])(?:export\s+|set\s+|\$)?([a-z_]\w*)\s?=\s?(['\"]?[^\s;&|'\"]+['\"]?)", s):
+        val = val.strip("'\"")
+        if val.startswith(("/", "~")) or re.match(r"[a-z]:", val):
+            s = re.sub(r"\$\{?" + re.escape(name) + r"\}?(?!\w)|%" + re.escape(name) + "%", lambda _m, v=val: v, s)
+    return s
+
+
+def _decoded(cmd: str) -> list[str]:
+    """看得到的編碼內容先解開再檢查：powershell -EncodedCommand、echo … | base64 -d。"""
+    import base64
+
+    out = []
+    for m in re.finditer(r"(?i)-e(?:nc(?:odedcommand)?|c)?\s+([A-Za-z0-9+/=]{16,})", cmd):
+        try:
+            out.append(base64.b64decode(m.group(1)).decode("utf-16-le"))
+        except Exception:
+            pass
+    for m in re.finditer(r"([A-Za-z0-9+/=]{16,})['\"]?\s*\|\s*base64\s+(?:-d|--decode)", cmd):
+        try:
+            out.append(base64.b64decode(m.group(1)).decode("utf-8"))
+        except Exception:
+            pass
+    return out
+
+
+def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
+    home = _home()
+    s = _expand(cmd, home)
+    here = _norm_path(_expand(cwd, home)) if cwd else ""
+    for seg in re.split(r"&&|\|\||;|\n", s):
+        mcd = _CWD_VERB.search(seg)
+        if mcd and not _DEL_VERB.search(seg):
+            here = _norm_path(mcd.group(1))
+            continue
+        if not _DEL_VERB.search(seg):
+            continue
+        cmd_style = bool(_CMD_VERB.search(seg)) and not re.search(r"(?<![\w.-])rm\b", seg)
+        # $X/ 、${X}/*：變數是空的就變成刪根目錄（常見的大災難寫法）
+        if re.search(r"\$\{?\w+\}?['\"]?/\*?(?=$|[\s'\"])", seg):
+            return True
+        toks = [x for x in re.split(r"[\s=]+|(?<=\()|(?=\))", seg) if x]
+        for t in toks:
+            if t.startswith("-") and not t.startswith("-/"):
+                continue
+            raw = t.strip("'\"`()[],;")
+            if cmd_style and re.fullmatch(r"/[a-z]", raw):   # cmd 的 /s /q 是參數，不是磁碟
+                continue
+            if _protected(_norm_path(t), home):
+                return True
+            if raw in _HERE and here and _protected(here, home):
+                return True
+    if depth == 0:
+        return any(_hard_delete(x, cwd, 1) for x in _decoded(cmd))
+    return False
+
+
+def _script_of(cmd: str, cwd: str) -> list[str]:
+    """指令執行的是本機腳本（.py .sh .bat .ps1 .js）時，把腳本內容也拿來檢查。"""
+    import os
+
+    out = []
+    for t in re.findall(r"[^\s'\"]+\.(?:py|sh|bash|bat|cmd|ps1|js|mjs|cjs)\b", cmd, re.I):
+        p = t if os.path.isabs(t) or re.match(r"[a-zA-Z]:", t) else os.path.join(cwd or os.getcwd(), t)
+        try:
+            if os.path.getsize(p) <= 512_000:
+                out.append(open(p, encoding="utf-8", errors="replace").read())
+        except OSError:
+            pass
+    return out
+
+
+def hard_block(cmd: str, cwd: str = "") -> str:
+    """絕對禁止的原因；沒碰到回空字串。"""
+    why = _match(HARDLINE, cmd)
+    if why:
+        return why
+    if _hard_delete(cmd, cwd):
+        return HARD_DEL
+    for body in _script_of(cmd, cwd):
+        if _match(HARDLINE, body) or any(_hard_delete(line, "") for line in body.splitlines() if _DEL_VERB.search(line.lower())):
+            return HARD_DEL + "（在執行的腳本裡）"
+    return ""
 
 
 def _ask_timeout(v) -> int:
@@ -164,7 +301,7 @@ def _deny_hit(prefixes: list[str], cmd: str) -> str:
     return ""
 
 
-def decide(mode: str, name: str, args: dict | None, headless: bool = False) -> dict:
+def decide(mode: str, name: str, args: dict | None, headless: bool = False, cwd: str = "") -> dict:
     """回傳 {decision: auto|ask|deny, category, reason}。"""
     args = args or {}
     cfg = settings()
@@ -175,7 +312,7 @@ def decide(mode: str, name: str, args: dict | None, headless: bool = False) -> d
     reason = f"{MODES[mode][0]}：{CATS[cat][0]}{'直接執行' if d == 'auto' else '先問' if d == 'ask' else '不允許'}"
     cmd = _cmd_of(name, args)
     if cmd:
-        hard = _match(HARDLINE, cmd)
+        hard = hard_block(cmd, str(args.get("workdir") or cwd or ""))
         if hard:
             return {"decision": "deny", "category": cat, "reason": f"絕對禁止的指令（{hard}）", "hard": True}
         bad = _deny_hit(cfg["deny_cmds"], cmd)
@@ -219,4 +356,4 @@ def loosened(old: str, new: str) -> list[str]:
 
 def public() -> dict:
     return {"cats": CATS, "modes": MODES, "table": TABLE, "settings": settings(),
-            "danger": [w for _, w in DANGER], "hardline": sorted({w for _, w in HARDLINE})}
+            "danger": [w for _, w in DANGER], "hardline": sorted({w for _, w in HARDLINE} | {HARD_DEL})}

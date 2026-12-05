@@ -2211,4 +2211,9 @@ window.WOOF_EN = {
 "刪除翻譯模型檔？": "Delete the translation model files?",
 "會先卸載，之後要翻譯時重新下載約 55 MB。": "It will be unloaded first and about 55 MB re-downloaded next time you translate.",
 "分鐘": "min",
+"刪除整顆磁碟、家目錄或系統資料夾": "Delete a whole drive, home folder or system folder",
+"格式化／清除磁碟": "Format / wipe disk",
+"diskpart 清除磁碟": "diskpart disk wipe",
+"刪除系統還原點、備份": "Delete restore points / backups",
+"刪除開機設定": "Delete boot configuration",
 };

@@ -52,6 +52,25 @@ class Perms(unittest.TestCase):
         self.assertEqual(self.d("auto", "terminal", {"command": "format c:"}), "deny")
         self.assertEqual(self.d("auto", "terminal", {"command": "sudo shutdown now"}), "deny")
 
+    def test_hardline_targets(self):
+        """只看判斷結果，不執行任何指令。刪除看目標：磁碟根目錄、家目錄、系統資料夾擋，專案裡的照常。"""
+        for c in ("rm -rf /c/*", "rm -rf 'D:\\'", "rm -rf $HOME", "cd /c && rm -rf *", "cmd //c rd /s /q D:\\",
+                  "powershell Get-ChildItem C:\\ | Remove-Item -Recurse -Force", "format d: /q", "rm -rf \"$DIR/\"*",
+                  "python -c \"import shutil; shutil.rmtree('C:/')\"", "vssadmin delete shadows /all"):
+            self.assertEqual(self.d("auto", "terminal", {"command": c}), "deny", c)
+        self.assertEqual(self.d("auto", "terminal", {"command": "rm -rf *", "workdir": "C:/"}), "deny")
+        for c in ("rm -rf build", "cmd //c rd /s /q build", "rm -rf ~/proj/tmp", "cd /c/x/proj && rm -rf *", "find . -name '*.pyc' -delete",
+                  "du -sh /c/*", "rm -rf $X"):
+            self.assertEqual(self.d("auto", "terminal", {"command": c}), "auto", c)
+
+    def test_private_key_redacted(self):
+        from woof import redact
+
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" * 3
+        s = redact.redact(f"-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----")
+        self.assertNotIn(body, s)
+        self.assertIn("-----END PRIVATE KEY-----", s)
+
     def test_allowlist_not_chained(self):
         self.assertEqual(self.d("ask", "terminal", {"command": "git status"}), "auto")
         self.assertEqual(self.d("ask", "terminal", {"command": "git status && rm x"}), "ask")

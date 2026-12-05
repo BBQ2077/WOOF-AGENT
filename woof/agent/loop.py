@@ -815,7 +815,7 @@ async def _approved(call: dict, ctx: TurnContext) -> tuple[bool, str]:
     if ctx.session_id != sid:   # 子代理：用它自己派出時記下的權限，不看主對話現在切成什麼
         own = (((store.get_session(ctx.session_id) or {}).get("engine_state") or {}).get("sub") or {}).get("perm")
         perm = own if own in perms.MODES else perm
-    r = perms.decide(perm, name, call.get("args") or {}, headless)
+    r = perms.decide(perm, name, call.get("args") or {}, headless, str(getattr(ctx, "cwd", "") or ""))
     if r["decision"] == "deny":
         return False, _P("perm_denied", reason=r["reason"])
     # 「這個對話都允許」＝使用者對這個對話整個放行，危險指令也算（絕對禁止、黑名單在上面已經擋掉，不受影響）

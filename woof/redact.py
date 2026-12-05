@@ -18,6 +18,7 @@ _PATTERNS = [
                 r"AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{30,}|hf_[A-Za-z0-9]{30,}|xai-[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_\-]{20,}|"
                 r"xox[baprs]-[A-Za-z0-9\-]{20,})"), 1),
     (re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._\-]{20,})"), 2),
+    (re.compile(r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)([\s\S]+?)(-----END [A-Z0-9 ]*PRIVATE KEY-----)"), 2),
     (re.compile(r"(?i)([\"']?(?:api[_-]?key|apikey|secret|token|password|passwd|access[_-]?key)[\"']?\s{0,3}[:=]\s{0,3}[\"']?)"
                 r"(?!dpapi:)([A-Za-z0-9._\-+/=]{16,})"), 2),
 ]
