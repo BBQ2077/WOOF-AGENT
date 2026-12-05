@@ -274,8 +274,37 @@ _DEL_DANGER = {"rm -rf 遞迴刪除", "del /s 大量刪除", "rmdir /s 刪除資
 _DEL_WORDS = {"rm", "rd", "rmdir", "del", "erase", "remove-item", "ri", "cmd", "//c", "/c", "sudo"}
 
 
+def _clear_outside(base: str, root: str) -> bool:
+    """工作資料夾外面、路徑寫清楚又夠深的資料夾（D:\\tools\\runtimes\\舊版本）："自動"模式也直接刪。
+    磁碟往下至少 3 層；系統資料夾、別的使用者、AppData、家目錄底下點開頭的、家目錄往下不到 2 層、
+    私人資料夾（含它的上層）、工作資料夾的上層照樣問"""
+    import os
+
+    p = base.replace("\\", "/").rstrip("/")
+    parts = [x for x in p.split("/") if x]
+    if len(parts) < 4 or not re.fullmatch(r"[a-z]:", parts[0]):   # 磁碟 + 至少 3 層
+        return False
+    if parts[1] in ("windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information", "recovery"):
+        return False
+    home = os.path.normcase(os.path.realpath(os.path.expanduser("~"))).replace("\\", "/").rstrip("/")
+    if p.startswith(home + "/"):
+        rest = p[len(home) + 1:].split("/")
+        if len(rest) < 2 or rest[0] == "appdata" or rest[0].startswith("."):
+            return False
+    elif parts[1] == "users":   # 別的使用者、Public
+        return False
+    if (root + os.sep).replace("\\", "/").startswith(p + "/"):   # 刪工作資料夾的上層
+        return False
+    for d in settings()["private_dirs"]:
+        q = os.path.normcase(os.path.realpath(os.path.expanduser(str(d)))).replace("\\", "/").rstrip("/")
+        if q and (p == q or p.startswith(q + "/") or q.startswith(p + "/")):
+            return False
+    return True
+
+
 def _inside_only(cmd: str, cwd: str) -> bool:
-    """這串指令要刪的每個目標，都確定在工作資料夾裡面（不含整個工作資料夾本身）才回 True；看不出來就 False。"""
+    """這串指令要刪的每個目標，都確定在工作資料夾裡面（不含整個工作資料夾本身），
+    或是外面路徑寫清楚又夠深的資料夾（_clear_outside）才回 True；看不出來就 False。"""
     import glob as _glob
     import os
 
@@ -327,13 +356,15 @@ def _inside_only(cmd: str, cwd: str) -> bool:
             base = real("/".join(parts[:gi]) if gi is not None else full)
             if gi is not None and gi < len(parts) - 1:   # 萬用字元在路徑中間
                 return False
-            if gi is not None:
+            if gi is not None:   # 萬用字元只在工作資料夾裡面放行
                 if base != root and not base.startswith(root + os.sep):
                     return False
                 if base == root and parts[gi] in ("*", ".*", "*.*"):
                     return False
                 continue
-            if not base.startswith(root + os.sep):   # 連結會解到實際位置；等於工作資料夾本身也不算
+            if base.startswith(root + os.sep):   # 連結會解到實際位置；等於工作資料夾本身也不算
+                continue
+            if base == root or not _clear_outside(base, root):
                 return False
     return True
 

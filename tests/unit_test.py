@@ -52,6 +52,23 @@ class Perms(unittest.TestCase):
         self.assertEqual(self.d("auto", "terminal", {"command": "format c:"}), "deny")
         self.assertEqual(self.d("auto", "terminal", {"command": "sudo shutdown now"}), "deny")
 
+    def test_clear_outside_delete(self):
+        """自動模式：工作資料夾外面、路徑寫清楚又夠深的資料夾直接刪；淺的、萬用字元、變數、系統、AppData、私人資料夾、工作資料夾上層照樣問"""
+        wd = "~/work/proj"
+
+        def dec(c):
+            return perms.decide("auto_ask", "terminal", {"command": c}, cwd=os.path.expanduser(wd))["decision"]
+        for c in ('rm -rf "/d/tools/runtimes/old-build" && ls /d/tools/runtimes', "rd /s /q D:\\tools\\runtimes\\old",
+                  "Remove-Item -Recurse -Force D:/tools/runtimes/old", "cd /d/tools/runtimes && rm -rf old", "rm -rf ~/work/other/build"):
+            self.assertEqual(dec(c), "auto", c)
+        for c in ("rm -rf /d/tools/runtimes", "rm -rf /d/tools/runtimes/*", "rm -rf /d/tools/runtimes/old*", "rm -rf /d/tools/x/../y/z",
+                  "rm -rf $D/tools/runtimes/x", "rm -rf ~/work", "rm -rf ~/AppData/Local/App/cache", "rm -rf ~/.config/x/y",
+                  "rm -rf ~/Pictures/2024/trip", "rm -rf C:/Windows/Temp/x", "rm -rf C:/Users/Public/x/y", "rm -rf ~/work/proj/..",
+                  "rm -rf /d/tools/runtimes/x | tee log"):
+            self.assertEqual(dec(c), "ask", c)
+        self.assertEqual(perms.decide("auto_ask", "terminal", {"command": "rm -rf ~/work"}, cwd=os.path.expanduser("~/work/proj"))["decision"], "ask")
+        self.assertEqual(perms.decide("edits", "terminal", {"command": "rm -rf /d/tools/runtimes/old"})["decision"], "ask")
+
     def test_script_only_when_run(self):
         """只有真的執行的腳本才看內容：ls、grep、cp、diff 提到檔名不算；程式碼裡的 lambda f: 不是 F 槽（只判斷，不執行）"""
         d = Path(tempfile.mkdtemp(prefix="woof_scr_"))
