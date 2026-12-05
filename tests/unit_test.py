@@ -739,7 +739,7 @@ class StallRetry(unittest.TestCase):
                 yield {"type": "message", "content": [{"type": "text", "text": "好"}], "meta": {}}
 
         REG.config = {"models": [{"id": "E", "provider": "fe", "label": "E"}], "default_model": "E",
-                      "first_timeout": 1, "idle_timeout": 1, **cfg}
+                      "first_timeout": 1, "idle_timeout": 1, "retry_extra": 0, **cfg}
         REG.providers = {"fe": P()}
         s = store.create_session("E", None, "stall")
 
@@ -787,6 +787,9 @@ class StallRetry(unittest.TestCase):
         from woof.agent import loop
         REG.config = {}
         self.assertEqual(loop.wait_limits(200000), (260, 120))
+        self.assertEqual(loop.wait_limits(200000, 2), (380, 120))   # 第 2 次重試多等 2×60 秒
+        REG.config = {"retry_extra": 0}
+        self.assertEqual(loop.wait_limits(200000, 2), (260, 120))
         REG.config = {"first_timeout": 0, "idle_timeout": 0}
         self.assertEqual(loop.wait_limits(200000), (0, 0))
         self.assertTrue(loop.is_transient_error(loop.StallTimeout("x")))
@@ -3670,7 +3673,9 @@ class WaitClock(unittest.TestCase):
         js = (ROOT / "web/dist/app.js").read_text(encoding="utf-8")
         self.assertIn("case 'step_data':", js)
         self.assertIn("沒有新資料", js)
-        self.assertIn("基本 ${w.base}＋上下文約", js)
+        self.assertIn("基本 ${w.base}", js)
+        self.assertIn("＋上下文約", js)
+        self.assertIn("次重試多等", js)
         lp = (ROOT / "woof/agent/loop.py").read_text(encoding="utf-8")
         self.assertIn('{"type": "step_data", "session_id": ctx.session_id}', lp)
         self.assertIn('"first_base": wait_limits(0)[0]', lp)

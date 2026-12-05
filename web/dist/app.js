@@ -1109,7 +1109,7 @@ function onEvent(ev) {
       break;
     case 'step_wait':   // 每一步送出模型前：記下等待上限，等待中的三個點旁顯示已等幾秒、第幾次重試
       S.wait[sid] = { t0: Date.now(), first: ev.first_s || 0, idle: ev.idle_s || 0, n: ev.retry || 0, max: ev.retries || 0, retry: null,
-        base: ev.first_base || 0, tok: ev.ctx_tok || 0, got: false };
+        base: ev.first_base || 0, tok: ev.ctx_tok || 0, add: ev.retry_add || 0, got: false };
       if (sid === S.sid) scheduleLive();
       break;
     case 'flow_stage':  // 方案流程換段：模型沒在回應的空檔（審核、等子代理）顯示在等什麼，不沿用上一個請求的計時
@@ -3276,7 +3276,8 @@ function waitText(sid) {
   if (w.got) {   // 模型已經在回（畫面上可能沒字，例如在寫工具參數）：顯示多久沒收到新資料
     return [`${pre}模型在回應，${sec} 秒沒有新資料${w.idle ? `（連續 ${w.idle} 秒沒資料就${act}）` : ''}`, !!w.n];
   }
-  const why = w.first && w.base && w.first > w.base ? `：基本 ${w.base}＋上下文約 ${Math.round(w.tok / 1000)}k token 每千多等 1 秒` : '';
+  const why = w.first && w.base && w.first > w.base
+    ? `：基本 ${w.base}${w.tok >= 1000 ? `＋上下文約 ${Math.round(w.tok / 1000)}k token 每千多等 1 秒` : ''}${w.add ? `＋第 ${w.n} 次重試多等 ${w.add}` : ''}` : '';
   const lim = w.first ? `（${w.first} 秒沒回應就${act}${why}）` : '';
   return [`${pre}等待回應 ${sec} 秒${lim}`, !!w.n];
 }
@@ -6334,7 +6335,7 @@ async function loadCfg() {
   const c = await api('GET', '/api/settings');
   S.cfg = {
     workdir: c.workdir || '', allowed_dirs: c.allowed_dirs || [], terminal_shell: c.terminal_shell || 'auto',
-    api_retries: c.api_retries, cmd_timeout: c.cmd_timeout, first_timeout: c.first_timeout, idle_timeout: c.idle_timeout,
+    api_retries: c.api_retries, cmd_timeout: c.cmd_timeout, first_timeout: c.first_timeout, idle_timeout: c.idle_timeout, retry_extra: c.retry_extra,
     vendors: (c.vendors || []).map((v) => ({ ...v })), models: (c.models || []).map((m) => ({ ...m })),
     keys: (c.keys || []).map((k) => ({ ...k, key: '', orig: k.label })),
     aux: { ...(c.aux || {}) },
@@ -7132,6 +7133,7 @@ function renderGeneral(box) {
     <div class="frow" data-f="gWorkdir"><div><b>預設工作目錄</b><small>新對話的工作目錄。每個對話可以在輸入框下方的資料夾或右側「檔案」另外換。</small></div><input data-g="workdir" value="${esc(S.cfg.workdir)}" class="mono"></div>
     <div class="frow" data-f="gRetry"><div><b>API 失敗自動重試</b><small>連線中斷、逾時、5xx、限流時等一下重送同一步（3、6、12…秒，最多 60 秒），用完才換備用模型或報錯。0＝不重試。</small></div><div class="fctl"><input data-g="api_retries" type="number" min="0" max="10" step="1" value="${esc(String(S.cfg.api_retries ?? 3))}" class="num"><span class="unit">次</span></div></div>
     <div class="frow" data-f="gFirstTimeout"><div><b>等待回應</b><small>送出後等模型第一筆資料最多幾秒，上下文每 1000 token 再多等 1 秒（200k 上下文＝再加 200 秒）。逾時照上面的次數重試。會先想很久又不傳思考過程的模型要調大。0＝不限。</small></div><div class="fctl"><input data-g="first_timeout" type="number" min="0" max="3600" step="10" value="${esc(String(S.cfg.first_timeout ?? 60))}" class="num"><span class="unit">秒</span></div></div>
+    <div class="frow" data-f="gRetryExtra"><div><b>重試時每次多等</b><small>等待回應逾時重試時，每重試一次多等幾秒（第 1 次多等 1 倍、第 2 次 2 倍…）。填充很慢的模型（本機、上下文很長）每次等一樣久只會一直逾時。0＝每次一樣。</small></div><div class="fctl"><input data-g="retry_extra" type="number" min="0" max="3600" step="10" value="${esc(String(S.cfg.retry_extra ?? 60))}" class="num"><span class="unit">秒</span></div></div>
     <div class="frow" data-f="gIdleTimeout"><div><b>回應中斷</b><small>模型開始回應後，連續幾秒完全沒有資料（思考、工具參數都算資料）就當卡住，照上面的次數重試。0＝不限。</small></div><div class="fctl"><input data-g="idle_timeout" type="number" min="0" max="3600" step="10" value="${esc(String(S.cfg.idle_timeout ?? 120))}" class="num"><span class="unit">秒</span></div></div>
     <div class="frow" data-f="gCmdTimeout"><div><b>指令逾時</b><small>模型跑指令時前景最多等幾秒，超過就轉背景繼續跑（子代理則停止）。不設上限。</small></div><div class="fctl"><input data-g="cmd_timeout" type="number" min="10" step="10" value="${esc(String(S.cfg.cmd_timeout ?? 180))}" class="num"><span class="unit">秒</span></div></div>
     <div class="frow" data-f="gTerm"><div><b>終端機</b><small>右側「終端」新開分頁用的 shell。</small></div><div class="fctl"><select data-g="terminal_shell">${[['auto', '自動（有 Git Bash 用 Git Bash）'], ...Object.entries(S.ptyShells || { bash: 'Git Bash', powershell: 'PowerShell', cmd: '命令提示字元' })].map(([v, n]) => `<option value="${v}"${(S.cfg.terminal_shell || 'auto') === v ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></div></div>
@@ -8160,7 +8162,7 @@ async function saveSettings(opt = {}) {
   const run = (async () => {
     const r = await api('POST', '/api/settings', {
       workdir: S.cfg.workdir, allowed_dirs: S.cfg.allowed_dirs, terminal_shell: S.cfg.terminal_shell || 'auto', default_model: S.cfg.default_model || '',
-      api_retries: S.cfg.api_retries, cmd_timeout: S.cfg.cmd_timeout, first_timeout: S.cfg.first_timeout, idle_timeout: S.cfg.idle_timeout,
+      api_retries: S.cfg.api_retries, cmd_timeout: S.cfg.cmd_timeout, first_timeout: S.cfg.first_timeout, idle_timeout: S.cfg.idle_timeout, retry_extra: S.cfg.retry_extra,
       vendors: S.cfg.vendors.map(clean), models: ready, aux: S.cfg.aux, prompts: S.cfg.prompts, flow: S.cfg.flow, redact_secrets: S.cfg.redact_secrets !== false,
       vision_route: S.cfg.vision_route === 'aux' ? 'aux' : 'native',
       keys: S.cfg.keys.map((k) => ({ pool: k.pool, label: k.label, orig_label: k.orig || '', key: k.key || '' })),

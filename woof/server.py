@@ -1183,6 +1183,7 @@ async def get_settings():
         "terminal_shell": cfg.get("terminal_shell") or "auto",
         "api_retries": _api_retries_cfg(cfg),
         "first_timeout": _clamp_int(cfg.get("first_timeout", 60), 0, 3600, 60),
+        "retry_extra": _clamp_int(cfg.get("retry_extra", 60), 0, 3600, 60),
         "idle_timeout": _clamp_int(cfg.get("idle_timeout", 120), 0, 3600, 120),
         "cmd_timeout": _cmd_timeout(),
         "allowed_dirs": cfg.get("allowed_dirs") or [],
@@ -1251,6 +1252,8 @@ async def put_settings(body: dict):
         cfg["first_timeout"] = _clamp_int(body["first_timeout"], 0, 3600, 60)
     if "idle_timeout" in body:
         cfg["idle_timeout"] = _clamp_int(body["idle_timeout"], 0, 3600, 120)
+    if "retry_extra" in body:   # 每重試一次，等待回應多等幾秒
+        cfg["retry_extra"] = _clamp_int(body["retry_extra"], 0, 3600, 60)
     if "vision_route" in body:   # 看圖：native＝主模型能看就自己看；aux＝一律交給看圖模型（loop.vision_route）
         cfg["vision_route"] = "aux" if body["vision_route"] == "aux" else "native"
     if "cmd_timeout" in body:

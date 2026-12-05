@@ -1267,9 +1267,10 @@ def sdk_retries(model: dict, default: int = 2) -> int:
         return default
 
 
-def wait_limits(est_tokens: int) -> tuple[int, int]:
-    """這一步等模型的上限（設定 → 一般；config.toml 的 first_timeout、idle_timeout），0＝不限。
+def wait_limits(est_tokens: int, retry: int = 0) -> tuple[int, int]:
+    """這一步等模型的上限（設定 → 一般；config.toml 的 first_timeout、idle_timeout、retry_extra），0＝不限。
     開始回應前：first_timeout 秒，再加上下文每 1000 token 多等 1 秒（上下文長，模型讀完要比較久）；
+    第 n 次重試再多等 retry_extra × n 秒（填充本來就慢的話，每次都等一樣久只會一直逾時）；
     開始回應後：連續 idle_timeout 秒完全沒收到資料（思考也算資料）就當卡住。"""
     def num(k: str, d: int) -> int:
         try:
@@ -1277,7 +1278,14 @@ def wait_limits(est_tokens: int) -> tuple[int, int]:
         except (TypeError, ValueError):
             return d
     first, idle = num("first_timeout", 60), num("idle_timeout", 120)
-    return (first + max(0, int(est_tokens)) // 1000 if first else 0), idle
+    return (first + max(0, int(est_tokens)) // 1000 + num("retry_extra", 60) * max(0, retry) if first else 0), idle
+
+
+def retry_extra() -> int:
+    try:
+        return max(0, min(3600, int(REG.config.get("retry_extra", 60))))
+    except (TypeError, ValueError):
+        return 60
 
 
 def _short_err(e: Exception) -> str:
@@ -1432,9 +1440,9 @@ async def run_model_loop(ctx: TurnContext) -> None:
         in_tok = cache_tok = None
         from woof.tokens import estimate_messages, estimate_text, estimate_tools
         est_tok = estimate_messages(messages) + estimate_tools(specs) + estimate_text(system)
-        first_s, idle_s = wait_limits(est_tok)
+        first_s, idle_s = wait_limits(est_tok, api_retry)
         await ctx.emit({"type": "step_wait", "session_id": ctx.session_id, "first_s": first_s, "idle_s": idle_s,
-                        "first_base": wait_limits(0)[0], "ctx_tok": est_tok,
+                        "first_base": wait_limits(0)[0], "ctx_tok": est_tok, "retry_add": retry_extra() * api_retry if first_s else 0,
                         "retry": api_retry, "retries": api_retries()})
         t_data = 0.0   # 上次送 step_data 的時間：模型在寫工具參數這種畫面上看不到字的資料，也讓畫面知道它有在動
         tmo = None
