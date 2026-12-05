@@ -258,8 +258,11 @@ def _inside_only(cmd: str, cwd: str) -> bool:
     import glob as _glob
     import os
 
-    if not cwd or re.search(r"[$%`]|\.\.|\|", cmd):   # 變數、指令代換、上層、管線：執行前不知道會變成什麼
+    if not cwd:
         return False
+    # 變數、指令代換、上層、管線：執行前不知道會變成什麼。只看刪除那段和換資料夾那段，
+    # 其他段（echo exit=$?、grep … | head）不影響要刪的目標
+    unsure = re.compile(r"[$%`]|\.\.|\|")
 
     def real(p):
         p = p.replace("\\", "/")
@@ -276,7 +279,9 @@ def _inside_only(cmd: str, cwd: str) -> bool:
         words = seg.split()
         if not words:
             continue
-        if words[0].lower() in ("cd", "pushd", "set-location", "sl", "chdir"):
+        if words[0].lower() in ("cd", "pushd", "set-location", "push-location", "sl", "chdir"):
+            if unsure.search(seg):
+                return False
             arg = [w for w in words[1:] if w.lower() != "/d"]
             if len(arg) != 1:
                 return False
@@ -285,6 +290,8 @@ def _inside_only(cmd: str, cwd: str) -> bool:
             continue
         if not _DEL_VERB.search(seg.lower()):
             continue
+        if unsure.search(seg):
+            return False
         cmd_style = bool(_CMD_VERB.search(seg.lower())) and not re.search(r"(?<![\w.-])rm\b", seg.lower())
         targets = [w.strip("'\"") for w in words if w.lower() not in _DEL_WORDS and not w.startswith("-")
                    and not (cmd_style and re.fullmatch(r"/[a-zA-Z]", w))]

@@ -52,6 +52,19 @@ class Perms(unittest.TestCase):
         self.assertEqual(self.d("auto", "terminal", {"command": "format c:"}), "deny")
         self.assertEqual(self.d("auto", "terminal", {"command": "sudo shutdown now"}), "deny")
 
+    def test_inside_delete_with_other_segments(self):
+        """刪工作資料夾裡的東西，同一行其他段有 $?、管線不影響；刪除那段或 cd 那段本身看不出目標才問（只判斷，不執行）"""
+        wd = "D:/proj/myapp"
+        base = "sed -i 's/a/b/' configure.cmd && rm -rf src/build && cmd //c configure.cmd > configure.log 2>&1"
+
+        def dec(c):
+            return perms.decide("auto_ask", "terminal", {"command": c}, cwd=wd)["decision"]
+        self.assertEqual(dec(base + "; echo exit=$?; grep -iE 'warn|CPU' configure.log | head -20"), "auto")
+        self.assertEqual(dec("cd /d/proj/myapp && " + base + "; echo $?"), "auto")
+        for c in ("rm -rf $HOME/x; echo ok", "rm -rf ../x; echo ok", "cd ..; rm -rf build", "cd $X && rm -rf build",
+                  "rm -rf src/build | tee log", "echo $(rm -rf build)", "rm -rf `pwd`/build; echo", "rm -rf /e/other/build; echo $?"):
+            self.assertEqual(dec(c), "ask", c)
+
     def test_script_followed_through_cd(self):
         """腳本裡的刪除也算：cd 專案 && node 相對路徑、bash 風格 /c/、~、含空格的路徑都要找得到腳本（只判斷，不執行）"""
         proj = Path(tempfile.mkdtemp(prefix="woof_scr_")) / "my proj"
