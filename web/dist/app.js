@@ -1311,9 +1311,6 @@ function onEvent(ev) {
     case 'state_changed':
       refreshState();
       break;
-    case 'styles_changed':
-      loadStyles().then(() => { if (S.setSec === 'styles' && $('#setView') && $('#setView').classList.contains('on')) renderSettings(); });
-      break;
     case 'snapshots_changed':
       if (sid === S.sid) loadSnapshots();
       break;
@@ -3735,7 +3732,7 @@ document.addEventListener('click', (e) => {
 
 // ── 介面語言：選 English 時，把畫面上的介面中文換成 i18n_en.js 的對照；切回中文就還原。
 // 對話內容、思考、使用者訊息、對話標題、程式碼、輸入框裡的字不翻。
-// 工具說明、輸出風格內文也是介面上看得到的字，一樣要翻（.noi18n 是模型名稱這類不該翻的）
+// 工具說明也是介面上看得到的字，一樣要翻（.noi18n 是模型名稱這類不該翻的）
 const I18N_SKIP = '.md, .bubble, .tx, pre, code, textarea, [contenteditable], #sessionList .t, .th .arg, .noi18n';
 const I18N_ATTRS = ['title', 'placeholder', 'aria-label'];
 const I18N_HAN = /[\u4e00-\u9fff]/;
@@ -4084,25 +4081,7 @@ async function renderSkillsSet(box) {
 }
 
 // ---- 系統提示詞：檢視、手動編輯、還原預設
-// 輸出風格清單來自後端（內建＋設定頁新增的，置頂的排前面）
-const curStyle = () => ((cur() || {}).engine_state || {}).style || 'default';
-async function loadStyles() { try { S.styles = (await api('GET', '/api/styles')).styles; } catch { S.styles = S.styles || []; } return S.styles; }
-const styleName = (id) => ((S.styles || []).find((s) => s.id === id) || { name: id === 'default' ? '預設' : id }).name;
-async function pickStyle(anchor) {
-  await loadStyles();
-  const items = S.styles.map((s) => ({ v: s.id, label: (s.pinned ? '♥ ' : '') + s.name, sub: s.id === 'default' ? '不另外加指示' : s.text.slice(0, 48) + (s.text.length > 48 ? '…' : '') }));
-  items.push({ v: '__manage', label: '新增或修改風格…', sub: '設定 → 輸出風格' });
-  openSpick(anchor, items, curStyle(), (v) => { if (v === '__manage') { closeCtxPanel(); openSettings('styles'); } else setStyle(v).then(refreshCtxPanel); });
-}
 function fmtDur(ms) { if (ms == null) return '—'; return ms >= 1000 ? (ms / 1000).toFixed(1) + ' 秒' : Math.round(ms) + ' 毫秒'; }
-async function setStyle(v) {
-  if (!S.sid) return;
-  try {
-    await api('PUT', `/api/sessions/${S.sid}/engine`, { style: v });
-    const s = cur(); if (s) s.engine_state = { ...(s.engine_state || {}), style: v };
-    notify('ok', '輸出風格：' + styleName(v), '下一則訊息最後會附上新風格，系統提示詞不重組，快取不受影響');
-  } catch (e) { notify('error', '切換失敗', e.message); }
-}
 function costNow() {
   if (!S.sid) { notify('warn', '先開一個對話'); return; }
   S.usageRange = 'session'; setRight(true); openTab('paneKeys');
@@ -4209,7 +4188,7 @@ function renderCtxPanel() {
     <div class="cp-sec">
       <div class="cp-sh"><b>其他系統片段</b><span class="pr-badge">${partsList.length} 段，唯讀</span></div>
       <small class="cp-note">這些是送給模型的系統提示詞其餘部分，依插件組成，每段標明來源。</small>
-      ${fz ? `<small class="cp-note">這個對話的系統提示詞在 ${new Date(fz.at * 1000).toLocaleString()} 固定下來，之後每回合送同一份，模型的前綴快取才會一直有效。${fz.stale ? '<b>系統提示詞的內容有更新（記憶、Skills、專案指示或輸出風格），還沒放進這個對話的固定版本</b>：輸出風格已經用「設定變更」告訴模型了；其餘會在下次壓縮或開新對話時套用，也可以現在套用（下一則訊息要重新計算一次全部內容）。' : '改基礎提示詞、計畫模式會重組（快取重算一次）；中途改輸出風格或權限不重組，只在下一則訊息最後附一段說明，快取不受影響；記憶、Skills、專案指示的變動等下次壓縮或新對話才套用。'}</small>
+      ${fz ? `<small class="cp-note">這個對話的系統提示詞在 ${new Date(fz.at * 1000).toLocaleString()} 固定下來，之後每回合送同一份，模型的前綴快取才會一直有效。${fz.stale ? '<b>系統提示詞的內容有更新（記憶、Skills、專案指示），還沒放進這個對話的固定版本</b>：會在下次壓縮或開新對話時套用，也可以現在套用（下一則訊息要重新計算一次全部內容）。' : '改基礎提示詞、計畫模式會重組（快取重算一次）；中途改權限不重組，只在下一則訊息最後附一段說明，快取不受影響；記憶、Skills、專案指示的變動等下次壓縮或新對話才套用。'}</small>
       ${fz.stale ? '<div class="cp-btns"><span class="btn" data-cp="refreshPrompt">立即套用新的提示詞</span></div>' : ''}` : ''}
       ${partsList.map((x) => `<details class="cp-def"><summary>${esc(x.source)}<small>　${x.text.length.toLocaleString()} 字</small></summary><pre class="pr-pre">${esc(x.text)}</pre></details>`).join('')}
     </div>
@@ -4231,11 +4210,6 @@ function renderCtxPanel() {
       ${auxRows.map((a) => `<div class="cp-tool"><span>${esc(AUX_NAMES[a.task] || a.task)}</span><b>${esc(a.label)}</b></div>`).join('')}
       <div class="cp-tool"><span>網路搜尋（WEB）順序</span><b>${esc(d.web_order || '預設：Firecrawl 免 key → Tavily 免 key → Firecrawl → Tavily')}</b></div>
       <div class="cp-btns"><span class="btn" data-cp="aux">改輔助模型</span><span class="btn" data-cp="webset">改搜尋順序</span></div>
-    </div>
-    <div class="cp-sec">
-      <div class="cp-sh"><b>輸出風格</b></div>
-      <small class="cp-note">只影響這個對話之後的回覆。</small>
-      <span class="cp-pick" data-cp="style"><b>${esc(styleName(curStyle()))}</b>${ico('down')}</span>
     </div>
     <div class="cp-sec">
       <div class="cp-sh"><b>耗時</b></div>
@@ -4283,7 +4257,6 @@ $('#ctxPanel').addEventListener('click', async (e) => {
     } catch (err) { notify('error', '設定失敗', err.message); }
     return;
   }
-  if (k === 'style') { pickStyle(b); return; }
   if (k === 'noop') { notify('info', b.title || '這個工具不能在這裡開'); return; }
   if (k === 'toolOff' || k === 'toolKeep') {
     const name = b.dataset.tn;
@@ -5936,7 +5909,6 @@ const SECTIONS = [
   ['keys', 'API 金鑰', '同一個金鑰池可以放多把 key，一把用完自動換下一把。'],
   ['prompts', '提示詞與記憶', 'WOOF 寫給模型的內部提示詞，以及設定檔、人物檔、使用者檔、記憶檔。'],
   ['flow', '方案模式', '對話框左下「方案・人工／對抗／拓展」的次數上限、審核等多久，以及審核、拓展模型收到的提示詞。'],
-  ['styles', '輸出風格', '每個對話可以選一種風格，內容會放進系統提示。'],
   ['pet', '寵物', '陪你聊天的小角色。他有自己的對話、記憶和角色檔，跟主對話分開；對你的對話只看不改——不會插話、不會用工具、不會動任何檔案。'],
   ['archive', '封存的對話', '封存的對話不會出現在左側對話欄。可以在這裡打開來看、還原回對話欄，或刪除。'],
   ['compress', '上下文壓縮', '對話變長時把較早的內容摘要起來，全文仍留在資料庫。圖片送出前縮多小也在這裡。'],
@@ -5955,7 +5927,7 @@ const SECTIONS = [
 // 側欄分組：同一類放一個框，項目長短不一也整齊
 const SET_GROUPS = [
   ['模型', ['vendors', 'aux', 'keys']],
-  ['對話', ['prompts', 'flow', 'styles', 'compress', 'archive']],
+  ['對話', ['prompts', 'flow', 'compress', 'archive']],
   ['寵物', ['pet']],
   ['能力', ['perms', 'presets', 'tools', 'skills']],
   ['環境', ['general', 'translate', 'appearance', 'remote']],
@@ -6213,11 +6185,10 @@ const SET_Q = {
     ['auxFollow', '全部跟隨主模型', ''],
   ],
   prompts: [
-    ['pmode', '內部提示詞模式', '精簡 常規 提示詞 系統'],
+    ['pmode', '內部提示詞模式', '簡短 完整 提示詞 系統'],
     ['ipBox', '內部提示詞', '審核 規劃 接續 壓縮 看圖 還原預設'],
     ['pfBox', '設定檔・人物檔・使用者檔・記憶檔', 'instructions SOUL USER MEMORY 記憶 人格'],
   ],
-  styles: [['styList', '輸出風格', '風格 語氣 內建 自訂 置頂 新增']],
   translate: [['trSec', '翻譯', '翻譯 英翻中 思考 右鍵 載入 卸載 模型 記憶體']],
   compress: [
     ['c-window', '上下文大小', 'context window token 上限 多少'],
@@ -6393,7 +6364,7 @@ function renderSettings() {
   const box = $('#setList');
   box.onclick = box.oninput = box.onchange = null;   // 每頁自己掛，上一頁的不能留著
   box.className = 'sec-' + sec[0];
-  ({ mcp: renderMcpSec, aux: renderAux, compress: renderCompressSec, prompts: renderPromptsSec, flow: renderFlowSec, vendors: renderVendors, keys: renderKeyEditor, appearance: renderAppearance, general: renderGeneral, translate: renderTranslateSec, perms: renderPermsSec, presets: renderPresetsSec, remote: renderRemoteSec, about: renderAbout, styles: renderStylesSec, pet: renderPetSec, snapshots: renderSnapshotsSec, archive: renderArchiveSec, tools: renderToolsSet, skills: renderSkillsSet })[sec[0]](box);}
+  ({ mcp: renderMcpSec, aux: renderAux, compress: renderCompressSec, prompts: renderPromptsSec, flow: renderFlowSec, vendors: renderVendors, keys: renderKeyEditor, appearance: renderAppearance, general: renderGeneral, translate: renderTranslateSec, perms: renderPermsSec, presets: renderPresetsSec, remote: renderRemoteSec, about: renderAbout, pet: renderPetSec, snapshots: renderSnapshotsSec, archive: renderArchiveSec, tools: renderToolsSet, skills: renderSkillsSet })[sec[0]](box);}
 $('#setNav').onclick = (e) => { const d = e.target.closest('[data-sec]'); if (!d) return; setFindClear(); S.setSec = d.dataset.sec; localStorage.setItem('woof.setSec', S.setSec); renderSettings(); };
 $('#setQ').oninput = (e) => { S.setQ = e.target.value; renderSettings(); };
 $('#setQ').onkeydown = (e) => {
@@ -6471,11 +6442,11 @@ function renderPromptsSec(box) {
   IP.only = null;
   const mode = (S.cfg.prompts && S.cfg.prompts.mode) || 'normal';
   const seg = (v, n) => `<b data-pmode="${v}" class="${mode === v ? 'on' : ''}">${n}</b>`;
-  const PM = { lean: ['精簡', '只留必要指令，不寫語氣與舉例。', '審核只看有沒有證據，明顯沒做才不通過。'],
-    normal: ['常規', '判準說清楚，但不冗長。預設。', '允許措辭與排版小瑕疵，不因不完美就判不通過。'] };
+  const PM = { lean: ['簡短', '只留必要指令，不寫語氣與舉例。', '審核只看有沒有證據，明顯沒做才不通過。'],
+    normal: ['完整', '判準說清楚，但不冗長。預設。', '允許措辭與排版小瑕疵，不因不完美就判不通過。'] };
   box.innerHTML = `<div class="card">
     <div class="frow" data-f="pmode"><div><b>內部提示詞模式</b><small>子代理、審核、規劃、預案、看圖給模型的指令。改了就自動儲存，下一則訊息起生效。</small></div>
-      <div class="fctl"><div class="seg">${seg('lean', '精簡')}${seg('normal', '常規')}</div></div></div>
+      <div class="fctl"><div class="seg">${seg('lean', '簡短')}${seg('normal', '完整')}</div></div></div>
     <div class="pm-ex"><b>${PM[mode][0]}</b><span>${PM[mode][1]}</span><small>例：${PM[mode][2]}</small></div>
   </div>
   <div class="card ip-card" data-f="ipBox">
@@ -6603,7 +6574,7 @@ function ipRender() {
   for (const it of items) it.active = it.override || it[mode];
   const total = items.reduce((n, it) => n + it.active.length, 0);
   const nov = items.filter((it) => it.override).length;
-  box.innerHTML = `<div class="ip-sum">${items.length} 段・目前用「${mode === 'lean' ? '精簡' : '常規'}」寫法・合計 ${total} 字${nov ? `・<b>${nov} 段已覆寫</b>` : ''}</div>`
+  box.innerHTML = `<div class="ip-sum">${items.length} 段・目前用「${mode === 'lean' ? '簡短' : '完整'}」寫法・合計 ${total} 字${nov ? `・<b>${nov} 段已覆寫</b>` : ''}</div>`
     + (IP.only ? [''] : groups).map((g) => {
       const rows = IP.only ? items : items.filter((it) => it.group === g);
       if (!rows.length) return '';
@@ -7882,53 +7853,6 @@ function renderAbout(box) {
       if (r.ok) notify('ok', '捷徑已建立', r.file); else notify('error', '建立捷徑失敗', r.error);
     };
   });
-}
-// ---- 輸出風格：內建可改（可還原）、自訂可刪；愛心置頂
-async function renderStylesSec(box) {
-  box.innerHTML = '<div class="card"><div class="blank">讀取中…</div></div>';
-  const list = await loadStyles();
-  const rows = list.filter((s) => s.id !== 'default');
-  const tag = (s) => s.builtin ? `<span class="tag t-off">${s.edited ? '內建・已修改' : '內建'}</span>` : '<span class="tag t-off">自訂</span>';
-  box.innerHTML = `<div class="card sty-list" data-f="styList">
-    ${rows.map((s) => `<div class="sty" data-sid="${esc(s.id)}">
-      <span class="sty-pin${s.pinned ? ' on' : ''}" data-spin title="${s.pinned ? '取消置頂' : '置頂'}">${ico(s.pinned ? 'heart-f' : 'heart')}</span>
-      <div class="sty-main"><div class="sty-hd"><b>${esc(s.name)}</b>${tag(s)}</div><p>${esc(s.text)}</p></div>
-      <div class="sty-acts"><span class="btn sm" data-sedit>修改</span>${s.builtin ? (s.edited ? '<span class="btn sm" data-sdel>還原</span>' : '') : '<span class="btn sm" data-sdel>刪除</span>'}</div>
-    </div>`).join('')}
-    <div class="sty-foot"><span class="muted">「預設」不加任何指示，固定在最前面。</span><span class="grow"></span><span class="btn primary" data-snew>新增風格</span></div>
-  </div>`;
-  box.onclick = async (e) => {
-    const row = e.target.closest('[data-sid]'); const s = row && list.find((x) => x.id === row.dataset.sid);
-    if (e.target.closest('[data-snew]')) return styleEditor(null);
-    if (!s) return;
-    if (e.target.closest('[data-spin]')) {
-      try { await api('PUT', `/api/styles/${encodeURIComponent(s.id)}/pin`, { pinned: !s.pinned }); renderStylesSec(box); }
-      catch (err) { notify('error', '置頂失敗', err.message); }
-      return;
-    }
-    if (e.target.closest('[data-sedit]')) return styleEditor(s);
-    if (e.target.closest('[data-sdel]')) {
-      const ok = await confirmBox(s.builtin ? `把「${s.name}」還原成內建內容？` : `刪除「${s.name}」？`, s.builtin ? '' : '正在用這個風格的對話會改回「預設」。', { ok: s.builtin ? '還原' : '刪除', danger: !s.builtin });
-      if (!ok) return;
-      try { await api('DELETE', `/api/styles/${encodeURIComponent(s.id)}`); renderStylesSec(box); }
-      catch (err) { notify('error', '操作失敗', err.message); }
-    }
-  };
-}
-async function styleEditor(s) {
-  await modal({
-    title: s ? `修改「${s.name}」` : '新增輸出風格', wide: true, ok: '儲存',
-    desc: '內容會原樣放進系統提示，用一兩段話告訴模型回答時要怎麼寫。',
-    body: `<label class="fld"><span>名稱</span><input data-sn value="${esc(s ? s.name : '')}" maxlength="20" placeholder="例：條列重點"></label>
-      <label class="fld"><span>內容</span><textarea data-st rows="7" placeholder="例：先用一句話給結論，再用條列列出重點，每點不超過兩行。">${esc(s ? s.text : '')}</textarea></label>`,
-    onOk: async (m) => {
-      const name = $('[data-sn]', m).value.trim(), text = $('[data-st]', m).value.trim();
-      if (!name || !text) { notify('warn', '名稱和內容都要填'); return false; }
-      await api('POST', '/api/styles', { id: s ? s.id : '', name, text });
-      notify('ok', s ? '已修改' : '已新增', name);
-    },
-  });
-  if (S.setSec === 'styles') renderStylesSec($('#setList'));
 }
 // ---- 模式預設組：把「哪些插件可用」與「工具權限」打包成一鍵套用
 const PRESET_PERM = { auto: '全自動', auto_ask: '自動', edits: '改檔自動', ask: '先問我', readonly: '唯讀' };

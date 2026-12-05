@@ -391,10 +391,10 @@ def prompt_override(session: dict) -> str | None:
 
 
 def prompt_fp(ctx: "TurnContext") -> str:
-    """這個對話「明確設定」的指紋：提示詞覆寫、計畫模式／子代理附加段、輸出風格、停用的插件、工作目錄、連線類型。
+    """這個對話「明確設定」的指紋：提示詞覆寫、計畫模式／子代理附加段、停用的插件、工作目錄、連線類型。
     這些改了就重新組系統提示詞；記憶、Skills、專案指示檔、MCP 清單的變動等到壓縮或新對話才套用。"""
     es = ctx.session.get("engine_state") or {}
-    # 輸出風格、權限不放進指紋：中途改了改用「設定變更」附在下一則訊息最後（settings_note），系統提示詞不重組，快取不斷
+    # 權限不放進指紋：中途改了改用「設定變更」附在下一則訊息最後（settings_note），系統提示詞不重組，快取不斷
     # 模型 id 也放進來：系統提示詞寫了「你是哪個模型」；換模型本來就沒有快取可沿用（快取是各模型分開的），重組不多花
     key = [prompt_override(ctx.session) or "", ctx.extra_system or "",
            sorted(es.get("plugins_off") or []), ctx.cwd, ctx.model_cfg.get("provider") or "", ctx.model_cfg.get("id") or ""]
@@ -415,20 +415,19 @@ async def system_for(ctx: "TurnContext") -> str:
         return snap["text"]
     text = await build_system(ctx)
     store.set_prompt_snapshot(ctx.session_id, fp, gen, text)
-    # 系統提示詞裡已經是目前的風格：記下來，之後只有再改才需要附設定變更
+    # 系統提示詞裡已經是目前的模型與語言：記下來，之後只有再改才需要附設定變更
     s = store.get_session(ctx.session_id)
     if s is not None:
         es = dict(s.get("engine_state") or {})
         from woof.lang import ui_lang
-        es["told"] = {**(es.get("told") or {}), "style": es.get("style") or "default", "model": ctx.model_cfg.get("id"),
-                      "lang": ui_lang()}
+        es["told"] = {**(es.get("told") or {}), "model": ctx.model_cfg.get("id"), "lang": ui_lang()}
         store.update_session(ctx.session_id, engine_state=es)
     return text
 
 
 def settings_note(session: dict) -> tuple[str, dict]:
-    """這個對話的權限、輸出風格跟上次告訴模型的不一樣 → 回傳要附在使用者訊息最後的說明，和新的 told。"""
-    from woof import perms, styles
+    """這個對話的權限、模型、介面語言跟上次告訴模型的不一樣 → 回傳要附在使用者訊息最後的說明，和新的 told。"""
+    from woof import perms
 
     es = session.get("engine_state") or {}
     told = dict(es.get("told") or {})
@@ -454,16 +453,6 @@ def settings_note(session: dict) -> tuple[str, dict]:
         lines.append("From now on, reply in English (the user switched the interface to English)." if lang == "en"
                      else _P("lang_switch", lang=reply_name(lang)))
         told["lang"] = lang
-    sty = es.get("style") or "default"
-    if "style" not in told:  # 舊對話沒記過：當作系統提示詞裡就是目前的風格
-        told["style"] = sty
-    elif sty != told["style"]:
-        if sty == "default":
-            lines.append(_P("style_reset"))
-        else:
-            st = next((x for x in styles.all_styles() if x["id"] == sty), None)
-            lines.append(_P("style_note", name=st["name"] if st else sty, text=(st or {}).get("text") or ""))
-        told["style"] = sty
     # 工具清單凍結著（壓縮才換）時，中途換的生成模型、設定頁開關的工具補在這裡；
     # 還沒凍結的（新對話、WOOF 重開過）這一則會照目前設定重組清單，不用另外說
     from woof import media

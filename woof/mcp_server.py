@@ -85,12 +85,12 @@ def build(REG, run_message):
 
     @mcp.tool()
     def get_prompts_mode() -> dict:
-        """目前內部提示詞是精簡（lean）還是常規（normal）。"""
+        """目前內部提示詞是簡短（lean）還是完整（normal）。"""
         return {"mode": ((load_config().get("prompts") or {}).get("mode") or "normal")}
 
     @mcp.tool()
     def set_prompts_mode(mode: str) -> dict:
-        """切換內部提示詞模式：lean（精簡）或 normal（常規）。"""
+        """切換內部提示詞模式：lean（簡短）或 normal（完整）。"""
         if mode not in MODES:
             raise ValueError(f"mode 只能是 {', '.join(MODES)}")
         cfg = load_config()

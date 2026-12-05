@@ -1,8 +1,8 @@
 """WOOF 自己寫給模型的內部提示詞，全部集中在這裡。
 
 每段有兩種寫法，由設定 [prompts] mode 決定：
-  lean     精簡：只留必要指令
-  normal   常規：判準說清楚，但不冗長（預設）
+  lean     簡短：只留必要指令
+  normal   完整：判準說清楚，但不冗長（預設）
 使用者可以在「設定 → 提示詞與記憶 → 內部提示詞」逐段檢視、覆寫，覆寫存在 data/prompt_overrides.json
 （覆寫兩種模式都用同一段文字）。{名稱} 是送出時代入的值。
 主模型的系統提示詞（基礎提示＋插件片段）不在這裡，看「上下文 → 這個對話的總提示詞」。
@@ -16,7 +16,7 @@ from pathlib import Path
 from .config import DATA
 
 MODES = ("lean", "normal")
-MODE_LABEL = {"lean": "精簡", "normal": "常規"}
+MODE_LABEL = {"lean": "簡短", "normal": "完整"}
 GROUPS = ("流程", "接續", "壓縮", "其他")
 
 CATALOG: dict[str, dict] = {}
@@ -169,7 +169,7 @@ _e("steer_skip", "工具", "插話後沒跑的工具", "使用者插話時，這
 _e("steps_low", "接續", "步數快用完", "單次回合剩 5 步時附上，請模型收尾",
    "這一回合只剩 {left} 步（上限 {total}），先收尾。",
    "這一回合只剩 {left} 步（上限 {total} 步）。把手上這件做到可以停的地方，然後回報做了什麼、還剩什麼；剩下的等使用者按「繼續」再做。", vars="left, total"),
-_e("settings_note", "接續", "對話設定變更", "使用者改了這個對話的權限或輸出風格，附在下一則訊息最後（不重組系統提示詞，前綴快取不受影響）。有編號和時間，再改時模型看得出哪則比較新",
+_e("settings_note", "接續", "對話設定變更", "使用者改了這個對話的權限、模型或介面語言，附在下一則訊息最後（不重組系統提示詞，前綴快取不受影響）。有編號和時間，再改時模型看得出哪則比較新",
    "【設定變更 #{n}・{when}・WOOF 自動附上】從這則起適用，取代之前所有的設定變更：\n{lines}",
    "【設定變更 #{n}・{when}・WOOF 自動附上】使用者剛改了這個對話的設定，從這則訊息起適用；之前的設定變更、之前被擋下的紀錄都以這則為準：\n{lines}", vars="n, when, lines"),
 _e("model_identity", "系統", "目前的模型", "系統提示詞「系統」段的第一行：WOOF 實際連的模型。模型被問到自己是誰時常答錯訓練資料裡的舊名稱，以這行為準",
@@ -193,12 +193,6 @@ _e("focus_note", "接續", "重點便條", "上下文壓縮後的下一次請求
 _e("lang_switch", "接續", "回覆語言變更", "使用者在對話中途切換介面語言時，設定變更裡的一行",
    "之後改用{lang}回覆。",
    "使用者把介面語言改了，之後的回覆改用{lang}。", vars="lang"),
-_e("style_note", "接續", "輸出風格變更", "設定變更裡的風格那一行",
-   "輸出風格改成「{name}」：{text}",
-   "輸出風格改成「{name}」，之後的回覆照這個要求：{text}", vars="name, text"),
-_e("style_reset", "接續", "輸出風格改回預設", "設定變更裡的風格那一行（改回預設）",
-   "輸出風格改回預設，之前的風格要求不用再照做。",
-   "輸出風格改回預設，之前指定的風格要求不用再照做。"),
 _e("internal_head", "接續", "內部訊息的標頭", "每則內部訊息送給模型時加在最前面，讓模型分得出不是使用者說的",
    "【內部指令・{label}】WOOF 自動發出，不是使用者說的。\n",
    "【內部指令・{label}】這是 WOOF 流程自動發出的，不是使用者本人說的話。使用者真正的要求只看沒有這個標記的訊息。\n", vars="label"),
@@ -420,7 +414,7 @@ def get(key: str, cfg: dict | None = None, **fmt) -> str:
 
 def get_in(key: str, mode: str, **fmt) -> str:
     """指定寫法取（壓縮插件有自己的精簡／常規設定）。"""
-    text = _lang(overrides().get(key) or CATALOG[key]["lean" if mode in ("lean", "精簡") else "normal"])
+    text = _lang(overrides().get(key) or CATALOG[key]["lean" if mode in ("lean", "精簡", "簡短") else "normal"])
     return text.format(**fmt) if fmt else text
 
 
