@@ -63,6 +63,21 @@ class Perms(unittest.TestCase):
                   "du -sh /c/*", "rm -rf $X"):
             self.assertEqual(self.d("auto", "terminal", {"command": c}), "auto", c)
 
+    def test_delete_inside_workdir_runs(self):
+        """「自動」：只刪工作資料夾裡面的不用問；刪到外面、整個資料夾、看不出來的照樣問。只看判斷結果，不執行。"""
+        import tempfile
+
+        td = tempfile.mkdtemp()
+        try:
+            def d(c):
+                return perms.decide("auto_ask", "terminal", {"command": c}, cwd=td)["decision"]
+            for c in ("rm -rf build", "rm -rf node_modules dist", "cmd //c rd /s /q build", "rm -rf build/*", "cd build && rm -rf cache"):
+                self.assertEqual(d(c), "auto", c)
+            for c in ("rm -rf ../other", "rm -rf *", "rm -rf $X", "rm -rf /d/data", "rm -rf build && git push --force"):
+                self.assertEqual(d(c), "ask", c)
+        finally:
+            os.rmdir(td)
+
     def test_private_key_redacted(self):
         from woof import redact
 

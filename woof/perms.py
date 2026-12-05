@@ -103,6 +103,7 @@ _HERE = {"*", ".", "./", "./*", "*.*", ".*", "./.*"}
 
 
 def _norm_path(t: str) -> str:
+    t = re.sub(r"^[rbfu]{1,2}(?=['\"])", "", t)   # Python 的 r'…'、b'…'
     t = t.strip("'\"`()[],;").replace("\\", "/")
     if t.startswith("//") and len(t) <= 3:   # Git Bash 傳給 cmd 的參數寫法（//c、//s）
         return ""
@@ -185,7 +186,7 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
         # $X/ 、${X}/*：變數是空的就變成刪根目錄（常見的大災難寫法）
         if re.search(r"\$\{?\w+\}?['\"]?/\*?(?=$|[\s'\"])", seg):
             return True
-        toks = [x for x in re.split(r"[\s=]+|(?<=\()|(?=\))", seg) if x]
+        toks = [x for x in re.split(r"[\s=]+|(?<=\()", seg) if x]   # rmtree('C:/') 拆出 'C:/')
         for t in toks:
             if t.startswith("-") and not t.startswith("-/"):
                 continue
@@ -214,6 +215,67 @@ def _script_of(cmd: str, cwd: str) -> list[str]:
         except OSError:
             pass
     return out
+
+
+_DEL_DANGER = {"rm -rf 遞迴刪除", "del /s 大量刪除", "rmdir /s 刪除資料夾", "Remove-Item -Recurse 遞迴刪除"}
+_DEL_WORDS = {"rm", "rd", "rmdir", "del", "erase", "remove-item", "ri", "cmd", "//c", "/c", "sudo"}
+
+
+def _inside_only(cmd: str, cwd: str) -> bool:
+    """這串指令要刪的每個目標，都確定在工作資料夾裡面（不含整個工作資料夾本身）才回 True；看不出來就 False。"""
+    import glob as _glob
+    import os
+
+    if not cwd or re.search(r"[$%`]|\.\.|\|", cmd):   # 變數、指令代換、上層、管線：執行前不知道會變成什麼
+        return False
+
+    def real(p):
+        p = p.replace("\\", "/")
+        m = re.match(r"^/([a-zA-Z])(/|$)", p)
+        if m:
+            p = m.group(1) + ":/" + p[3:]
+        if p.startswith("~"):
+            p = os.path.expanduser("~") + p[1:]
+        return os.path.normcase(os.path.realpath(p))
+
+    root = real(cwd)
+    here = root
+    for seg in re.split(r"&&|\|\||;|\n", cmd):
+        words = seg.split()
+        if not words:
+            continue
+        if words[0].lower() in ("cd", "pushd", "set-location", "sl", "chdir"):
+            arg = [w for w in words[1:] if w.lower() != "/d"]
+            if len(arg) != 1:
+                return False
+            p = arg[0].strip("'\"")
+            here = real(p if os.path.isabs(p) or re.match(r"[a-zA-Z]:|/[a-zA-Z](/|$)|~", p) else os.path.join(here, p))
+            continue
+        if not _DEL_VERB.search(seg.lower()):
+            continue
+        cmd_style = bool(_CMD_VERB.search(seg.lower())) and not re.search(r"(?<![\w.-])rm\b", seg.lower())
+        targets = [w.strip("'\"") for w in words if w.lower() not in _DEL_WORDS and not w.startswith("-")
+                   and not (cmd_style and re.fullmatch(r"/[a-zA-Z]", w))]
+        if not targets:
+            return False
+        for t in targets:
+            if t.strip("/\\") in ("", "*", ".", ".*", "*.*") or re.fullmatch(r"\.?[/\\]\*?", t):   # 整個工作資料夾的內容
+                return False
+            full = t if os.path.isabs(t) or re.match(r"[a-zA-Z]:|/[a-zA-Z](/|$)|~", t) else os.path.join(here, t)
+            parts = re.split(r"[/\\]", full.replace("\\", "/"))
+            gi = next((i for i, x in enumerate(parts) if _glob.has_magic(x)), None)
+            base = real("/".join(parts[:gi]) if gi is not None else full)
+            if gi is not None and gi < len(parts) - 1:   # 萬用字元在路徑中間
+                return False
+            if gi is not None:
+                if base != root and not base.startswith(root + os.sep):
+                    return False
+                if base == root and parts[gi] in ("*", ".*", "*.*"):
+                    return False
+                continue
+            if not base.startswith(root + os.sep):   # 連結會解到實際位置；等於工作資料夾本身也不算
+                return False
+    return True
 
 
 def hard_block(cmd: str, cwd: str = "") -> str:
@@ -323,9 +385,10 @@ def decide(mode: str, name: str, args: dict | None, headless: bool = False, cwd:
             if ok:
                 d, reason = "auto", f"指令白名單：{ok}"
         if d == "auto" and mode != "auto":   # 全自動就是全放行
-            why = _match(DANGER, cmd)
-            if why:
-                d, reason = "ask", f"危險指令：{why}"
+            whys = [w for p, w in DANGER if re.search(p, cmd, re.I | re.M)]
+            # 只是刪工作資料夾裡面的東西（rm -rf build 這類）不用問；刪到外面或看不出來照樣問
+            if whys and not (set(whys) <= _DEL_DANGER and _inside_only(cmd, str(args.get("workdir") or cwd or ""))):
+                d, reason = "ask", f"危險指令：{whys[0]}"
     if d == "ask" and headless:
         d = "auto" if cfg["headless"] == "approve" else "deny"
         reason += "（排程等無人值守的對話，" + ("直接放行）" if d == "auto" else "沒人能確認，直接擋下）")
