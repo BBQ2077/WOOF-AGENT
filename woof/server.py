@@ -2148,7 +2148,7 @@ async def perm_save(body: dict):
         cur["headless"] = "approve" if body["headless"] == "approve" else "deny"
     if "ask_timeout" in body:
         cur["ask_timeout"] = perms._ask_timeout(body["ask_timeout"])
-    for k in ("allow_cmds", "deny_cmds"):
+    for k in ("allow_cmds", "deny_cmds", "private_dirs", "private_allow"):
         if k in body:
             cur[k] = [str(x).strip() for x in body[k] or [] if str(x).strip()][:200]
     cfg["permissions"] = cur

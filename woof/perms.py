@@ -366,6 +366,67 @@ def key_out(name: str, args: dict) -> str:
     return ""
 
 
+# 私人資料夾：裡面的檔案要上傳到外部時一律先問（讀取、交給模型看照常）。工作資料夾裡的檔案不算。
+PRIVATE_DEFAULT = ["~/Pictures", "~/Videos", "~/Documents", "~/Desktop", "~/Downloads", "~/Music", "~/OneDrive"]
+_UPLOAD = re.compile(
+    r"\bcurl\b.*(?:\s-F\s|\s--form\b|\s-T\s|--upload-file\b|\s-d\s+@|--data(?:-\w+)?\s+@)|\bwget\b.*--(?:post|body)-file\b"
+    r"|\b(?:invoke-webrequest|invoke-restmethod|iwr|irm)\b.*\s-(?:infile|form)\b|(?<![\w-])(?:scp|rsync|sftp|azcopy|smbclient)\b"
+    r"|\brclone\s+(?:copy|copyto|sync|move|moveto)\b|\baws\s+s3\s+(?:cp|sync|mv)\b|\bgsutil\s+(?:cp|rsync)\b"
+    r"|\bgh\s+(?:release\s+upload|gist\s+create)\b|\brequests\.(?:post|put)\b.*\bfiles\s*=|\.upload(?:_file)?\(", re.I)
+_UPLOAD_TOOL = re.compile(r"upload|send|share|post|attach|mail|publish", re.I)
+
+
+def _win_path(p: str, cwd: str) -> str:
+    import os
+
+    p = p.strip("'\"").lstrip("@")
+    p = re.sub(r"^\w+=@?", "", p) if re.match(r"^\w+=@", p) else p   # curl -F file=@路徑
+    p = p.replace("\\", "/")
+    m = re.match(r"^/([a-zA-Z])(/|$)", p)
+    if m:
+        p = m.group(1) + ":/" + p[3:]
+    p = os.path.expanduser(p) if p.startswith("~") else p
+    if not (re.match(r"[a-zA-Z]:", p) or p.startswith("/")):
+        p = os.path.join(cwd or os.getcwd(), p)
+    return os.path.normcase(os.path.normpath(p))
+
+
+def _under(p: str, d: str) -> bool:
+    import os
+
+    return p == d or p.startswith(d.rstrip(os.sep) + os.sep)
+
+
+def private_upload(name: str, args: dict, cwd: str = "") -> str:
+    """要把私人資料夾裡的檔案傳到外部時，回傳第一個這種檔案；沒有回空字串。"""
+    cmd = _cmd_of(name, args)
+    if cmd:
+        if not _UPLOAD.search(cmd):
+            return ""
+        toks = [t for t in re.split(r"\s+", cmd) if t and not t.startswith("-") and ("/" in t or "\\" in t or "." in t)]
+    elif category(name, args) in ("mcp", "other", "network") and _UPLOAD_TOOL.search(name):
+        toks = [s for s in _strings(args, _CONTENT_ARGS) if len(s) < 1000]
+    else:
+        return ""
+    remote = re.compile(r"(?i)^[\w.-]+@[\w.-]+:|^https?://|^[a-z]+://|^\w+:(?![\\/])")
+    if cmd and re.search(r"(?<![\w-])(?:scp|rsync)\b", cmd) and toks \
+            and not remote.search(toks[-1].strip("'\"")) and not re.search(r"\bcurl\b|\bwget\b|\brclone\b|invoke-|\biwr\b|\birm\b", cmd, re.I):
+        return ""   # scp／rsync 的最後一個參數是目的地：目的地在本機就是下載
+    st = settings()
+    dirs = [_win_path(d, "") for d in st["private_dirs"]]
+    allow = [_win_path(d, "") for d in st["private_allow"]]
+    work = _win_path(str(args.get("workdir") or cwd), "") if (args.get("workdir") or cwd) else ""
+    for t in toks:
+        if remote.search(t.strip("'\"")):   # 遠端目標，不是本機檔案
+            continue
+        p = _win_path(t, work)
+        if (work and _under(p, work)) or any(_under(p, a) for a in allow):
+            continue
+        if any(_under(p, d) for d in dirs):
+            return p
+    return ""
+
+
 def _ask_timeout(v) -> int:
     """問使用者時等幾秒才略過；0＝一直等，上限一天。"""
     try:
@@ -386,6 +447,8 @@ def settings() -> dict:
         "ask_timeout": _ask_timeout(p.get("ask_timeout")),
         "allow_cmds": [str(x).strip() for x in p.get("allow_cmds") or [] if str(x).strip()],
         "deny_cmds": [str(x).strip() for x in p.get("deny_cmds") or [] if str(x).strip()],
+        "private_dirs": [str(x).strip() for x in (p["private_dirs"] if "private_dirs" in p else PRIVATE_DEFAULT) if str(x).strip()],
+        "private_allow": [str(x).strip() for x in p.get("private_allow") or [] if str(x).strip()],
     }
 
 
@@ -468,6 +531,10 @@ def decide(mode: str, name: str, args: dict | None, headless: bool = False, cwd:
             if whys and not (set(whys) <= _DEL_DANGER and _inside_only(cmd, str(args.get("workdir") or cwd or ""))):
                 d, reason = "ask", f"危險指令：{whys[0]}"
     leak = key_out(name, args) if d != "deny" else ""
+    if not leak and d != "deny":
+        pf = private_upload(name, args, cwd)
+        if pf:
+            leak = f"要把私人資料夾的檔案傳到外部（{pf}）"
     if leak:   # 任何模式都要你親自看過，「這個對話都允許」、自動審核也不放
         if headless:
             return {"decision": "deny", "category": cat, "reason": f"{leak}，排程等無人值守的對話直接擋下"}

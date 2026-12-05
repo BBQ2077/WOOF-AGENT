@@ -2221,4 +2221,7 @@ window.WOOF_EN = {
 "讀取加密錢包": "Read crypto wallets",
 "讀取Windows 憑證、密碼庫": "Read Windows credentials / vaults",
 "讀取金鑰、帳密檔": "Read key / credential files",
+"私人資料夾": "Private folders",
+"私人資料夾例外": "Private folder exceptions",
+"這些資料夾不算私人，照一般規則。一行一個。": "These folders are not treated as private. One per line.",
 };

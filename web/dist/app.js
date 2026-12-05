@@ -6226,6 +6226,8 @@ const SET_Q = {
     ['pmDanger', '危險指令', '危險 rm -rf 格式化 先問 全自動'],
     ['pmHard', '絕對禁止', '禁止 擋下 黑名單'],
     ['pmAllow', '指令白名單', '白名單 允許 直接執行'],
+    ['pmPrivate', '私人資料夾', '私人 隱私 上傳 照片 影片 文件'],
+    ['pmPrivateOk', '私人資料夾例外', '私人 例外'],
     ['pmDeny', '指令黑名單', '黑名單 禁止 擋下'],
     ['pmHeadless', '沒人在旁邊時', '排程 沒人 自動 定時'],
     ['pmTry', '試試看', '測試 檢查 指令'],
@@ -6411,6 +6413,8 @@ async function renderPermsSec(box) {
     <div class="card">
       <div class="frow" data-f="pmAllow"><div><b>指令白名單</b><small>開頭符合就直接執行，不問（例如 <code>git status</code>、<code>ls</code>）。指令裡有 &amp;&amp;、;、| 串接時不適用。一行一個。</small></div><textarea class="mono" rows="4" data-pl="allow_cmds" placeholder="git status&#10;git diff&#10;ls">${esc(st.allow_cmds.join(NL))}</textarea></div>
       <div class="frow" data-f="pmDeny"><div><b>指令黑名單</b><small>指令裡出現這些字就擋下，任何模式都一樣。一行一個。</small></div><textarea class="mono" rows="3" data-pl="deny_cmds" placeholder="git push&#10;npm publish">${esc(st.deny_cmds.join(NL))}</textarea></div>
+      <div class="frow" data-f="pmPrivate"><div><b>私人資料夾</b><small>裡面的檔案要上傳到外部網站時一律先問你，全自動、「這個對話都允許」也一樣；讀取、交給模型看照常。工作資料夾裡的檔案不算。整顆磁碟寫磁碟代號加反斜線（例如 <code>D:\\</code>）。一行一個。</small></div><textarea class="mono" rows="4" data-pl="private_dirs" placeholder="~/Pictures&#10;D:\\Photos">${esc(st.private_dirs.join(NL))}</textarea></div>
+      <div class="frow" data-f="pmPrivateOk"><div><b>私人資料夾例外</b><small>這些資料夾不算私人，照一般規則。一行一個。</small></div><textarea class="mono" rows="2" data-pl="private_allow" placeholder="D:\\Photos\\shared">${esc(st.private_allow.join(NL))}</textarea></div>
       <div class="frow" data-f="pmAskWait"><div><b>問你問題時等多久</b><small>模型用提問卡片問你時，這段時間沒回就自動略過，並告訴模型你可能不在，讓它自己判斷繼續（收不回來的事會留到最後再問）。點一下卡片的輸入框就停止倒數，一直等到你回答或按略過。0＝一直等。</small></div><div class="fctl"><label class="cin"><input type="number" data-pat min="0" max="86400" step="30" value="${st.ask_timeout}"><span>秒</span></label></div></div>
       <div class="frow" data-f="pmHeadless"><div><b>沒人在旁邊時</b><small>排程跑的對話碰到要先問的工具，沒有人能按允許。</small></div><div class="fctl"><div class="seg"><b data-ph="deny" class="${st.headless === 'deny' ? 'on' : ''}">擋下</b><b data-ph="approve" class="${st.headless === 'approve' ? 'on' : ''}">直接放行</b></div></div></div>
     </div>
