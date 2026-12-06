@@ -180,6 +180,35 @@ WOOF 不提供 Claude 帳號登入，有兩種用法：
 
 用本機 Claude Code 前，先自己安裝並執行 `claude auth login`。
 
+## 用 ChatGPT 方案額度
+
+WOOF 照 OpenAI 給開源、本機工具的 [Sign in with ChatGPT（token sharing）](https://developers.openai.com/siwc/token-sharing-open-source)
+登入，用你 ChatGPT 方案的額度跑模型。WOOF 用自己的名字向 ChatGPT 動態註冊，不需要申請 client ID 或 API key。
+
+設定：設定 → 模型商 → 範本「ChatGPT 方案」→ 新增 → 用 ChatGPT 登入。瀏覽器授權時要允許「使用 ChatGPT 方案」，
+完成後按「從 API 取得模型」挑模型。設定檔寫法：
+
+```toml
+[[vendors]]
+id = "chatgpt"
+label = "ChatGPT 方案"
+provider = "openai_compat"
+auth = "chatgpt_plan"
+base_url = "https://api.openai.com/v1"
+api_style = "responses"
+effort_style = "openai"
+```
+
+- 適用 ChatGPT Plus、Pro、Business 等付費方案；免費方案在換 token 那一步會被 ChatGPT 拒絕（`invalid_grant`）。
+- 用量和 WOOF 的每週上限在 <https://chatgpt.com/settings/usage> 查看、調整。
+- 照官方預覽限制送請求：`store=false`、`stream=true`，系統提示放 `instructions`，工具包在名為 `woof` 的 namespace 裡，
+  不送 `max_output_tokens`、`temperature` 等欄位；不支援音訊、影片輸入和 OpenAI 內建工具（生圖、file search 等）。
+- 有的模型在方案額度下不收思考強度，第一次被拒會自動改成不送並記住。
+- 額度用完、帳號不適用這類錯誤直接顯示原因；額度狀態暫時查不到時照「API 失敗自動重試」重送。
+- 憑證存在 `data/openai_oauth.json`，token 用 Windows DPAPI 加密；access token 一小時，到期前自動續期（多個 WOOF 同時跑會上鎖輪流刷新）。
+  登出會撤銷 token，保留這台電腦在 ChatGPT 的註冊，之後重新登入沿用同一個。
+- 指令列：`.venv/Scripts/python -m woof.openai_oauth login|status|models|test [model]|logout`。
+
 ## 介面語言
 
 「設定 → 外觀 → 介面語言」可切換繁體中文與 English。切換後，模型的基礎提示詞與回覆語言會一起改；進行中的對話會在下一則訊息附上語言變更，不重組系統提示詞。
@@ -308,7 +337,7 @@ WOOF 讓模型在你的電腦上讀寫檔案、執行指令。下面是沒改設
 | 對外請求帶金鑰 | 網址裡有金鑰格式或 `token=` 這類參數、搜尋字串裡有金鑰、送出的內容含 `keys.toml` 裡的 key：任何模式都先問你，「這個對話都允許」和自動審核也不放行；排程等無人值守的對話直接擋下 |
 | 對話裡的外部圖片與連結 | 圖片一顯示就會向網址發請求，模型被騙時可能把資料塞進網址送出去。一般網址照常顯示；網址裡有金鑰格式、`token=` 這類參數、一長串編碼資料、夾帶一段文字的，圖片先擋下，連結點了先跳說明。說明視窗把可疑的段落標色（紅＝金鑰，黃＝可能只是 ID、檔名），你看過再決定要不要放行；放行的網址這次開著 WOOF 期間不再擋。`srcset`、樣式裡的 `url()` 一律拿掉 |
 | 新對話的權限 | 「先問我」：讀檔、搜尋、連網直接做；寫檔、執行指令、子代理、MCP 工具先問你 |
-| 危險指令 | 「自動」「改檔自動」「自訂」裡會直接執行的指令，碰到 `rm -rf`、`git push --force`、`git reset --hard` 等改成先問；刪除（`rm -rf`、`rd /s`、`del /s`、`Remove-Item -Recurse`）的每個目標都確定在工作資料夾裡面（`rm -rf build` 這類），或是工作資料夾外面路徑寫清楚、從磁碟往下至少 3 層的資料夾（`D:\tools\runtimes\舊版本`）時不問；刪整個工作資料夾或它的上層、外面不到 3 層、用萬用字元、路徑用變數或 `..`、經過連結、在 Windows、Program Files、ProgramData、別的使用者、AppData、家目錄底下點開頭的資料夾或家目錄往下不到 2 層、私人資料夾裡的照樣問；「全自動」全部放行，不問；「絕對禁止」任何模式都擋，全自動也一樣：刪除的目標是磁碟根目錄（`/`、`/c`、`C:\`、`D:\*`…）、家目錄和桌面文件等使用者資料夾、`Users`、`Windows`、`Program Files`；格式化、清除磁碟、刪系統還原點、fork bomb。刪除看的是目標路徑，bash、cmd、PowerShell、Python 的寫法都認得，也看 `cd` 之後的 `rm -rf *`、`$X/*`（變數是空的就變成刪根目錄）、解得開的編碼指令，以及要執行的本機腳本內容；專案裡的 `rm -rf build` 照常。這是比對指令文字，刻意繞過的寫法（例如在腳本裡組出路徑）認不出來。按「這個對話都允許」後，這個對話連危險指令也不再問（絕對禁止、黑名單照擋），記在對話裡，重開 WOOF 照樣有效；換權限模式就取消，換回來要重新按。每次跳確認都會把完整指令和原因留在右側「通知」 |
+| 危險指令 | 「自動」「改檔自動」「自訂」裡會直接執行的指令，碰到 `rm -rf`、`git push --force`、`git reset --hard` 等改成先問；刪除（`rm -rf`、`rd /s`、`del /s`、`Remove-Item -Recurse`）的每個目標都確定在工作資料夾裡面（`rm -rf build` 這類），或是工作資料夾外面路徑寫清楚、從磁碟往下至少 3 層的資料夾（`D:\tools\runtimes\舊版本`）時不問；刪整個工作資料夾或它的上層、外面不到 3 層、用萬用字元、路徑用變數或 `..`、經過連結、在 Windows、Program Files、ProgramData、別的使用者、AppData、家目錄底下點開頭的資料夾或家目錄往下不到 2 層、私人資料夾裡的照樣問；「全自動」全部放行，不問；「絕對禁止」任何模式都擋，全自動也一樣：刪除的目標是磁碟根目錄（`/`、`/c`、`C:\`、`D:\*`…）、家目錄和桌面文件等使用者資料夾、`Users`、`Windows`、`Program Files`；格式化、清除磁碟、刪系統還原點、fork bomb。刪除看的是目標路徑，bash、cmd、PowerShell、Python 的寫法都認得，也看 `cd` 之後的 `rm -rf *`、`$X/*`（變數是空的就變成刪根目錄）、解得開的編碼指令，以及要執行的本機腳本內容（Python 腳本和 `python -c` 看實際呼叫的刪除、執行指令，測試資料裡的字串不算）；專案裡的 `rm -rf build` 照常。這是比對指令文字，刻意繞過的寫法（例如在腳本裡組出路徑）認不出來。按「這個對話都允許」後，這個對話連危險指令也不再問（絕對禁止、黑名單照擋），記在對話裡，重開 WOOF 照樣有效；換權限模式就取消，換回來要重新按。每次跳確認都會把完整指令和原因留在右側「通知」 |
 | 排程的對話 | 沒人能按允許，要先問的工具直接擋下 |
 | 自動審核 | 預設關閉。在「設定 → 模型用途 → 自動審核」指定模型後，要先問你的動作會先交給它判斷，判定安全就放行並在對話裡留一行紀錄；送過去的只有工具名稱、參數和工作目錄。危險指令一律問你 |
 | 生成速度 | 每則回覆底下顯示「模型 · 生成 XX tok/s · 填充 X tok，X.Xs · 時間」：生成＝輸出 token（含思考）÷ 生成時間；填充＝上下文多少 token（最後一步）＋送出到第一個字的時間（模型讀上下文，多步加總）。滑鼠移上去列出每一步 |
@@ -366,6 +395,7 @@ tests/         測試腳本（`.venv/Scripts/python tests/unit_test.py` 跑單�
 
 ```
 .venv/Scripts/python tests/unit_test.py            # 純函式單元測試（排程、快照、權限、思考強度）
+.venv/Scripts/python tests/chatgpt_plan_test.py    # ChatGPT 方案登入、續期、請求格式、錯誤碼（本機假伺服器，不連網）
 .venv/Scripts/python tests/eval_test.py            # 評測：假模型跑 20 題小任務，自動判分
 .venv/Scripts/python tests/eval_test.py --only sub_read,compact_continue
 .venv/Scripts/python tests/eval_test.py --model <模型 id>   # 換模型跑同一批題目

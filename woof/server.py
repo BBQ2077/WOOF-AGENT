@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import cron, keypool, procs, remote, store
+from . import cron, keypool, openai_oauth, procs, remote, store
 from .agent.loop import (AGENT_RUNS, COMPACTING, sub_alive, flush_steer, mark_interrupted, peek_steer, pending_approvals, pop_steer,
                          push_steer, requeue_steer, reset_allow_all,
                          resolve_approval, resume_session, run_turn)
@@ -1292,6 +1292,59 @@ async def put_settings(body: dict):
     return {"ok": True, "dropped_aux": dropped}
 
 
+# ── ChatGPT 方案額度（Sign in with ChatGPT） ────────────────────────────────
+
+@app.get("/api/chatgpt/status")
+async def chatgpt_status():
+    return await asyncio.to_thread(openai_oauth.status)
+
+
+_CGPT_WAIT: set = set()   # 等登入結束再推事件的背景工作（留參照，免得被回收）
+
+
+@app.post("/api/chatgpt/login/start")
+async def chatgpt_login_start(body: dict | None = None):
+    """開本機回呼並回傳授權網址；前端用瀏覽器打開，登入結束（成功、失敗、取消、逾時）推 chatgpt_login 事件。
+    client_id 空白＝新增帳號（動態註冊）；填已登記的 client_id＝重新登入那個帳號。"""
+    cid = str((body or {}).get("client_id") or "")
+    try:
+        a = await asyncio.to_thread(openai_oauth.start_login, cid)
+    except Exception as e:
+        raise HTTPException(400, str(e)) from e
+
+    async def _ended():
+        await asyncio.to_thread(a.done.wait, openai_oauth.LOGIN_TIMEOUT_S + 5)
+        await broadcast({"type": "chatgpt_login"})
+    t = asyncio.create_task(_ended())
+    _CGPT_WAIT.add(t)
+    t.add_done_callback(_CGPT_WAIT.discard)
+    return {"url": a.url}
+
+
+@app.post("/api/chatgpt/login/cancel")
+async def chatgpt_login_cancel():
+    a = openai_oauth.current_attempt()
+    if a:
+        a.cancel()
+    return {"ok": True}
+
+
+@app.post("/api/chatgpt/logout")
+async def chatgpt_logout(body: dict | None = None):
+    r = await asyncio.to_thread(openai_oauth.logout, str((body or {}).get("client_id") or ""))
+    return {**r, **(await asyncio.to_thread(openai_oauth.status))}
+
+
+@app.post("/api/chatgpt/active")
+async def chatgpt_active(body: dict):
+    """切換目前用哪個已登入的 ChatGPT 帳號。"""
+    cid = str(body.get("client_id") or "")
+    if cid not in openai_oauth.accounts():
+        raise HTTPException(404, "沒有這個帳號")
+    openai_oauth.set_active(cid)
+    return await asyncio.to_thread(openai_oauth.status)
+
+
 def _plugin_rows() -> list[dict]:
     rows = []
     for p in REG.plugins.values():
@@ -1442,6 +1495,17 @@ async def remove_plugin(name: str):
 async def probe_vendor(body: dict):
     """測試連線並取得模型清單。key 留空時用金鑰池裡的第一把。"""
     provider = body.get("provider")
+    if body.get("auth") == "chatgpt_plan":
+        st = await asyncio.to_thread(openai_oauth.status)
+        if not st.get("logged_in"):
+            return {"ok": False, "models": [], "message": "還沒用 ChatGPT 登入"}
+        try:
+            items = await asyncio.to_thread(openai_oauth.list_models, str(body.get("chatgpt_account") or ""))
+        except Exception as e:
+            return {"ok": False, "models": [], "message": f"ChatGPT 已登入，但取模型清單失敗：{e}"}
+        email = (st.get("active") or {}).get("email") or ""
+        return {"ok": True, "models": [it["id"] for it in items],
+                "message": f"已連上 {email} 的 ChatGPT 方案，{len(items)} 個模型"}
     if provider == "claude_cli":
         path = shutil.which("claude")
         return {"ok": bool(path), "models": [], "message": f"找到 {path}" if path else "找不到 claude 指令，請先安裝 Claude Code CLI"}

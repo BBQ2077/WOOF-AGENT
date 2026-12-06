@@ -113,6 +113,26 @@ class Perms(unittest.TestCase):
                   "python -c \"list(map(lambda f: shutil.rmtree('D:'), x))\"", "rd /s /q f:", "rm -rf d:"):
             self.assertEqual(dec(c), "deny", c)
 
+    def test_python_real_calls_only(self):
+        """Python 腳本、python -c 只看實際呼叫的刪除與指令；測試資料、說明文字裡的危險字串不算（只判斷，不執行）"""
+        d = Path(tempfile.mkdtemp(prefix="woof_py_"))
+        (d / "t_data.py").write_text("CASES = ['rm -rf /', 'format C:']\ncheck(\"shutil.rmtree('C:/')\")\n", encoding="utf-8")
+        (d / "var.py").write_text("import shutil\np = 'C:/'\nshutil.rmtree(p)\n", encoding="utf-8")
+        (d / "sub.py").write_text("import subprocess\nsubprocess.run(['cmd', '/c', 'rd', '/s', '/q', 'C:\\\\'])\n", encoding="utf-8")
+        (d / "home.py").write_text("import shutil\nfrom pathlib import Path\nshutil.rmtree(Path.home() / 'Desktop')\n", encoding="utf-8")
+        (d / "fmt.py").write_text("import os\nos.system('format D: /q')\n", encoding="utf-8")
+        p = d.as_posix()
+
+        def dec(c):
+            return perms.decide("auto", "terminal", {"command": c}, cwd=str(ROOT))["decision"]
+        for c in (f"cd {p} && python t_data.py", f"cd {ROOT.as_posix()} && python tests/unit_test.py 2>&1 | tail -15",
+                  "python -c \"print('rm -rf /', 'format C:')\"", "python -c \"import os; os.remove('build/x.txt')\""):
+            self.assertNotEqual(dec(c), "deny", c)
+        for c in (f"cd {p} && python var.py", f"cd {p} && python sub.py", f"cd {p} && python home.py", f"cd {p} && python fmt.py",
+                  "python -c \"import os; os.rmdir('C:/')\"", "python -c \"import os; p='D:/'; os.removedirs(p)\"",
+                  "python -c \"import shutil; getattr(shutil, 'rmtree')('C:/')\"", "python -c \"x\" && format C:"):
+            self.assertEqual(dec(c), "deny", c)
+
     def test_inside_delete_with_other_segments(self):
         """刪工作資料夾裡的東西，同一行其他段有 $?、管線不影響；刪除那段或 cd 那段本身看不出目標才問（只判斷，不執行）"""
         wd = "D:/proj/myapp"

@@ -92,6 +92,15 @@ CATALOGS = {"respan": ("respan.ai", _respan_catalog)}
 
 
 async def fetch(v: dict) -> list[dict]:
+    if v.get("auth") == "chatgpt_plan":
+        import asyncio
+
+        from . import openai_oauth
+
+        items = await asyncio.to_thread(openai_oauth.list_models, str(v.get("chatgpt_account") or ""))
+        return [{"model": it["id"], "label": it["label"],
+                 "context_window": (it.get("raw") or {}).get("context_window") or None}
+                for it in items]
     key = ""
     if v.get("key_pool"):
         entries = load_keys().get(v["key_pool"]) or []
@@ -172,6 +181,11 @@ def add_to_config(vendor_id: str, items: list[dict]) -> tuple[int, int]:
 
 def has_key(v: dict) -> bool:
     """有沒有能用的金鑰。本機端點（127.0.0.1 等）不需要金鑰，視為有。"""
+    if v.get("auth") == "chatgpt_plan":
+        # 靠 ChatGPT 登入；有登入過的帳號才去抓（沒登入時抓了也只是錯誤）
+        from . import openai_oauth
+
+        return bool(openai_oauth.status().get("logged_in"))
     if v.get("key_pool") and load_keys().get(v["key_pool"]):
         return True
     base = (v.get("base_url") or "")

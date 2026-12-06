@@ -21,6 +21,7 @@ dependencies = [
     "pandas>=2",
     "openpyxl>=3.1",
     "pypdf>=5",   # read_file 讀 PDF
+    "pyjwt[crypto]>=2.8",   # ChatGPT 方案登入：驗證 id_token 簽章
 ]
 
 [tool.uv]

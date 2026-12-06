@@ -32,7 +32,7 @@ const S = {
   pins: new Set(JSON.parse(localStorage.getItem('woof.pins') || '[]')),
   profile: null,
   cfg: null, dirty: false, setSec: localStorage.getItem('woof.setSec') || 'vendors', openVendors: new Set(),
-  openPlugins: new Set(),
+  openPlugins: new Set(), chatgptStatus: null,
 };
 
 // ---- 分頁：一個視窗可以同時開幾個對話。每個分頁各自記住自己的訊息、捲動位置、草稿與附件；
@@ -1313,6 +1313,9 @@ function onEvent(ev) {
       break;
     case 'snapshots_changed':
       if (sid === S.sid) loadSnapshots();
+      break;
+    case 'chatgpt_login':
+      if ($('#chatgptBox')) renderChatGPT();
       break;
     case 'cron_changed':
       if ($('#cronView').classList.contains('on') && !document.querySelector('.modal-bg')) renderCronView(); else loadCron();
@@ -7330,6 +7333,7 @@ async function openDiscovered(v) {
   });
 }
 function vendorStatus(v) {
+  if (v.auth === 'chatgpt_plan') return S.chatgptStatus ? (S.chatgptStatus.logged_in ? '<span class="tag t-ok">已登入</span>' : '<span class="tag t-rl">未登入</span>') : '';
   if (v.provider === 'claude_cli') return '<span class="tag t-off">本機 CLI</span>';
   if (!v.key_pool) return '<span class="tag t-off">不用 key</span>';
   const n = S.cfg.keys.filter((k) => k.pool === v.key_pool).length;
@@ -7370,7 +7374,10 @@ const VENDOR_TEMPLATES = {
   'Ollama 本機': { label: 'Ollama 本機', provider: 'openai_compat', base_url: 'http://127.0.0.1:11434/v1' },
   'GGUFRun': { label: 'GGUFRun', provider: 'openai_compat', base_url: 'http://127.0.0.1:18435/v1' },
   'Agnes AI': { label: 'Agnes AI', provider: 'openai_compat', base_url: 'https://apihub.agnes-ai.com/v1', key_pool: 'agnes' },
+  'ChatGPT 方案': { label: 'ChatGPT 方案', provider: 'openai_compat', base_url: 'https://api.openai.com/v1', auth: 'chatgpt_plan', api_style: 'responses', effort_style: 'openai' },
 };
+// 範本和已加入的模型商用什麼來比對「已加入」：ChatGPT 方案登入用固定代號，其餘看網址主機
+function vendorKey(v) { return v.auth === 'chatgpt_plan' ? 'chatgpt' : vendorHost(v.base_url); }
 function renderVendors(box) {
   const pools = [...new Set(S.cfg.keys.map((k) => k.pool).concat(S.cfg.vendors.map((v) => v.key_pool).filter(Boolean)))];
   const backends = [...new Set((S.cfgBackends || []).concat(S.cfg.vendors.map((v) => v.provider).filter(Boolean)))];
@@ -7378,7 +7385,7 @@ function renderVendors(box) {
   const rows = S.cfg.vendors.map((v, vi) => {
     const models = S.cfg.models.map((m, mi) => [m, mi]).filter(([m]) => (m.vendor || '') === v.id);
     const open = S.openVendors.has(v.id);
-    const sub = [BACKEND_LABEL[v.provider] || v.provider, hostOf(v.base_url)].filter(Boolean).join(' · ');
+    const sub = [BACKEND_LABEL[v.provider] || v.provider, v.auth === 'chatgpt_plan' ? 'ChatGPT 方案登入' : hostOf(v.base_url)].filter(Boolean).join(' · ');
     const isOA = v.provider === 'openai_compat';
     const mrows = models.map(([m, mi]) => {
       const effs = m.efforts || [];
@@ -7410,12 +7417,14 @@ function renderVendors(box) {
           <label>代號</label><input data-vf="id" value="${esc(v.id)}" class="mono"${v._new ? '' : ' readonly title="已建立的代號不能改，模型靠它對應"'}>
           <label>連線方式</label><select data-vf="provider">${opt(backends, v.provider, BACKEND_LABEL)}</select>
           ${isOA ? `<label>API 位址</label><input data-vf="base_url" value="${esc(v.base_url || '')}" placeholder="https://…/v1" class="mono">` : ''}
-          ${v.provider !== 'claude_cli' ? `<label>金鑰池</label><select data-vf="key_pool"><option value="">（不用 key）</option>${opt(pools, v.key_pool)}<option value="__new">＋ 新的金鑰池…</option></select>` : ''}
+          ${isOA ? `<label>驗證</label><select data-vf="auth"><option value="">API key</option><option value="chatgpt_plan"${v.auth === 'chatgpt_plan' ? ' selected' : ''}>ChatGPT 方案登入</option></select>` : ''}
+          ${v.provider !== 'claude_cli' && v.auth !== 'chatgpt_plan' ? `<label>金鑰池</label><select data-vf="key_pool"><option value="">（不用 key）</option>${opt(pools, v.key_pool)}<option value="__new">＋ 新的金鑰池…</option></select>` : ''}
           ${isOA ? `<label>思考參數</label><select data-vf="effort_style">${opt(['', 'openai', 'openrouter', 'deepseek', 'nim', 'none'], v.effort_style || '', { '': '自動（依位址判斷）', openai: 'OpenAI reasoning_effort', openrouter: 'OpenRouter reasoning', deepseek: 'DeepSeek thinking', nim: 'NVIDIA enable_thinking', none: '不送' })}</select>
             <label>思考回傳</label><select data-vf="echo_reasoning" title="模型上一步的思考要不要跟著送回去">${opt(['', 'all', 'turn', 'off'], v.echo_reasoning === true ? 'all' : v.echo_reasoning === false ? 'off' : (v.echo_reasoning || ''), { '': '自動：DeepSeek 每回合，其他只回傳這一回合', all: '每回合都回傳（新回合不用重新預填）', turn: '只回傳這一回合（工具呼叫裡的）', off: '都不回傳' })}</select>
             <label>API 介面</label><select data-vf="api_style" title="這個模型商走哪種 OpenAI API。沒設定＝自動：官方 OpenAI 的推理模型走 Responses，其他相容端點維持 Chat Completions。模型自己在設定檔寫了就以模型的為準">${opt(['', 'chat', 'responses'], v.api_style || '', { '': '自動（推理模型走 Responses）', chat: 'Chat Completions', responses: 'Responses API' })}</select>` : ''}
         </div>
-        <div class="mtable${S.cfg.cost_on ? ' priced' : ''}"><div class="mth"><span>顯示名稱</span><span>API 模型名稱</span><span>上下文</span><span title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝用模型商插件設定的預設值；填超過模型上限會被拒收">輸出上限</span>${S.cfg.cost_on ? '<span title="美元／每百萬 token：輸入 / 輸出 / 快取讀取">單價 $/M</span>' : ''}<span>思考強度</span><span>預設</span><span title="之前的思考要不要回傳給模型；照模型商＝用模型商的設定">思考回傳</span><span>看圖</span><span></span></div>
+        ${v.auth === 'chatgpt_plan' ? '<div class="acct" id="chatgptBox">讀取中…</div>' : ''}
+        <div class="mtable${S.cfg.cost_on ? ' priced' : ''}"><div class="mth"><span data-c="label">顯示名稱</span><span data-c="model">API 模型名稱</span><span data-c="ctx">上下文</span><span data-c="max" title="這個模型單次回覆最多輸出幾個 token（思考也算在內）。留空＝用模型商插件設定的預設值；填超過模型上限會被拒收">輸出上限</span>${S.cfg.cost_on ? '<span data-c="price" title="美元／每百萬 token：輸入 / 輸出 / 快取讀取">單價 $/M</span>' : ''}<span data-c="eff">思考強度</span><span data-c="def">預設</span><span data-c="echo" title="之前的思考要不要回傳給模型；照模型商＝用模型商的設定">思考回傳</span><span data-c="vis">看圖</span><span></span></div>
           ${mrows || '<div class="mtempty">還沒有模型</div>'}</div>
         ${learnedNote(models.map(([m]) => m))}
         <div class="vfoot"><span class="btn" data-addmodel>${ico('plus')}手動加模型</span>${v.provider !== 'claude_cli' ? `<span class="btn" data-fetchmodels>${ico('download')}從 API 取得模型</span>` : ''}${(discOf(v) || {}).has_key ? `<span class="btn" data-refreshmodels>${ico('download')}重新檢索</span>` : ''}<span class="btn" data-probe>${ico('play')}測試連線</span><span class="grow"></span>${FIXED_VENDORS.has(v.id) ? (v.key_pool && S.cfg.keys.some((k) => k.pool === v.key_pool) ? `<span class="btn danger" data-delkey>${ico('trash')}刪除 API key</span>` : '') : `<span class="btn danger" data-delvendor>${ico('trash')}刪除模型商</span>`}</div>
@@ -7423,28 +7432,29 @@ function renderVendors(box) {
   }).join('');
   box.innerHTML = `<div class="list vlist" data-f="vlist">${rows || '<div class="blank">還沒有模型商<small>從下面的範本挑一個，或按「自訂模型商」填位址和 key。</small></div>'}</div>
     <div class="vgal" id="vgal" data-f="vgal">${vendorGallery()}</div>`;
+  if (S.cfg.vendors.some((v) => v.auth === 'chatgpt_plan' && S.openVendors.has(v.id))) renderChatGPT();
 }
 // 新增模型商：範本依類型分組、可搜尋；已加入的標出來，點一下跳到那一列
 const VENDOR_GROUPS = [
   ['聚合平台', ['OpenRouter', 'AI Gateway（Vercel）', 'Kilo Code', 'Router', 'Hugging Face', 'DeepInfra', 'Fireworks AI', 'NovitaAI', 'Nebius Token Factory', 'GMI Cloud', 'Actual', 'CommandCode']],
   ['模型原廠', ['DeepSeek', 'OpenAI', 'NVIDIA NIM', 'Agnes AI', 'Z.AI / GLM', 'Kimi / Moonshot（國際）', 'Alibaba（Qwen，DashScope 國際）', 'Alibaba Coding Plan', 'MiniMax', 'Xiaomi MiMo', 'StepFun', 'Upstage', 'Arcee AI']],
-  ['雲端', ['Ollama Cloud']],
+  ['雲端', ['ChatGPT 方案', 'Ollama Cloud']],
   ['本機', ['GGUFRun', 'LM Studio（本機）', 'Ollama 本機']],
 ];
 function vendorHost(u) { try { return new URL(u).host; } catch { return ''; } }
 function vendorGalleryBody() {
   const q = (S.vgalQ || '').trim().toLowerCase();
   const have = new Map();
-  S.cfg.vendors.forEach((v, i) => { const h = vendorHost(v.base_url); if (h) have.set(h, i); });
+  S.cfg.vendors.forEach((v, i) => { const h = vendorKey(v); if (h) have.set(h, i); });
   const seen = new Set(VENDOR_GROUPS.flatMap((g) => g[1]));
   const groups = [...VENDOR_GROUPS, ['其他', Object.keys(VENDOR_TEMPLATES).filter((k) => !seen.has(k))]];
   const body = groups.map(([g, keys]) => {
     const tiles = keys.filter((k) => VENDOR_TEMPLATES[k]).filter((k) => !q || k.toLowerCase().includes(q) || (VENDOR_TEMPLATES[k].base_url || '').includes(q)).map((k) => {
       const t = VENDOR_TEMPLATES[k];
-      const h = vendorHost(t.base_url);
+      const h = vendorKey(t);
       const at = have.get(h);
       return `<div class="vtile${at !== undefined ? ' have' : ''}" ${at !== undefined ? `data-gotov="${at}"` : `data-tpl="${esc(k)}"`} title="${at !== undefined ? '已加入，點一下跳過去' : '用這個範本新增'}">
-        <b>${esc(k)}</b><small>${at !== undefined ? '已加入' : esc(h)}</small></div>`;
+        <b>${esc(k)}</b><small>${at !== undefined ? '已加入' : esc(t.auth === 'chatgpt_plan' ? '用 ChatGPT 帳號登入' : h)}</small></div>`;
     }).join('');
     return tiles ? `<div class="vg-h">${g}</div><div class="vg-grid">${tiles}</div>` : '';
   }).join('');
@@ -7469,6 +7479,7 @@ function uniqueId(base, list) { let id = base || 'item', n = 2; while (list.some
 const VTYPES = {
   openai: { n: 'OpenAI 相容', d: 'OpenRouter、DeepSeek、Ollama、各家中轉', provider: 'openai_compat', url: true, key: true },
   anthropic: { n: 'Anthropic API', d: '用 API key 連 Claude', provider: 'anthropic', url: false, key: true },
+  chatgpt: { n: 'ChatGPT 方案', d: '用 ChatGPT 帳號登入，花方案額度', provider: 'openai_compat', auth: 'chatgpt_plan' },
   claude_cli: { n: 'Claude Code CLI', d: '呼叫本機 claude 指令', provider: 'claude_cli' },
 };
 // 模型挑選：勾選要加入的模型
@@ -7499,13 +7510,14 @@ async function probe(body) {
   catch (e) { return { ok: false, models: [], message: e.message }; }
 }
 function openVendorDialog(tpl) {
-  const st = { type: tpl ? (tpl.provider === 'claude_cli' ? 'claude_cli' : tpl.provider === 'anthropic' ? 'anthropic' : 'openai') : 'openai', models: [] };
+  const st = { type: tpl ? (tpl.auth === 'chatgpt_plan' ? 'chatgpt' : tpl.provider === 'claude_cli' ? 'claude_cli' : tpl.provider === 'anthropic' ? 'anthropic' : 'openai') : 'openai', models: [] };
   const body = `<div class="fld"><span>類型</span><div class="types">${Object.entries(VTYPES).map(([k, v]) => `<div data-vt="${k}" class="${k === st.type ? 'on' : ''}"><b>${v.n}</b><small>${v.d}</small></div>`).join('')}</div></div>
-    <div class="chips" data-tpls><em>快速填入</em>${Object.keys(VENDOR_TEMPLATES).filter((k) => VENDOR_TEMPLATES[k].provider === 'openai_compat').map((k) => `<span data-qt="${esc(k)}">${esc(k)}</span>`).join('')}</div>
+    <div class="chips" data-tpls><em>快速填入</em>${Object.keys(VENDOR_TEMPLATES).filter((k) => VENDOR_TEMPLATES[k].provider === 'openai_compat' && !VENDOR_TEMPLATES[k].auth).map((k) => `<span data-qt="${esc(k)}">${esc(k)}</span>`).join('')}</div>
     <label class="fld"><span>名稱</span><input data-f="label" value="${esc((tpl && tpl.label) || '')}" placeholder="例如 我的中轉站"></label>
     <label class="fld" data-row="url"><span>API 位址</span><input data-f="base_url" value="${esc((tpl && tpl.base_url) || '')}" placeholder="https://api.example.com/v1" class="mono"><small>OpenAI 相容的位址通常以 /v1 結尾</small></label>
     <div class="frow2" data-row="key"><label class="fld"><span>API key</span><input data-f="key" type="password" placeholder="sk-…（本機 Ollama 可以留空）" class="mono"><small>存進 keys.toml，之後可再加更多把輪流用</small></label>
     <label class="fld"><span>或沿用現有金鑰池</span><select data-f="pool"><option value="">不沿用</option>${[...new Set((S.cfg ? S.cfg.keys : []).map((k) => k.pool))].map((p) => `<option>${esc(p)}</option>`).join('')}</select><small>同一組 key 給多個模型商用</small></label></div>
+    <div class="acct" data-row="cgpt" id="chatgptBox" hidden></div>
     <div data-row="probe"><span class="btn" data-probe-new>${ico('download')}測試連線並取得模型</span></div>
     <div class="probe" data-probe-out hidden></div>
     <div data-pick></div>`;
@@ -7519,6 +7531,8 @@ function openVendorDialog(tpl) {
         $('[data-row="url"]', m).hidden = !vt.url;
         $('[data-row="key"]', m).hidden = !vt.key;
         $('[data-tpls]', m).hidden = st.type !== 'openai';
+        $('[data-row="cgpt"]', m).hidden = st.type !== 'chatgpt';
+        if (st.type === 'chatgpt') renderChatGPT();
         const lab = $('[data-f="label"]', m);
         if (!lab.value || Object.values(VTYPES).some((x) => x.n === lab.value)) lab.value = st.type === 'openai' ? lab.value : vt.n;
       };
@@ -7553,10 +7567,11 @@ function openVendorDialog(tpl) {
       const v = { id, label, provider: vt.provider };
       if (vt.auth) v.auth = vt.auth;
       if (base) v.base_url = base;  // 思考參數送法留空＝自動（後端 woof/caps.py 依位址判斷，撞到不支援就記住不送）
+      if (vt.auth === 'chatgpt_plan') Object.assign(v, { base_url: 'https://api.openai.com/v1', api_style: 'responses', effort_style: 'openai' });
       const reuse = vt.key ? $('[data-f="pool"]', m).value : '';
       if (key) { v.key_pool = id; S.cfg.keys.push({ pool: id, label: '主要', key, hint: '', _new: true }); }
       else if (reuse) v.key_pool = reuse;
-      else if (vt.provider === 'openai_compat') v.key_pool = id;
+      else if (vt.provider === 'openai_compat' && !vt.auth) v.key_pool = id;
       S.cfg.vendors.push(v);
       const picked = $$('[data-pick] input:checked', m).map((c) => st.models.find((x) => x.id === c.value)).filter(Boolean);
       for (const pm of picked) S.cfg.models.push(modelFromProbe(id, pm));
@@ -7604,6 +7619,7 @@ $('#setList').addEventListener('click', (e) => {
     if (e.target.closest('.vhead')) {
       S.openVendors.has(v.id) ? S.openVendors.delete(v.id) : S.openVendors.add(v.id);
       vr.classList.toggle('open');
+      if (vr.classList.contains('open') && v.auth === 'chatgpt_plan') renderChatGPT();
       return;
     }
     if (e.target.closest('[data-addmodel]')) {
@@ -7739,6 +7755,8 @@ $('#setList').addEventListener('change', (e) => {
       return;
     }
     if ((el.dataset.vf === 'echo_reasoning' || el.dataset.vf === 'api_style') && !val) delete v[el.dataset.vf]; else v[el.dataset.vf] = val;
+    if (el.dataset.vf === 'auth' && val === 'chatgpt_plan') { delete v.key_pool; v.api_style = 'responses'; if (!v.base_url) v.base_url = 'https://api.openai.com/v1'; }
+    if (el.dataset.vf === 'auth' && !val) delete v.auth;
     setDirty(true); renderSettings(); return;
   }
   const tr = el.closest('.mtr');
@@ -8124,6 +8142,63 @@ async function saveSettings(opt = {}) {
 // 自動儲存後只更新「自動偵測記住」這類衍生資訊，不重畫輸入框
 function refreshVendorHints() {}
 
+// ------------------------------------------------------------- ChatGPT 方案（Sign in with ChatGPT）
+// 登入在瀏覽器完成，授權後瀏覽器回到 WOOF 本機的 127.0.0.1 回呼；登入結束（成功、失敗、取消、逾時）後端推 chatgpt_login 事件
+function cgptMins(sec) { const m = Math.floor((sec || 0) / 60); return m > 0 ? `token ${m} 分後到期（自動續期）` : 'token 使用時自動續期'; }
+async function renderChatGPT() {
+  const box = $('#chatgptBox');
+  if (!box) return;
+  let st;
+  try { st = await api('GET', '/api/chatgpt/status'); }
+  catch (e) { box.innerHTML = `<div class="errbox">讀不到 ChatGPT 登入狀態：${esc(e.message)}</div>`; return; }
+  S.chatgptStatus = st;
+  const a = st.active || {};
+  const usage = `<a href="${esc(st.usage_url)}" target="_blank" rel="noopener">查看 ChatGPT 用量與上限</a>`;
+  if (st.login_pending) {
+    box.innerHTML = `<div class="acct-row"><span class="tag t-off">等待授權</span><span>在瀏覽器登入 ChatGPT 並按允許，完成後這裡會自動更新</span><span class="grow"></span>
+        <span class="btn sm" id="cgptReopen">重新開啟授權頁</span><span class="btn sm" id="cgptCancel">取消</span></div>`;
+    $('#cgptReopen').onclick = () => { if (S.cgptUrl) window.open(S.cgptUrl, '_blank'); };
+    $('#cgptCancel').onclick = async () => { try { await api('POST', '/api/chatgpt/login/cancel'); } catch (e) { /* 已結束 */ } renderChatGPT(); };
+    return;
+  }
+  const err = st.login_error ? `<div class="errbox">上次登入沒完成：${esc(st.login_error)}</div>` : '';
+  const others = (st.accounts || []).filter((x) => x.logged_in && x.client_id !== a.client_id);
+  const switcher = others.length ? `<div class="acct-row"><span>切換帳號</span><select id="cgptActive"><option value="">${esc(a.email || a.client_id || '')}</option>${others.map((x) => `<option value="${esc(x.client_id)}">${esc(x.email || x.client_id)}</option>`).join('')}</select></div>` : '';
+  if (!st.logged_in) {
+    const again = a.client_id ? `<div class="acct-note">會沿用這台電腦先前在 ChatGPT 註冊的 WOOF（${esc(a.client_id)}）</div>` : '';
+    box.innerHTML = `<div class="acct-row"><span class="tag t-rl">尚未登入</span><span class="grow"></span><span class="btn primary" id="cgptLogin">用 ChatGPT 登入</span></div>
+      <div class="acct-note">用 ChatGPT Plus／Pro／Business 等方案的額度跑模型；登入時請允許「使用 ChatGPT 方案」。免費方案目前無法完成登入。</div>${again}${err}${switcher}`;
+    $('#cgptLogin').onclick = () => startChatGPTLogin(a.client_id || '');
+  } else {
+    const plan = st.plan_granted ? '' : '<div class="errbox">這次登入沒有授權「使用 ChatGPT 方案」，WOOF 用不到方案額度。請重新登入並允許。</div>';
+    box.innerHTML = `<div class="acct-row"><span class="tag t-ok">已登入</span><span>${esc(a.email || a.name || a.client_id)}</span><span>${cgptMins(a.expires_in)}</span><span class="grow"></span>
+        <span class="btn sm" id="cgptRelogin">重新登入</span><span class="btn sm" id="cgptAdd">加另一個帳號</span><span class="btn sm" id="cgptLogout">登出</span></div>
+      ${plan}${err}${switcher}<div class="acct-note">${usage}</div>`;
+    $('#cgptRelogin').onclick = () => startChatGPTLogin(a.client_id);
+    $('#cgptAdd').onclick = () => startChatGPTLogin('');
+    $('#cgptLogout').onclick = async () => {
+      if (!await confirmBox('登出 ChatGPT', '會撤銷 WOOF 拿到的 token。WOOF 在 ChatGPT 的註冊會留著，之後重新登入沿用同一個。', { ok: '登出', danger: true })) return;
+      try { await api('POST', '/api/chatgpt/logout', { client_id: a.client_id }); toast('已登出 ChatGPT'); }
+      catch (e) { toast('登出失敗：' + e.message, 5000); }
+      renderChatGPT();
+    };
+  }
+  const sel = $('#cgptActive');
+  if (sel) sel.onchange = async () => {
+    if (!sel.value) return;
+    try { await api('POST', '/api/chatgpt/active', { client_id: sel.value }); } catch (e) { toast('切換失敗：' + e.message, 5000); }
+    renderChatGPT();
+  };
+}
+async function startChatGPTLogin(clientId) {
+  let r;
+  try { r = await api('POST', '/api/chatgpt/login/start', { client_id: clientId || '' }); }
+  catch (e) { toast('無法開始登入：' + e.message, 6000); return; }
+  S.cgptUrl = r.url;
+  try { window.open(r.url, '_blank'); } catch (e) { toast('無法開啟瀏覽器'); }
+  renderChatGPT();
+}
+
 // ------------------------------------------------------------------ 視窗按鈕
 if (D) {
   $$('[data-win]').forEach((b) => (b.onclick = () => D.win(b.dataset.win)));
@@ -8148,6 +8223,7 @@ if (D) {
     refreshTasks();
     loadCtxCap();
     loadDefaultPerm();
+    if (S.vendors.some((v) => v.auth === 'chatgpt_plan')) api('GET', '/api/chatgpt/status').then((st) => { S.chatgptStatus = st; }).catch(() => {});
   } catch (e) {
     $('#chat').innerHTML = `<div class="msg"><div class="errbox">無法連到後端：${esc(e.message)}</div></div>`;
   }

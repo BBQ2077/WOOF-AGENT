@@ -13,6 +13,9 @@ config.toml 的模型欄位：
                                       使用者開始新的一回合時，舊回合的思考就不送了。DeepSeek 自動用 "all"（它要求帶工具時每回合都回傳）
   api_style = "chat" / "responses"    走哪種 API：沒寫＝chat（Chat Completions）；"responses" 走 /responses；
                                       模型商層級可一起設（woof/loader.py 的 VENDOR_FIELDS），模型自己寫的優先。
+  auth = "chatgpt_plan"               用 ChatGPT 方案額度（Sign in with ChatGPT，woof/openai_oauth.py）：不用金鑰池，
+                                      一律走 Responses，照官方預覽限制送（store=false、stream=true、不送輸出上限，
+                                      工具包在 namespace 裡）；chatgpt_account 可指定用哪個已登入帳號的 client_id
 """
 from __future__ import annotations
 
@@ -187,6 +190,8 @@ def _to_responses(messages: list[dict], vision: bool, echo: str) -> list[dict]:
                             "call_id": b["id"]}
                     if b.get("item_id"):
                         call["id"] = b["item_id"]
+                    if b.get("namespace"):
+                        call["namespace"] = b["namespace"]
                     out.append(call)
         elif role == "tool":
             for b in blocks:
@@ -347,6 +352,77 @@ def _wire_effort(model: dict, effort: str | None) -> str | None:
     return caps.effort_value(model["id"], v) if v else None
 
 
+CHATGPT_NS = "woof"
+_CHATGPT_NS_DESC = "WOOF 本機工具：檔案、終端機、網頁、看圖、子代理、排程等"
+
+# ChatGPT 方案額度的錯誤碼（developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery）。
+# 值：(說明, 能不能等一下重送)。能重送的帶 503，交給上層「API 失敗自動重試」
+_CHATGPT_ERRORS = {
+    "subscription_sharing_user_not_eligible": ("這個 ChatGPT 帳號或工作區不能把方案額度用在 WOOF（免費方案目前不支援）", False),
+    "subscription_sharing_usage_limit_exceeded": ("ChatGPT 方案額度或 WOOF 的每週上限用完了，到 https://chatgpt.com/settings/usage 查看重置時間或調整上限", False),
+    "subscription_sharing_usage_unavailable": ("ChatGPT 暫時查不到額度狀態", True),
+    "subscription_sharing_user_unavailable": ("ChatGPT 帳號或工作區暫時無法使用", True),
+    "subscription_sharing_unsupported_capability": ("這次請求用到 ChatGPT 方案額度不支援的功能", False),
+    "subscription_sharing_route_not_supported": ("ChatGPT 方案額度不支援這個 API 路徑", False),
+    "subscription_sharing_invalid_user": ("ChatGPT 驗不過這個帳號的方案狀態，請到「設定 → 模型商」重新登入", False),
+    "chatpass_v2_scope_not_authorized": ("這次登入的權限不包含這個請求，請重新登入並允許使用 ChatGPT 方案", False),
+    "chatpass_v2_invalid_authorization_context": ("ChatGPT 的授權狀態不允許這個請求，請重新登入", False),
+    "model_not_found": ("這個 ChatGPT 帳號不能用這個模型，請到「設定 → 模型商」重新取得模型清單", False),
+}
+_CHATGPT_LEGACY = {
+    "subscription_sharing_v2_user_not_eligible": "subscription_sharing_user_not_eligible",
+    "subscription_sharing_v2_route_not_supported": "subscription_sharing_route_not_supported",
+    "subscription_sharing_v2_invalid_user": "subscription_sharing_invalid_user",
+    "subscription_sharing_v2_user_unavailable": "subscription_sharing_user_unavailable",
+}
+
+
+class ChatGPTPlanError(RuntimeError):
+    """ChatGPT 方案額度回的錯誤。能重送的帶 status_code=503（上層照暫時性錯誤重試）。"""
+
+    def __init__(self, msg: str, code: str = "", retry: bool = False) -> None:
+        super().__init__(msg)
+        self.code = code
+        if retry:
+            self.status_code = 503
+
+
+def _is_chatgpt(model: dict) -> bool:
+    return str(model.get("auth") or "").lower() in ("chatgpt_plan", "chatgpt")
+
+
+def _norm_code(c) -> str:
+    c = str(c or "")
+    return _CHATGPT_LEGACY.get(c, c)
+
+
+def _err_code(e) -> str:
+    """APIStatusError 的 error.code。"""
+    c = getattr(e, "code", None)
+    if not c:
+        b = getattr(e, "body", None)
+        if isinstance(b, dict):
+            inner = b.get("error") if isinstance(b.get("error"), dict) else b
+            c = inner.get("code")
+    return _norm_code(c)
+
+
+def _chatgpt_error(code: str, detail: str = ""):
+    hit = _CHATGPT_ERRORS.get(code)
+    if not hit:
+        return None
+    msg, retry = hit
+    tail = f"：{detail}" if detail else ""
+    return ChatGPTPlanError(f"ChatGPT 方案：{msg}（{code}{tail}）", code, retry)
+
+
+def _ns_tools(tools: list[dict]) -> list[dict]:
+    """ChatGPT 方案額度只收包在 namespace 裡的 function 工具（預覽限制）。"""
+    return [{"type": "namespace", "name": CHATGPT_NS, "description": _CHATGPT_NS_DESC,
+             "tools": [{"type": "function", "name": t["name"], "description": t["description"],
+                        "parameters": t["schema"]} for t in tools]}]
+
+
 class OpenAICompat:
     def __init__(self, woof) -> None:
         self.woof = woof
@@ -366,6 +442,10 @@ class OpenAICompat:
             messages = await _describe_images(self.woof, messages)
         if effort == "off" and "off" in (caps.learned(model["id"]).get("bad_effort") or []):
             effort = "low"   # 這個模型的思考關不掉（例如推理是強制的）：改用最低強度
+        if _is_chatgpt(model):
+            async for ev in self._stream_chatgpt(model, system, messages, tools, effort):
+                yield ev
+            return
         # 請求裡有圖、服務商回的錯看不出原因（例如 OpenDesign 對不能看圖的模型回 404 upstream_error）：
         # 圖片轉成文字重送一次；重送成功才記住不能看圖，重送也失敗就照常報錯
         img_probed = False
@@ -493,6 +573,46 @@ class OpenAICompat:
                     await asyncio.sleep(delay)
                     tried = 0
                     continue
+                raise
+
+    async def _stream_chatgpt(self, model: dict, system: str, messages: list[dict], tools: list[dict], effort):
+        """ChatGPT 方案額度：token 來自 woof.openai_oauth，401 先強制刷新一次，錯誤碼照官方說明處理。"""
+        from woof import openai_oauth as oo
+
+        model = {**model, "api_style": "responses", "base_url": model.get("base_url") or oo.API_BASE}
+        acct = str(model.get("chatgpt_account") or "")
+        name = model.get("label", model["id"])
+        refreshed = False
+        while True:
+            try:
+                token = await asyncio.to_thread(oo.ensure_token, acct)
+            except (oo.ReloginRequired, oo.PlanNotGranted) as e:
+                raise ChatGPTPlanError(f"ChatGPT 方案：{e}") from e
+            started = False
+            try:
+                async for ev in self._once_responses(token, model, system, messages, tools, effort, chatgpt=True):
+                    started = True
+                    yield ev
+                return
+            except openai.APIStatusError as e:
+                code = _err_code(e)
+                if e.status_code == 401 and not started:
+                    if not refreshed:
+                        refreshed = True
+                        await asyncio.to_thread(oo.force_refresh, acct)
+                        continue
+                    await asyncio.to_thread(oo.mark_dead, acct)
+                    raise ChatGPTPlanError("ChatGPT 方案：登入已失效，請到「設定 → 模型商」重新用 ChatGPT 登入") from e
+                if (not started and code == "subscription_sharing_unsupported_capability" and effort
+                        and model.get("effort_style", "none") != "none"):
+                    # 已知：有的模型在方案額度下不收思考強度（opencode #54075）。記住，改成不送再試一次
+                    caps.learn(model["id"], no_effort=True)
+                    model.update(effort_style="none", efforts=[], default_effort=None)
+                    yield {"type": "notice", "text": f"{name} 用 ChatGPT 方案時不收思考強度，已改成不送並記住"}
+                    continue
+                err = _chatgpt_error(code, _short_reason(e))
+                if err is not None:
+                    raise err from e
                 raise
 
     async def _once(self, key: str, model: dict, system: str, messages: list[dict], tools: list[dict], effort):
@@ -635,14 +755,14 @@ class OpenAICompat:
         yield {"type": "message", "content": content, "meta": meta}
 
     async def _once_responses(self, key: str, model: dict, system: str, messages: list[dict],
-                              tools: list[dict], effort):
+                              tools: list[dict], effort, chatgpt: bool = False):
         """Responses API（POST /responses）：送出 item 陣列，串流事件一個一個回來。
 
         思考是 reasoning item（摘要靠 reasoning.summary，原文要 include 才有）；
         工具呼叫是 function_call item，回結果用 call_id 對應的 function_call_output。
         """
         client = openai.AsyncOpenAI(api_key=key, base_url=model.get("base_url"), timeout=600,
-                                    max_retries=sdk_retries(model))
+                                    max_retries=0 if chatgpt else sdk_retries(model))
         echo = _echo_mode(model)
         kw: dict = {
             "model": model.get("model") or model["id"],
@@ -651,12 +771,14 @@ class OpenAICompat:
             "stream": True,
             "store": False,
         }
-        mt = await self._max_out(key, model, system, messages)
-        if mt:
-            kw["max_output_tokens"] = mt
+        if not chatgpt:   # ChatGPT 方案額度不收 max_output_tokens
+            mt = await self._max_out(key, model, system, messages)
+            if mt:
+                kw["max_output_tokens"] = mt
         if tools:
-            kw["tools"] = [{"type": "function", "name": t["name"], "description": t["description"],
-                            "parameters": t["schema"]} for t in tools]
+            kw["tools"] = _ns_tools(tools) if chatgpt else [
+                {"type": "function", "name": t["name"], "description": t["description"],
+                 "parameters": t["schema"]} for t in tools]
         if echo != "off":  # 不在伺服器端留存時，要靠加密的思考內容才送得回下一輪
             kw["include"] = ["reasoning.encrypted_content"]
         kw.update(_responses_reasoning(model, effort))
@@ -672,6 +794,7 @@ class OpenAICompat:
         usage = None
         out_det: dict = {}
         stop = ""
+        completed = False
         resp = await client.responses.create(**kw)
         alive = 0.0
         try:
@@ -696,7 +819,8 @@ class OpenAICompat:
                     iid = item.get("id") or f"item_{_get(ev, 'output_index', len(items))}"
                     if item.get("type") == "function_call":
                         items[iid] = {"type": "function_call", "id": iid, "name": item.get("name") or "",
-                                      "call_id": item.get("call_id") or "", "args": item.get("arguments") or ""}
+                                      "call_id": item.get("call_id") or "", "args": item.get("arguments") or "",
+                                      "namespace": item.get("namespace") or ""}
                     elif item.get("type") == "reasoning":
                         items[iid] = {"type": "reasoning", "id": iid,
                                       "encrypted_content": item.get("encrypted_content") or ""}
@@ -716,6 +840,7 @@ class OpenAICompat:
                                                     "call_id": "", "args": ""})
                         it["name"] = item.get("name") or it["name"]
                         it["call_id"] = item.get("call_id") or it["call_id"]
+                        it["namespace"] = item.get("namespace") or it.get("namespace") or ""
                         if item.get("arguments") is not None:
                             it["args"] = item["arguments"]
                     elif item.get("type") == "reasoning":
@@ -723,6 +848,7 @@ class OpenAICompat:
                         if item.get("encrypted_content"):
                             it["encrypted_content"] = item["encrypted_content"]
                 elif kind in ("response.completed", "response.incomplete"):
+                    completed = True
                     r = _as_dict(_get(ev, "response"))
                     usage = _get(r, "usage") or usage
                     if _get(r, "status") == "incomplete":
@@ -731,10 +857,17 @@ class OpenAICompat:
                             stop = "max_tokens"
                 elif kind in ("response.failed", "error"):
                     obj = _get(ev, "response") or ev
-                    msg = _get(_as_dict(_get(obj, "error")) or obj, "message") or "Responses API 回報錯誤"
+                    eobj = _as_dict(_get(obj, "error")) or _as_dict(obj)
+                    msg = _get(eobj, "message") or "Responses API 回報錯誤"
+                    if chatgpt:   # 額度用完這類錯誤可能在串流開始後才以 response.failed 回來
+                        err = _chatgpt_error(_norm_code(_get(eobj, "code")), " ".join(str(msg).split())[:160])
+                        if err is not None:
+                            raise err
                     raise RuntimeError(f"Responses API 錯誤：{' '.join(str(msg).split())[:200]}")
         finally:
             await _close(resp)   # 中途收掉（插話、停止）時關掉連線，伺服器那邊才會停下，不會在背景繼續生成
+        if chatgpt and not completed:   # 官方要求：沒收到 response.completed 不算成功
+            raise ChatGPTPlanError("ChatGPT 方案：回應串流在 response.completed 之前斷了", "stream_incomplete", retry=True)
 
         thinking = "".join(sums.values()) or "".join(rtexts.values())
         details: list[dict] = []
@@ -765,8 +898,11 @@ class OpenAICompat:
                 args = json.loads(it["args"]) if it["args"].strip() else {}
             except json.JSONDecodeError:
                 args = {"_raw": it["args"]}
-            content.append({"type": "tool_call", "id": it["call_id"] or new_call_id(), "name": it["name"],
-                            "args": args, "item_id": it["id"]})
+            call_block = {"type": "tool_call", "id": it["call_id"] or new_call_id(), "name": it["name"],
+                          "args": args, "item_id": it["id"]}
+            if it.get("namespace"):
+                call_block["namespace"] = it["namespace"]
+            content.append(call_block)
         if usage:
             det = _as_dict(_get(usage, "input_tokens_details"))
             out_det = _as_dict(_get(usage, "output_tokens_details"))

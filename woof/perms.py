@@ -211,6 +211,91 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
     return False
 
 
+# Python：只看實際呼叫的刪除、執行指令；測試資料、說明文字裡的 "rm -rf /"、"format C:" 只是字串
+_PY_DEL = {"rmtree", "rmdir", "removedirs", "remove", "unlink", "send2trash"}
+_PY_RUN = {"system", "popen", "run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput",
+           "create_subprocess_shell", "create_subprocess_exec", "startfile"}
+_PY_PATH = {"Path", "PurePath", "WindowsPath", "PosixPath", "str", "fspath", "expanduser", "abspath", "realpath", "normpath"}
+
+
+def _py_hard(src: str, depth: int = 0) -> bool | None:
+    """Python 原始碼裡實際呼叫的刪除（rmtree、os.remove…）或執行指令（os.system、subprocess…）碰到絕對禁止的目標就 True。
+    參數看字面值、同一檔的簡單指定（p = "C:/"）、Path(…)、Path.home()、f 字串、指令清單；語法解析不了回 None"""
+    import ast
+
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return None
+    names: dict[str, list] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name):
+                    names.setdefault(t.id, []).append(n.value)
+        elif isinstance(n, (ast.AnnAssign, ast.NamedExpr)) and isinstance(n.target, ast.Name) and n.value is not None:
+            names.setdefault(n.target.id, []).append(n.value)
+
+    def fname(c) -> str:
+        f = c.func
+        if isinstance(f, ast.Call) and getattr(f.func, "id", "") == "getattr" and len(f.args) >= 2:   # getattr(shutil, "rmtree")(…)
+            return (vals(f.args[1]) or [""])[0]
+        return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+
+    def vals(e, d: int = 0) -> list[str]:
+        if e is None or d > 6:
+            return []
+        if isinstance(e, ast.Constant):
+            return [e.value] if isinstance(e.value, str) else []
+        if isinstance(e, ast.Name):
+            return [v for x in names.get(e.id, [])[:4] for v in vals(x, d + 1)][:4]
+        if isinstance(e, ast.Call):
+            f = fname(e)
+            if f == "home" and not e.args:
+                return ["~"]
+            if f in ("getenv", "get") and e.args and any(v.upper() in ("USERPROFILE", "HOME") for v in vals(e.args[0], d + 1)):
+                return ["~"]
+            if f in _PY_PATH and e.args:
+                return vals(e.args[0], d + 1)
+            if f in ("resolve", "absolute", "expanduser") and isinstance(e.func, ast.Attribute):
+                return vals(e.func.value, d + 1)
+            return []
+        if isinstance(e, ast.Subscript) and any(v.upper() in ("USERPROFILE", "HOME") for v in vals(e.slice, d + 1)):
+            return ["~"]
+        if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Div)):
+            sep = "/" if isinstance(e.op, ast.Div) else ""
+            return [a + sep + b for a in vals(e.left, d + 1)[:2] for b in vals(e.right, d + 1)[:2]]
+        if isinstance(e, ast.JoinedStr):
+            parts = [vals(x.value if isinstance(x, ast.FormattedValue) else x, d + 1)[:1] for x in e.values]
+            return ["".join(p[0] for p in parts)] if all(parts) else []
+        if isinstance(e, (ast.List, ast.Tuple)):
+            return [" ".join((vals(x, d + 1)[:1] or ["?"])[0] for x in e.elts)]
+        return []
+
+    home = _home()
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        f = fname(n)
+        first = n.args[0] if n.args else next((k.value for k in n.keywords if k.arg in ("path", "args", "cmd", "command", "source")), None)
+        if f in _PY_DEL:
+            if first is None and isinstance(n.func, ast.Attribute):   # Path("C:/").rmdir()
+                first = n.func.value
+            if any(_protected(_norm_path(_expand(t, home)), home) for t in vals(first)):
+                return True
+        elif f in _PY_RUN:
+            if any(_match(HARDLINE, c) or _hard_delete(c, "") for c in vals(first)):
+                return True
+        elif f in ("exec", "eval") and depth < 2:
+            if any(_py_hard(c, depth + 1) for c in vals(first)):
+                return True
+    return False
+
+
+# python -c "…"：程式碼照 Python 解析
+_PY_C = re.compile(r"(?<![\w.-])(?:python[\d.]*w?|py)(?:\.exe)?\s+(?:-\S+\s+(?:[^-\s'\"]\S*\s+)?)*?-c\s*(\"(?:[^\"\\]|\\.)*\"|'[^']*')", re.I)
+
+
 _SCRIPT_EXT = r"\.(?:py|sh|bash|bat|cmd|ps1|psm1|js|mjs|cjs|ts|mts|cts)"
 _SCRIPT = re.compile(r'"([^"]+' + _SCRIPT_EXT + r')"|\'([^\']+' + _SCRIPT_EXT + r")'|([^\s'\"]+" + _SCRIPT_EXT + r")\b", re.I)
 _CD_ARG = re.compile(r"(?:^|[\s({])(?:cd|pushd|chdir|set-location|push-location|sl)\s+(?:/d\s+)?(\"[^\"]+\"|'[^']+'|[^\s)}]+)", re.I)
@@ -246,7 +331,7 @@ def _runs_script(seg: str, start: int) -> bool:
     return bool(_RUNNER.fullmatch(re.split(r"[/\\]", words[0].strip("'\""))[-1]))
 
 
-def _script_of(cmd: str, cwd: str) -> list[str]:
+def _script_of(cmd: str, cwd: str) -> list[tuple[str, str]]:
     """指令執行的是本機腳本（.py .sh .bat .ps1 .js .ts…）時，把腳本內容也拿來檢查。
     跟著指令裡的 cd／pushd 走（cd 專案 && node scratch/x.mjs），不然會到別的資料夾找、找不到就漏掉"""
     import os
@@ -266,7 +351,7 @@ def _script_of(cmd: str, cwd: str) -> list[str]:
             seen.add(p)
             try:
                 if os.path.getsize(p) <= 512_000:
-                    out.append(open(p, encoding="utf-8", errors="replace").read())
+                    out.append((p, open(p, encoding="utf-8", errors="replace").read()))
             except OSError:
                 pass
     return out
@@ -382,13 +467,24 @@ def _inside_only(cmd: str, cwd: str) -> bool:
 
 def hard_block(cmd: str, cwd: str = "") -> str:
     """絕對禁止的原因；沒碰到回空字串。"""
-    why = _match(HARDLINE, cmd)
+    scan = cmd
+    for m in _PY_C.finditer(cmd):   # python -c 的程式碼照 Python 看；解析得了就不再當指令文字比對
+        s = m.group(1)
+        hit = _py_hard(re.sub(r'\\(["\\$`])', r"\1", s[1:-1]) if s[0] == '"' else s[1:-1])
+        if hit:
+            return HARD_DEL
+        if hit is False:
+            scan = scan.replace(s, '""', 1)
+    why = _match(HARDLINE, scan)
     if why:
         return why
-    if _hard_delete(cmd, cwd):
+    if _hard_delete(scan, cwd):
         return HARD_DEL
-    for body in _script_of(cmd, cwd):
-        if _match(HARDLINE, body) or any(_hard_delete(line, "") for line in body.splitlines() if _DEL_VERB.search(line.lower())):
+    for path, body in _script_of(cmd, cwd):
+        hit = _py_hard(body) if path.lower().endswith((".py", ".pyw")) else None
+        if hit is None:   # 其他腳本、解析不了的 Python：逐行看
+            hit = bool(_match(HARDLINE, body)) or any(_hard_delete(line, "") for line in body.splitlines() if _DEL_VERB.search(line.lower()))
+        if hit:
             return HARD_DEL + "（在執行的腳本裡）"
     return ""
 
