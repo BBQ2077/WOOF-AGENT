@@ -286,7 +286,8 @@ async def tool_specs_for(ctx: TurnContext) -> list[dict]:
         if told.get("gen") != gen or told.get("dis") != dis:
             es2["told"] = {**told, "gen": gen, "dis": dis}
             store.update_session(sid, engine_state=es2)
-    return specs
+    # 第一份也用快照副本，壓縮時沿用的參數才會跟送出時一樣。
+    return json.loads(encoded)
 
 
 def tool_defs(names: list[str]) -> str:

@@ -1,0 +1,10 @@
+#!/bin/sh
+# 主工作區和各工作樹共用同一個驗收入口。
+set -eu
+repo=$(git rev-parse --path-format=absolute --git-common-dir)
+root=$(dirname "$repo")
+passed=$("$root/.venv/Scripts/python.exe" -I -B "$root/scripts/cache_gate.py" --pre-push)
+if [ "$passed" != WOOF_PUSH_OK ]; then
+    echo '推送已停止：快取驗收沒有完成。' >&2
+    exit 1
+fi
