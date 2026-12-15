@@ -4,8 +4,9 @@
 每次送出前，供應商插件把實際要送的內容交給 record()：算每一段的指紋，跟同一個對話上一次送的比，
 找出第一個不一樣的地方。收到用量後 finish() 把結果寫進 data/logs/cache_diag.jsonl：
   - 前綴有變：寫出變在哪（換模型、工具清單、系統提示詞、第幾則訊息），以及這段期間對話有沒有壓縮、收起舊圖、清舊工具輸出
-  - 前綴沒變但快取沒中：服務商那邊的原因（快取過期、分流到別台機器）
-只存指紋和長度，不存內容。
+  - 前綴沒變但回報低命中：只記「WOOF 前綴未變、原因無法判定」，不直接歸因服務商
+  - 同時被動附上 response ID、usage、官方 prompt_cache_diagnostics 與 input_transformations（有就記）
+只存指紋、長度、計數與原因，不存對話內容。
 """
 from __future__ import annotations
 
@@ -24,6 +25,8 @@ LOG = DATA / "logs" / "cache_diag.jsonl"
 _LAST: dict[str, dict] = {}      # 對話 → 上一次主回合請求的指紋
 _PENDING: dict[str, dict] = {}   # 對話 → 這次請求的比對結果，等用量回來一起寫
 MISS_MIN_TOK = 8000              # 太短的請求不記（服務商有最低快取長度）
+_OBS_KEYS = ("response_id", "response_model", "service_tier", "prompt_cache_diagnostics",
+             "input_transformations", "cache_write_reported")
 
 
 def _h(x) -> str:
@@ -109,6 +112,33 @@ def _diff_msg(a: dict, b: dict) -> str:
     return "；".join(bits) or "內容不同（長度一樣）"
 
 
+def _plain(v, depth: int = 0):
+    """診斷欄位只留短小的純資料，避免把對話內容或大型物件寫進日誌。"""
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    if isinstance(v, str):
+        return v[:300]
+    if depth >= 3:
+        return str(v)[:160]
+    if isinstance(v, dict):
+        return {str(k)[:80]: _plain(x, depth + 1) for k, x in list(v.items())[:20]}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x, depth + 1) for x in list(v)[:20]]
+    return str(v)[:160]
+
+
+def observe(**fields) -> None:
+    """供應商收到最終回應時附上原始診斷欄位；不改變快取判定。"""
+    sid = SESSION.get()
+    res = _PENDING.get(sid) if sid else None
+    if res is None:
+        return
+    for k in _OBS_KEYS:
+        v = fields.get(k)
+        if v is not None and v != "" and v != {} and v != []:
+            res[k] = _plain(v)
+
+
 def record(model_id: str, system, tools, messages: list, params: dict | None = None) -> dict | None:
     """送出前呼叫。回傳比對結果（也留著等 finish 寫紀錄）；不在對話裡的請求（標題、看圖等）不比。"""
     sid = SESSION.get()
@@ -168,21 +198,26 @@ def record(model_id: str, system, tools, messages: list, params: dict | None = N
         return None
 
 
-def finish(sid: str, input_tokens, cache_read) -> None:
-    """收到用量後呼叫：前綴有變，或前綴沒變但快取沒中，寫一筆紀錄。"""
+def finish(sid: str, input_tokens, cache_read, cache_write=None) -> None:
+    """收到用量後呼叫：前綴有變、低命中，或帶有官方診斷欄位時寫一筆紀錄。"""
     res = _PENDING.pop(sid, None)
     if not res:
         return
     try:
         inp, hit = int(input_tokens or 0), int(cache_read or 0)
         res["in"], res["cache"] = inp, hit
+        if cache_write is not None:
+            res["cache_write"] = int(cache_write or 0)
         changed = res["where"] in ("model", "tools", "system", "params", "messages")
         missed = res["where"] in ("ok", "tail") and inp >= MISS_MIN_TOK and hit < inp * 0.5
         if missed:
-            res["where"] = "provider"
-            res["detail"] = "前綴跟上次一樣，服務商卻沒命中（快取過期或分流到別台機器）"
-        if not (changed or missed):
+            res["where"] = "low_hit"
+            res["hit_pct"] = round(hit * 100.0 / inp, 1)
+            res["detail"] = "WOOF 送出的前綴沒變，但回報命中低；原因無法只憑 WOOF 判定（可能是斷點、到期、分流或回報）"
+        traced = any(k in res for k in _OBS_KEYS)
+        if not (changed or missed or traced):
             return
+        res["result"] = "changed" if changed else "low_hit" if missed else ("hit" if hit else "reported")
         res["ts"] = round(time.time(), 1)
         LOG.parent.mkdir(parents=True, exist_ok=True)
         if LOG.exists() and LOG.stat().st_size > 2_000_000:   # 只留最近的

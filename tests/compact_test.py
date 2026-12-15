@@ -583,6 +583,38 @@ class Background(unittest.TestCase):
         asyncio.run(main())
         return out
 
+    def astra(self):
+        self.fake.settings["trigger"] = 70
+        self.ctx.model_cfg.update(model="gpt-6.3-astra", provider="openai_compat", context_window=272000)
+        self.ctx.registry.providers["openai_compat"] = object()
+        es = dict(store.get_session(self.sid)["engine_state"])
+        es["usage"].update(estimated=False, cache_read=189000)
+        store.update_session(self.sid, engine_state=es)
+
+    def test_Astra_十九萬輸入延續同一份歷史(self):
+        self.astra()
+        before = store.get_session(self.sid)["engine_state"]["summary"]
+        self.assertFalse(self.run_bg(191008)["bg_running"])
+        es = store.get_session(self.sid)["engine_state"]
+        self.assertNotIn("prune", es)
+        self.assertEqual(es["summary"], before)
+        async def finish():
+            await self.hooks["after_turn"](self.ctx)
+            self.assertFalse(C._bg.get(self.sid))
+        asyncio.run(finish())
+
+    def test_Astra_到門檻直接摘要(self):
+        self.astra()
+        self.assertTrue(self.run_bg(232000)["bg_running"])
+        es = store.get_session(self.sid)["engine_state"]
+        self.assertNotIn("prune", es)
+        self.assertEqual(es["compress_count"], 1)
+
+    def test_Astra_自訂門檻優先(self):
+        self.astra()
+        self.fake.settings["trigger"] = 60
+        self.assertTrue(self.run_bg(191008)["bg_running"])
+
     def test_over_trigger_runs_in_background(self):
         out = self.run_bg(60000)
         self.assertTrue(out["returned_before_summary"])      # 這一步照常送，不等摘要

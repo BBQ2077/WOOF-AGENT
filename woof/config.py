@@ -88,7 +88,7 @@ def load_keys() -> dict[str, list[dict]]:
             else:
                 plain = True
             out.setdefault(name, []).append({**e, "key": k})
-    if plain and dpapi.available():
+    if plain and not KEY_ERRORS and dpapi.available():
         try:
             save_keys(out)
         except Exception:
@@ -106,6 +106,35 @@ def _enc(key: str) -> str:
     from . import dpapi
 
     return key if key.startswith(dpapi.PREFIX) else dpapi.encrypt(key)
+
+
+def settings_keys(rows: list[dict]) -> dict[str, list[dict]]:
+    """標籤改名沿用送出當下的舊標籤。先把整份金鑰對好，再一起寫入。"""
+    raw = _read_toml(KEYS_PATH)
+    pools: dict[str, list[dict]] = {}
+    used, labels = set(), set()
+    for item in rows:
+        pool = (item.get("pool") or "").strip()
+        key, old = item.get("key") or "", item.get("orig_label") or ""
+        if not pool:
+            if key or old:
+                raise ValueError("請填寫金鑰池名稱")
+            continue
+        label = item.get("label") or "主要"
+        if not key and not old and item.get("new"):
+            continue
+        if not key:
+            want = old or label
+            matches = [e for e in raw.get(pool, []) if isinstance(e, dict) and (e.get("label") or "主要") == want and e.get("key")]
+            if len(matches) != 1 or (pool, want) in used:
+                raise ValueError(f"請重新載入金鑰清單，確認 {pool} 的「{want}」")
+            used.add((pool, want))
+            key = matches[0]["key"]
+        if (pool, label) in labels:
+            raise ValueError(f"{pool} 裡有兩把金鑰都叫「{label}」，請分別命名")
+        labels.add((pool, label))
+        pools.setdefault(pool, []).append({"label": label, "key": key})
+    return pools
 
 
 def save_keys(pools: dict[str, list[dict]]) -> None:

@@ -197,6 +197,16 @@ class Perms(unittest.TestCase):
         finally:
             os.rmdir(td)
 
+    def test_壓縮包中的檔名比對與讀取內容(self):
+        head = '"C:/Unit Test/python.exe" -B - <<\'PY\'\nimport re\nfrom zipfile import ZipFile\nz=ZipFile("demo.zip")\n'
+        check = "print('檔名', [n for n in z.namelist() if re.search('keys.toml|other',n,re.I)])"
+        cmd = head + check + '\nPY'
+        self.assertNotEqual(self.d('auto', 'terminal', {'command': cmd}), 'deny')
+        for extra in ("open('keys.toml')", "z.read('keys.toml')", "z.open('keys.toml')", "print(open('keys.toml').read())"):
+            self.assertEqual(self.d('auto', 'terminal', {'command': head + check + ';' + extra + '\nPY'}), 'deny')
+        self.assertEqual(self.d('auto', 'terminal', {'command': cmd + '\ncat keys.toml'}), 'deny')
+        self.assertEqual(self.d('auto', 'terminal', {'command': head + "re.search('keys.toml',open('keys.toml').read())\nPY"}), 'deny')
+
     def test_secret_files_blocked(self):
         for name, a in (("read_file", {"path": "~/AppData/Local/Google/Chrome/User Data/Default/Login Data"}),
                         ("read_file", {"path": "~/.ssh/id_ed25519"}), ("terminal", {"command": "cat ~/.ssh/id_rsa"}),
@@ -342,12 +352,19 @@ class FrozenTools(unittest.TestCase):
         self.assertIn("tb", after)
         self.assertNotIn("ta", after)
 
-    def test_no_tool_call_changes_now(self):
-        del self.REG.tools["tool_call"]             # 延遲載入關了：清單裡沒有 tool_call
-        self.assertNotIn("tb", self.specs())
+    def test_沒有橋接工具也保留清單直到壓縮(self):
+        del self.REG.tools["tool_call"]
+        first = self.specs()
+        self.assertNotIn("tb", first)
         self.REG.config["disabled_tools"] = []
         note, _ = self.loop.settings_note(store.get_session(self.sid))
-        self.assertNotIn("tb", note)                # 這一則清單直接換，不用另外說
+        self.assertNotIn("tb", note)
+        self.loop._TOOLS_FROZEN.clear()
+        self.assertEqual(self.specs(), first)
+        for i in range(205):
+            self.loop._remember_tools(str(i), ("test", "[]"))
+        self.assertEqual(self.specs(), first)
+        store.update_session(self.sid, engine_state={"tools_revision": 1})
         self.assertIn("tb", self.specs())
 
     def test_overview_marks_bridge(self):
@@ -1125,6 +1142,14 @@ class ResponsesAPI(unittest.TestCase):
                           "output_tokens_details": {"reasoning_tokens": 9}}}},
         ]
 
+    def test_chat_reasoning_usage(self):
+        plan = [{"choices": [{"index": 0, "delta": {"reasoning_content": "thinking", "content": "answer"}}]},
+                {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
+                   "completion_tokens_details": {"reasoning_tokens": 9}}}]
+        evs, _ = self._run([plan], [], api_style="chat", effort=None)
+        usage = next(e for e in evs if e["type"] == "usage")
+        self.assertEqual((usage["output_tokens"], usage["reasoning_tokens"]), (30, 9))
+
     def test_text_thinking_usage(self):
         evs, srv = self._run([self._text_plan()],
                              [{"role": "user", "content": [{"type": "text", "text": "1+1"}]}])
@@ -1138,6 +1163,7 @@ class ResponsesAPI(unittest.TestCase):
         self.assertEqual(d["summary"][0]["text"], "先看題目")
         u = [e for e in evs if e["type"] == "usage"][0]
         self.assertEqual((u["input_tokens"], u["output_tokens"], u["cache_read"]), (120, 30, 64))
+        self.assertEqual(u["reasoning_tokens"], 9)
         self.assertEqual(srv.seen[0]["path"], "/v1/responses")
         body = srv.seen[0]["body"]
         self.assertEqual(body["instructions"], "你是 WOOF")

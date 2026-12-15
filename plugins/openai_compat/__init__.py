@@ -9,8 +9,7 @@ config.toml 的模型欄位：
   沒寫 efforts 時預設有思考、預設強度「高」，可選 OpenAI 相容 API 的全部檔位（關／最小／低／中／高／極高／最高），
   模型不收的檔位撞到一次就記住、往下用最近一檔；沒寫 vision 時預設會看圖。
   端點回「不支援這個參數／不能看圖」就記住並改掉重送（data/model_caps.json）。
-  echo_reasoning = "all" / "off"      思考內容回傳給 API 的範圍；沒寫＝只回傳這一回合（工具呼叫鏈）裡的思考，
-                                      使用者開始新的一回合時，舊回合的思考就不送了。DeepSeek 自動用 "all"（它要求帶工具時每回合都回傳）
+  echo_reasoning = "all" / "turn" / "off"   自動：DeepSeek、支援跨回合推理的官方 GPT Responses 每回合回傳，其餘只回傳本回合
   api_style = "chat" / "responses"    走哪種 API：沒寫＝chat（Chat Completions）；"responses" 走 /responses；
                                       模型商層級可一起設（woof/loader.py 的 VENDOR_FIELDS），模型自己寫的優先。
   auth = "chatgpt_plan"               用 ChatGPT 方案額度（Sign in with ChatGPT，woof/openai_oauth.py）：不用金鑰池，
@@ -20,8 +19,11 @@ config.toml 的模型欄位：
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
 import time
+from urllib.parse import urlsplit
 
 from woof.lazy import lazy_module
 
@@ -88,7 +90,9 @@ def _to_chat(messages: list[dict], vision: bool, echo: str) -> list[dict]:
                 msg["tool_calls"] = calls
             if echo == "all" or (echo == "turn" and k > turn_start and thinking):
                 msg["reasoning_content"] = thinking
-            details = [d for b in blocks if b["type"] == "thinking" for d in (b.get("details") or [])]
+            # Responses 的加密推理只屬於原端點，不混進其他模型的 Chat Completions。
+            details = [d for b in blocks if b["type"] == "thinking" and not b.get("responses_scope")
+                       for d in (b.get("details") or [])]
             if details:
                 msg["reasoning_details"] = details
             out.append(msg)
@@ -136,13 +140,58 @@ def _api_style(model: dict) -> str:
     return "chat"
 
 
-def _to_responses(messages: list[dict], vision: bool, echo: str) -> list[dict]:
+def _openai_responses(model: dict) -> bool:
+    return _is_chatgpt(model) or urlsplit(model.get("base_url") or "").hostname == "api.openai.com"
+
+
+def _all_turns(model: dict) -> bool:
+    name = str(model.get("model") or model["id"]).lower()
+    return _openai_responses(model) and bool(re.match(r"gpt-(?:5\.[456]|6)(?:[.-]|$)", name))
+
+
+def _response_scope(model: dict) -> str:
+    # 不存帳號原文。切換模型、服務商或登入帳號後，不把別處簽發的推理送過去。
+    origin = [model["id"], model.get("model"), model.get("base_url"), model.get("chatgpt_account"), model.get("key_pool")]
+    return hashlib.sha256(json.dumps(origin).encode()).hexdigest()[:24]
+
+
+def _cache_affinity(kw: dict, system: str, chatgpt: bool) -> None:
+    """以對話和固定前綴分組。歷史、工具結果、回合編號和 OAuth token 不參與。"""
+    sid = cachediag.SESSION.get()
+    if not sid:
+        return
+    extra = kw.get("extra_body") or {}
+    if "prompt_cache_key" in extra:
+        key = extra["prompt_cache_key"]
+    else:
+        prefix = json.dumps([sid, system, kw.get("tools") or []], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        key = "pck_" + hashlib.sha256(prefix.encode()).hexdigest()[:24]
+        kw["prompt_cache_key"] = key
+    # ChatGPT 方案用 HTTP session-id 做快取分流；API key 端點只送 body。
+    if chatgpt and isinstance(key, str) and re.fullmatch(r"[!-~]{1,64}", key):
+        kw["extra_headers"] = {"session-id": key}
+
+
+def _call_arguments(b: dict) -> str:
+    args = b.get("args") or {}
+    raw = b.get("arguments_json")
+    if isinstance(raw, str):
+        try:
+            if json.loads(raw) == args:
+                return raw
+        except ValueError:
+            pass
+    return json.dumps(args, ensure_ascii=False)
+
+
+def _to_responses(messages: list[dict], vision: bool, echo: str, model: dict | None = None) -> list[dict]:
     """WOOF 中立格式 → Responses API 的 input 陣列。
 
     user／assistant 訊息、function_call、function_call_output 都是一筆 item；
     reasoning item 只在有 id 時原樣送回（沒有 id 的舊思考無法回傳）。
     echo 的 turn 範圍跟 Chat Completions 一樣：只保留使用者最後一則訊息之後的思考。
     """
+    scope = _response_scope(model) if model else None
     out: list[dict] = []
     turn_start = 0
     for k, m in enumerate(messages):
@@ -164,30 +213,31 @@ def _to_responses(messages: list[dict], vision: bool, echo: str) -> list[dict]:
             if parts:
                 out.append({"role": "user", "content": parts})
         elif role == "assistant":
-            # reasoning 先送（官方要求帶工具時把 reasoning 跟 function_call 一起回傳）
-            if echo == "all" or (echo == "turn" and k > turn_start):
-                for b in blocks:
-                    if b["type"] != "thinking":
+            # 依原始輸出順序回放；同一回覆可能有多組推理、進度訊息及工具呼叫。
+            origin = (m.get("meta") or {}).get("model")
+            replay = echo == "all" or (echo == "turn" and k > turn_start)
+            for b in blocks:
+                if b["type"] == "thinking" and replay:
+                    if model and (origin not in (None, model["id"]) or b.get("responses_scope", scope) != scope):
                         continue
                     for d in b.get("details") or []:
-                        if not isinstance(d, dict) or not d.get("id"):
+                        if not isinstance(d, dict) or not d.get("id") or d.get("type") != "reasoning":
                             continue
-                        item: dict = {"type": "reasoning", "id": d["id"],
-                                      "summary": d.get("summary") or [{"type": "summary_text", "text": b.get("text", "")}]}
+                        item = {"type": "reasoning", "id": d["id"], "summary": d.get("summary") or []}
                         if d.get("content"):
                             item["content"] = d["content"]
                         if d.get("encrypted_content"):
                             item["encrypted_content"] = d["encrypted_content"]
                         out.append(item)
-            text = "".join(b["text"] for b in blocks if b["type"] == "text")
-            if text:
-                out.append({"type": "message", "role": "assistant",
-                            "content": [{"type": "output_text", "text": text}]})
-            for b in blocks:
-                if b["type"] == "tool_call":
+                elif b["type"] == "text" and b["text"]:
+                    item = {"type": "message", "role": "assistant",
+                            "content": [{"type": "output_text", "text": b["text"]}]}
+                    if b.get("phase") in ("commentary", "final_answer"):
+                        item["phase"] = b["phase"]
+                    out.append(item)
+                elif b["type"] == "tool_call":
                     call = {"type": "function_call", "name": b["name"],
-                            "arguments": json.dumps(b.get("args") or {}, ensure_ascii=False),
-                            "call_id": b["id"]}
+                            "arguments": _call_arguments(b), "call_id": b["id"]}
                     if b.get("item_id"):
                         call["id"] = b["item_id"]
                     if b.get("namespace"):
@@ -391,6 +441,16 @@ def _is_chatgpt(model: dict) -> bool:
     return str(model.get("auth") or "").lower() in ("chatgpt_plan", "chatgpt")
 
 
+def _leading_developer(model: dict) -> bool:
+    """GPT-6.2 起，頂層 instructions 會被接到 input 後面、不算快取；固定提示改放 input 第一則 developer。
+    舊模型及名稱認不出來的維持原樣。"""
+    name = str(model.get("model") or model.get("id") or "").lower()
+    m = re.search(r"gpt-(\d+)(?:\.(\d+))?", name)
+    if not m:
+        return False
+    return (int(m.group(1)), int(m.group(2) or 0)) >= (6, 2)
+
+
 def _norm_code(c) -> str:
     c = str(c or "")
     return _CHATGPT_LEGACY.get(c, c)
@@ -580,7 +640,8 @@ class OpenAICompat:
         from woof import openai_oauth as oo
 
         model = {**model, "api_style": "responses", "base_url": model.get("base_url") or oo.API_BASE}
-        acct = str(model.get("chatgpt_account") or "")
+        acct = str(model.get("chatgpt_account") or oo.active_client_id())
+        model["chatgpt_account"] = acct
         name = model.get("label", model["id"])
         refreshed = False
         while True:
@@ -741,17 +802,15 @@ class OpenAICompat:
             cached = extra_u.get("prompt_cache_hit_tokens")
             if cached is None:
                 cached = det.get("cached_tokens")
+            cd = _as_dict(getattr(usage, "completion_tokens_details", None) or extra_u.get("completion_tokens_details"))
             yield {"type": "usage", "input_tokens": usage.prompt_tokens, "output_tokens": usage.completion_tokens,
+                   "reasoning_tokens": cd.get("reasoning_tokens"),
                    "cache_read": cached, "cache_write": det.get("cache_write_tokens")}
         # 輸出長度用完被截斷：統一記成 max_tokens（和 Anthropic 的 stop_reason 一樣），接續插件據此請模型接著寫
         meta = {"stop_reason": "max_tokens"} if finish == "length" else {}
         # 有些服務商（Respan 免費路由等）有算思考 token 卻不回傳思考內容：記下數量，畫面標「有思考、沒回傳內容」
-        if usage and not thinking and not details:
-            cd = getattr(usage, "completion_tokens_details", None) or (getattr(usage, "model_extra", None) or {}).get("completion_tokens_details") or {}
-            if not isinstance(cd, dict):
-                cd = cd.model_dump() if hasattr(cd, "model_dump") else {}
-            if cd.get("reasoning_tokens"):
-                meta["hidden_reasoning"] = int(cd["reasoning_tokens"])
+        if usage and not thinking and not details and cd.get("reasoning_tokens"):
+            meta["hidden_reasoning"] = int(cd["reasoning_tokens"])
         yield {"type": "message", "content": content, "meta": meta}
 
     async def _once_responses(self, key: str, model: dict, system: str, messages: list[dict],
@@ -764,13 +823,15 @@ class OpenAICompat:
         client = openai.AsyncOpenAI(api_key=key, base_url=model.get("base_url"), timeout=600,
                                     max_retries=0 if chatgpt else sdk_retries(model))
         echo = _echo_mode(model)
-        kw: dict = {
-            "model": model.get("model") or model["id"],
-            "instructions": system,
-            "input": _to_responses(messages, bool(model.get("vision")), echo),
-            "stream": True,
-            "store": False,
-        }
+        if _all_turns(model) and echo == "turn" and model.get("echo_reasoning") != "turn":
+            echo = "all"
+        inp = _to_responses(messages, bool(model.get("vision")), echo, model)
+        leading = bool(_openai_responses(model) and system and _leading_developer(model))
+        if leading:
+            inp.insert(0, {"role": "developer", "content": [{"type": "input_text", "text": system}]})
+        kw: dict = {"model": model.get("model") or model["id"], "input": inp, "stream": True, "store": False}
+        if not leading:
+            kw["instructions"] = system
         if not chatgpt:   # ChatGPT 方案額度不收 max_output_tokens
             mt = await self._max_out(key, model, system, messages)
             if mt:
@@ -784,18 +845,31 @@ class OpenAICompat:
         kw.update(_responses_reasoning(model, effort))
         if model.get("extra_body"):
             kw["extra_body"] = model["extra_body"]
-        cachediag.record(kw["model"], kw["instructions"], kw.get("tools"), kw["input"],
-                         {k: v for k, v in kw.items() if k not in ("instructions", "input", "tools", "stream")})
-
-        text = ""
-        sums: dict[str, str] = {}     # reasoning item → 思考摘要（畫面顯示這個）
-        rtexts: dict[str, str] = {}   # reasoning item → 思考原文（有 include 才會來）
-        items: dict[str, dict] = {}   # item id → 工具呼叫／思考 item，照出現順序
+        if _openai_responses(model):
+            _cache_affinity(kw, system, chatgpt)
+        if (echo == "all" and _all_turns(model) and model.get("effort_style") != "none"
+                and not caps.learned(model["id"]).get("no_all_turns")):
+            kw.setdefault("reasoning", {})["context"] = "all_turns"
+        items: dict[str, dict] = {}  # 串流依 item id 累積；完成事件可補齊漏掉的 item
         usage = None
         out_det: dict = {}
         stop = ""
         completed = False
-        resp = await client.responses.create(**kw)
+        try:
+            resp = await client.responses.create(**kw)
+        except openai.BadRequestError as e:
+            # 只在端點明確拒絕 context、尚未開始串流時退回預設，保留 effort 和加密內容。
+            reason = f"{getattr(e, 'param', '')} {_short_reason(e)}".lower()
+            if not (kw.get("reasoning") or {}).get("context") or not ("reasoning.context" in reason or "all_turns" in reason):
+                raise
+            caps.learn(model["id"], no_all_turns=True)
+            kw["reasoning"].pop("context")
+            if not kw["reasoning"]:
+                kw.pop("reasoning")
+            resp = await client.responses.create(**kw)
+        # 以實際獲接受的參數比對前綴，避免把 context 降級誤判為下一次的參數變更。
+        cachediag.record(kw["model"], system, kw.get("tools"), inp,
+                         {k: v for k, v in kw.items() if k not in ("instructions", "input", "tools", "stream")})
         alive = 0.0
         try:
             async for ev in resp:
@@ -805,52 +879,46 @@ class OpenAICompat:
                 kind = _get(ev, "type", "")
                 if kind == "response.output_text.delta":
                     d = _get(ev, "delta") or ""
-                    text += d
+                    iid = _get(ev, "item_id") or "message"
+                    it = items.setdefault(iid, {"type": "message"})
+                    it["text"] = it.get("text", "") + d
                     yield {"type": "text_delta", "text": d}
                 elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
                     d = _get(ev, "delta") or ""
                     if d:
-                        bucket = sums if kind == "response.reasoning_summary_text.delta" else rtexts
-                        iid = _get(ev, "item_id") or ""
-                        bucket[iid] = bucket.get(iid, "") + d
+                        key = "summary_delta" if kind == "response.reasoning_summary_text.delta" else "content_delta"
+                        iid = _get(ev, "item_id") or "reasoning"
+                        it = items.setdefault(iid, {"type": "reasoning"})
+                        it[key] = it.get(key, "") + d
                         yield {"type": "thinking_delta", "text": d}
-                elif kind == "response.output_item.added":
-                    item = _as_dict(_get(ev, "item"))
-                    iid = item.get("id") or f"item_{_get(ev, 'output_index', len(items))}"
-                    if item.get("type") == "function_call":
-                        items[iid] = {"type": "function_call", "id": iid, "name": item.get("name") or "",
-                                      "call_id": item.get("call_id") or "", "args": item.get("arguments") or "",
-                                      "namespace": item.get("namespace") or ""}
-                    elif item.get("type") == "reasoning":
-                        items[iid] = {"type": "reasoning", "id": iid,
-                                      "encrypted_content": item.get("encrypted_content") or ""}
-                elif kind == "response.function_call_arguments.delta":
+                elif kind in ("response.output_item.added", "response.output_item.done"):
+                    _merge_response_item(items, _as_dict(_get(ev, "item")), _get(ev, "output_index", len(items)))
+                elif kind in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
                     it = items.get(_get(ev, "item_id") or "")
                     if it is not None:
-                        it["args"] += _get(ev, "delta") or ""
-                elif kind == "response.function_call_arguments.done":
-                    it = items.get(_get(ev, "item_id") or "")
-                    if it is not None and _get(ev, "arguments") is not None:
-                        it["args"] = _get(ev, "arguments")
-                elif kind == "response.output_item.done":
-                    item = _as_dict(_get(ev, "item"))
-                    iid = item.get("id") or ""
-                    if item.get("type") == "function_call":
-                        it = items.setdefault(iid, {"type": "function_call", "id": iid, "name": "",
-                                                    "call_id": "", "args": ""})
-                        it["name"] = item.get("name") or it["name"]
-                        it["call_id"] = item.get("call_id") or it["call_id"]
-                        it["namespace"] = item.get("namespace") or it.get("namespace") or ""
-                        if item.get("arguments") is not None:
-                            it["args"] = item["arguments"]
-                    elif item.get("type") == "reasoning":
-                        it = items.setdefault(iid, {"type": "reasoning", "id": iid})
-                        if item.get("encrypted_content"):
-                            it["encrypted_content"] = item["encrypted_content"]
+                        if kind.endswith(".delta"):
+                            it["arguments"] = it.get("arguments", "") + (_get(ev, "delta") or "")
+                        elif _get(ev, "arguments") is not None:
+                            it["arguments"] = _get(ev, "arguments")
                 elif kind in ("response.completed", "response.incomplete"):
                     completed = True
                     r = _as_dict(_get(ev, "response"))
                     usage = _get(r, "usage") or usage
+                    order = [_merge_response_item(items, _as_dict(raw), i) for i, raw in enumerate(_get(r, "output") or [])]
+                    if order and set(items).issubset(order):
+                        items = {iid: items[iid] for iid in order if iid in items}
+                    udet = _as_dict(_get(usage, "input_tokens_details"))
+                    trans = _get(r, "input_transformations")
+                    if isinstance(trans, list):
+                        trans = [_as_dict(x) for x in trans]
+                    cachediag.observe(
+                        response_id=_get(r, "id") or "",
+                        response_model=_get(r, "model") or "",
+                        service_tier=_get(r, "service_tier") or "",
+                        prompt_cache_diagnostics=_as_dict(_get(r, "prompt_cache_diagnostics")) or None,
+                        input_transformations=trans,
+                        cache_write_reported=("cache_write_tokens" in udet) if usage else None,
+                    )
                     if _get(r, "status") == "incomplete":
                         reason = _get(_as_dict(_get(r, "incomplete_details")), "reason") or ""
                         if reason in ("max_output_tokens", "max_tokens"):
@@ -869,51 +937,79 @@ class OpenAICompat:
         if chatgpt and not completed:   # 官方要求：沒收到 response.completed 不算成功
             raise ChatGPTPlanError("ChatGPT 方案：回應串流在 response.completed 之前斷了", "stream_incomplete", retry=True)
 
-        thinking = "".join(sums.values()) or "".join(rtexts.values())
-        details: list[dict] = []
-        for iid, it in items.items():
-            if it["type"] != "reasoning":
-                continue
-            d: dict = {"type": "reasoning", "id": iid}
-            if sums.get(iid):
-                d["summary"] = [{"type": "summary_text", "text": sums[iid]}]
-            if rtexts.get(iid):
-                d["content"] = [{"type": "reasoning_text", "text": rtexts[iid]}]
-            if it.get("encrypted_content"):
-                d["encrypted_content"] = it["encrypted_content"]
-            details.append(d)
-
-        content: list[dict] = []
-        if thinking or details:
-            block: dict = {"type": "thinking", "text": thinking}
-            if details:
-                block["details"] = details
-            content.append(block)
-        if text:
-            content.append({"type": "text", "text": text})
-        for it in items.values():
-            if it["type"] != "function_call":
-                continue
-            try:
-                args = json.loads(it["args"]) if it["args"].strip() else {}
-            except json.JSONDecodeError:
-                args = {"_raw": it["args"]}
-            call_block = {"type": "tool_call", "id": it["call_id"] or new_call_id(), "name": it["name"],
-                          "args": args, "item_id": it["id"]}
-            if it.get("namespace"):
-                call_block["namespace"] = it["namespace"]
-            content.append(call_block)
+        content = _response_blocks(items, _response_scope(model))
+        thinking = any(b["type"] == "thinking" and b["text"] for b in content)
         if usage:
             det = _as_dict(_get(usage, "input_tokens_details"))
             out_det = _as_dict(_get(usage, "output_tokens_details"))
             yield {"type": "usage", "input_tokens": _get(usage, "input_tokens"),
-                   "output_tokens": _get(usage, "output_tokens"),
+                   "output_tokens": _get(usage, "output_tokens"), "reasoning_tokens": out_det.get("reasoning_tokens"),
                    "cache_read": det.get("cached_tokens"), "cache_write": det.get("cache_write_tokens")}
         meta = {"stop_reason": stop} if stop else {}
         # 有算思考 token 卻只回摘要、沒內容時，畫面標「有思考、沒回傳內容」（跟 Chat Completions 一樣）
         if usage and not thinking and out_det.get("reasoning_tokens"):
             meta["hidden_reasoning"] = int(out_det["reasoning_tokens"])
         yield {"type": "message", "content": content, "meta": meta}
+
+
+def _reasoning_parts_text(parts) -> str:
+    if not isinstance(parts, list):
+        return ""
+    out = []
+    for raw in parts:
+        p = _as_dict(raw)
+        if p.get("type") in ("summary_text", "reasoning_text", "text") and isinstance(p.get("text"), str):
+            out.append(p["text"])
+    return "".join(out)
+
+
+def _merge_response_item(items: dict, item: dict, index: int) -> str | None:
+    kind = item.get("type")
+    if kind not in ("message", "reasoning", "function_call"):
+        return None
+    iid = item.get("id") or f"item_{index}"
+    it = items.setdefault(iid, {})
+    for k, v in item.items():
+        if v is not None and (v or k not in it):
+            it[k] = v
+    return iid
+
+
+def _response_blocks(items: dict, scope: str) -> list[dict]:
+    """依 Responses 輸出順序保存；結尾事件優先，缺項時採用串流內容。"""
+    blocks = []
+    for it in items.values():
+        if it["type"] == "reasoning":
+            d = {k: it[k] for k in ("type", "id", "encrypted_content") if it.get(k)}
+            for key, part in (("summary", "summary_text"), ("content", "reasoning_text")):
+                if it.get(key):
+                    d[key] = [_as_dict(p) for p in it[key]]
+                elif it.get(key + "_delta"):
+                    d[key] = [{"type": part, "text": it[key + "_delta"]}]
+            text = _reasoning_parts_text(d.get("summary")) or _reasoning_parts_text(d.get("content"))
+            blocks.append({"type": "thinking", "text": text, "details": [d], "responses_scope": scope})
+        elif it["type"] == "message":
+            text = "".join(p.get("text") or "" for p in it.get("content") or []
+                           if p.get("type") == "output_text") or it.get("text")
+            if text:
+                block = {"type": "text", "text": text}
+                if it.get("phase") in ("commentary", "final_answer"):
+                    block["phase"] = it["phase"]
+                blocks.append(block)
+        elif it["type"] == "function_call":
+            raw = it.get("arguments") or ""
+            try:
+                args = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                args = {"_raw": raw}
+            call = {"type": "tool_call", "id": it.get("call_id") or new_call_id(), "name": it.get("name") or "",
+                    "args": args, "item_id": it.get("id")}
+            if raw and raw != json.dumps(args, ensure_ascii=False):
+                call["arguments_json"] = raw
+            if it.get("namespace"):
+                call["namespace"] = it["namespace"]
+            blocks.append(call)
+    return blocks
 
 
 def register(woof):

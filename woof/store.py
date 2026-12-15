@@ -55,9 +55,15 @@ CREATE TABLE IF NOT EXISTS usage_log(
   input_tokens INTEGER DEFAULT 0,
   output_tokens INTEGER DEFAULT 0,
   cache_read INTEGER DEFAULT 0,
-  cache_write INTEGER DEFAULT 0
+  cache_write INTEGER DEFAULT 0,
+  reasoning_tokens INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_log(ts);
+CREATE TABLE IF NOT EXISTS tool_snapshots(
+  session_id TEXT PRIMARY KEY,
+  signature TEXT NOT NULL,
+  specs TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS prompt_snapshots(
   session_id TEXT PRIMARY KEY,
   fp TEXT,
@@ -69,6 +75,8 @@ CREATE TABLE IF NOT EXISTS prompt_snapshots(
 )
 _db.commit()
 _cols = {r["name"] for r in _db.execute("PRAGMA table_info(sessions)").fetchall()}
+if "reasoning_tokens" not in {r["name"] for r in _db.execute("PRAGMA table_info(usage_log)")}:
+    _db.execute("ALTER TABLE usage_log ADD COLUMN reasoning_tokens INTEGER")
 if "pinned" not in _cols:
     _db.execute("ALTER TABLE sessions ADD COLUMN pinned INTEGER DEFAULT 0")
 if "perm" not in _cols:
@@ -121,11 +129,15 @@ def auto_title(sid: str, text: str) -> dict | None:
 
 
 def log_usage(sid: str, model: str | None, usage: dict) -> None:
+    # 思考是輸出的子項，缺報或規格衝突時留空；不可再加到輸出。
+    thinking = usage.get("reasoning_tokens")
+    if type(thinking) is not int or not 0 <= thinking <= int(usage.get("output_tokens") or 0):
+        thinking = None
     with _lock:
         _db.execute(
-            "INSERT INTO usage_log(ts,session_id,model,input_tokens,output_tokens,cache_read,cache_write) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO usage_log(ts,session_id,model,input_tokens,output_tokens,cache_read,cache_write,reasoning_tokens) VALUES(?,?,?,?,?,?,?,?)",
             (time.time(), sid, model or "", int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0),
-             int(usage.get("cache_read") or 0), int(usage.get("cache_write") or 0)),
+             int(usage.get("cache_read") or 0), int(usage.get("cache_write") or 0), thinking),
         )
         _db.commit()
 
@@ -141,9 +153,9 @@ def usage_summary(rng: str, sid: str | None) -> dict:
     with _lock:
         tot = _db.execute(
             f"SELECT COUNT(*),COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),"
-            f"COALESCE(SUM(cache_read),0),COALESCE(SUM(cache_write),0) FROM usage_log WHERE {where}", args).fetchone()
+            f"COALESCE(SUM(cache_read),0),COALESCE(SUM(cache_write),0),SUM(reasoning_tokens),COUNT(reasoning_tokens) FROM usage_log WHERE {where}", args).fetchone()
         by = _db.execute(
-            f"SELECT model,COUNT(*),SUM(input_tokens),SUM(output_tokens),SUM(cache_read) FROM usage_log WHERE {where} "
+            f"SELECT model,COUNT(*),SUM(input_tokens),SUM(output_tokens),SUM(cache_read),SUM(reasoning_tokens),COUNT(reasoning_tokens) FROM usage_log WHERE {where} "
             f"GROUP BY model ORDER BY SUM(input_tokens)+SUM(output_tokens) DESC", args).fetchall()
         daily = _db.execute(
             f"SELECT date(ts,'unixepoch','localtime') d, COUNT(*), SUM(input_tokens), SUM(output_tokens) "
@@ -151,9 +163,9 @@ def usage_summary(rng: str, sid: str | None) -> dict:
     return {
         "range": "session" if sid else rng,
         "calls": tot[0], "input_tokens": tot[1], "output_tokens": tot[2],
-        "cache_read": tot[3], "cache_write": tot[4],
-        "by_model": [{"model": m or "?", "calls": c, "input_tokens": i or 0, "output_tokens": o or 0, "cache_read": cr or 0}
-                     for m, c, i, o, cr in by],
+        "cache_read": tot[3], "cache_write": tot[4], "reasoning_tokens": tot[5], "reasoning_calls": tot[6],
+        "by_model": [{"model": m or "?", "calls": c, "input_tokens": i or 0, "output_tokens": o or 0, "cache_read": cr or 0,
+                      "reasoning_tokens": rt, "reasoning_calls": rc} for m, c, i, o, cr, rt, rc in by],
         "daily": [{"day": d, "calls": c, "input_tokens": i or 0, "output_tokens": o or 0} for d, c, i, o in daily],
     }
 
@@ -275,6 +287,7 @@ def delete_session(sid: str) -> None:
         _db.execute("DELETE FROM messages WHERE session_id=?", (sid,))
         _db.execute("DELETE FROM op_log WHERE session_id=?", (sid,))
         _db.execute("DELETE FROM prompt_snapshots WHERE session_id=?", (sid,))
+        _db.execute("DELETE FROM tool_snapshots WHERE session_id=?", (sid,))
         _db.execute("DELETE FROM sessions WHERE id=?", (sid,))
         _db.commit()
     import shutil
@@ -413,18 +426,20 @@ def fork_session(sid: str, upto: int, title: str) -> dict | None:
         _db.commit()
     es: dict = {"forked_from": {"id": sid, "title": src.get("title"), "upto": upto or (max(idmap) if idmap else 0)}}
     summ = (src.get("engine_state") or {}).get("summary")
-    if summ and summ.get("text"):
+    # 程式整理的暫用摘要交給新分支重新產生。
+    if summ and summ.get("text") and not summ.get("fallback"):
         through = int(summ.get("through") or 0)
-        mapped = max((n for o, n in idmap.items() if o <= through), default=0)
+        # 摘要只沿用到切點那一則；切在更早位置時改用分支保留的原文。
+        mapped = idmap.get(through)
         if mapped:
             s2 = {k: v for k, v in summ.items() if k != "inflight"}
             s2["through"] = mapped
             if isinstance(s2.get("kept"), list):
-                s2["kept"] = [idmap.get(x, x) if isinstance(x, int) else x for x in s2["kept"]]
+                s2["kept"] = [idmap[x] for x in s2["kept"] if isinstance(x, int) and x in idmap]
             es["summary"] = s2
     pr = (src.get("engine_state") or {}).get("prune")
     if pr and pr.get("through"):
-        mapped = max((n for o, n in idmap.items() if o <= int(pr["through"])), default=0)
+        mapped = idmap.get(int(pr["through"]))
         if mapped:
             es["prune"] = {**pr, "through": mapped}
     return update_session(new["id"], engine_state=es, perm=src.get("perm") or "auto", created=src.get("created") or time.time())
@@ -474,6 +489,19 @@ def search_messages(q: str, limit: int = 30, sid: str | None = None, exclude: st
 
 
 # ---- 系統提示詞快照：每個對話第一次送出時組好就固定，模型那邊的前綴快取才會一直有效
+def tool_snapshot(sid: str):
+    with _lock:
+        row = _db.execute("SELECT signature,specs FROM tool_snapshots WHERE session_id=?", (sid,)).fetchone()
+    return tuple(row) if row else None
+
+
+def save_tool_snapshot(sid: str, signature: str, specs: str):
+    with _lock:
+        _db.execute("INSERT OR REPLACE INTO tool_snapshots(session_id,signature,specs) "
+                    "SELECT id,?,? FROM sessions WHERE id=?", (signature, specs, sid))
+        _db.commit()
+
+
 def get_prompt_snapshot(sid: str) -> dict | None:
     with _lock:
         r = _db.execute("SELECT fp,gen,text,at FROM prompt_snapshots WHERE session_id=?", (sid,)).fetchone()

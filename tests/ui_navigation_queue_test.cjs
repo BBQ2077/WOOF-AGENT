@@ -1,0 +1,164 @@
+// 以最小 DOM 與假傳輸載入 app.js 的處理函式，測試分頁切換、佇列與設定儲存。
+// 執行：node --test tests/ui_navigation_queue_test.cjs
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const file = process.env.WOOF_UI_SOURCE || path.resolve(__dirname, '../web/dist/app.js');
+const src = fs.readFileSync(file, 'utf8');
+const block = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
+const pending = () => { let resolve, reject; const p = new Promise((yes, no) => { resolve=yes; reject=no; }); return { p, resolve, reject }; };
+const chat = id => ({sid:id, msgs:[], text:`draft ${id}`, loaded:false, files:[], attach:[]});
+function harness(tabs = [chat('a')]) {
+  const calls = [], waiting = {}, renders = [], sent = [], timers = [], listeners = {};
+  const st = { tabs, tab:0, sessions:['a','b','c'].map(id=>({id, busy:false})), todos:{}, planOn:{}, gate:{}, usage:{}, queue:{}, srvQ:{}, running:new Set(), ws:null };
+  for (const k of ['sid', 'msgs', 'follow', 'attach', 'files']) {
+    Object.defineProperty(st,k,{get:()=>st.tabs[st.tab][k],set:v=>{st.tabs[st.tab][k]=v}});
+  }
+  const view = {style:{display:'none'}};
+  const input = {value:tabs[0].text,focus(){}};
+  const node = {style:{},addEventListener:(k,fn)=>{listeners[k]=fn}};
+  const call = f => () => { renders.push(f); };
+  const ctx = vm.createContext({
+    S:st, input, NL:'\n', WS_MAX:8192, $:sel=>sel==='#chatView'?view:sel==='#input'?input:node, localStorage:{setItem(){}},
+    tab:()=>st.tabs[st.tab], tabOf:sid=>st.tabs.find(x=>x.sid===sid), cur:()=>st.sessions.find(x=>x.id===st.sid),
+    draftFlush:()=>{st.tabs[st.tab].text=input.value}, draftGet:sid=>`draft ${sid}`, leavePage(){}, attPark(){}, attLoad(){st.files=[];st.attach=[];},
+    renderAttach:call('attach'), autosize(){}, requestAnimationFrame:fn=>{fn();return 1}, stickBottom(){}, updateToBottom(){},
+    renderAll:call('all'), renderChat:call('chat'), renderFiles(){}, renderTaskBar(){}, loadSessions:async()=>{},
+    showView:name=>{view.style.display=name==='chat'?'flex':'none';}, notify(){}, fmtBytes:String,
+    api:(_method, url) => {calls.push(url); if (!url.endsWith('/messages')) return Promise.resolve({});
+      const d=pending(); (waiting[url.split('/')[3]] ||= []).push(d); return d.p;},
+    renderQueue(){}, setTimeout(fn){timers.push(fn);return timers.length;}, isBusy:sid=>st.running.has(sid),
+  });
+  vm.runInContext([
+    block('async function showTab(', 'function closeTab('),
+    block('async function loadTab(', 'function renderAll('),
+    block('async function openSession(', 'function newSession('),
+    block('function wsSend(', '// 每個對話最近一次有動靜'),
+    block("$('#queueBox').addEventListener('click'", '// ---- 用量'),
+  ].join('\n'),ctx);
+  vm.runInContext('renderQueue = () => {}',ctx);
+  function wsOnline(){ st.ws={readyState:1,send:s=>sent.push(JSON.parse(s))}; }
+  const click=(action,index)=>listeners.click({ target:{closest:sel=>sel===`[data-${action}]`?{dataset:{[action]:String(index)}}:null} });
+  return {st,input,view,calls,renders,sent,timers,waiting,wsOnline,click,open:(...a)=>ctx.openSession(...a),
+          switchTab:i=>ctx.switchTab(i),drain:sid=>ctx.drainQueue(sid),resume:()=>ctx.resumeQueuedSends()};
+}
+test('已載入的忙碌對話從設定切回時沿用歷史', async () => {
+  const a=chat('a'); a.loaded=true; a.msgs=[{id:1}];
+  const h=harness([a]); h.st.running.add('a');
+  const p=h.open('a'); assert.equal(h.view.style.display,'flex');
+  await p; assert.deepEqual(h.calls,[]); assert.equal(a.msgs[0].id,1);
+});
+test('冷對話先顯示載入中，慢回來的歷史不改目前頁面', async () => {
+  const h=harness();
+  const p=h.open('b'); assert.equal(h.view.style.display,'flex');
+  h.view.style.display='none'; h.waiting.b[0].resolve([{id:2}]); await p;
+  assert.equal(h.view.style.display,'none'); assert.deepEqual(h.st.msgs,[{id:2}]);
+});
+test('快速切換 A→B 保留串流訊息與目前分頁', async () => {
+  const h=harness();
+  const a=h.open('a'), b=h.open('b'); assert.equal(h.st.sid,'b');
+  h.st.msgs.push({id:3});
+  h.waiting.b[0].resolve([{id:2},{id:3}]); await b;
+  h.waiting.a[0].resolve([{id:1}]); await a;
+  assert.equal(h.st.sid,'b'); assert.deepEqual(h.st.msgs.map(m=>m.id),[2,3]); assert.equal(h.input.value,'draft b');
+});
+test('歷史載入失敗時留在畫面並可重試', async () => {
+  const h=harness(); const a=h.open('a'); h.waiting.a[0].reject(Error('offline'));
+  await a; assert.equal(h.view.style.display,'flex'); assert.equal(h.st.tabs[0].loadError,'offline');
+  const retry=h.open('a'); h.waiting.a[1].resolve([{id:1}]); await retry;
+  assert.equal(h.st.tabs[0].loaded,true); assert.equal(h.st.tabs[0].loadError,'');
+});
+test('WebSocket 送不出去的佇列項目在重連後補送一次', () => {
+  const h=harness(); h.st.queue.a=[{text:'kept',files:[{path:'one.txt'}]}];
+  h.drain('a'); h.drain('a'); assert.equal(h.timers.length,1); h.timers.shift()();
+  assert.equal(h.st.queue.a.length,1);
+  h.wsOnline(); h.resume(); h.resume(); assert.equal(h.timers.length,1); h.timers.shift()();
+  assert.equal(h.st.queue.a.length,0);assert.equal(h.sent.length,1);
+  assert.equal(h.sent[0].files[0].path,'one.txt');
+});
+test('插話失敗與編輯佇列項目時保留附件和草稿', () => {
+  const h=harness(); h.st.queue.a=[{text:'rendered',draft:'queued draft',images:[{data:'image'}],
+    draftFiles:[{name:'notes.txt',path:'notes.txt',paste:true}]}];
+  h.click('qins',0); assert.equal(h.st.queue.a.length,1);
+  h.click('qedit',0); assert.equal(h.st.files[0].name,'notes.txt');
+  assert.equal(h.st.attach[0].data,'image'); assert.equal(h.input.value,'draft a\n\nqueued draft');
+});
+
+test('存檔期間再修改，離開設定前送出最新內容', async () => {
+  const st = {cfg:{models:[],vendors:[],keys:[],workdir:'first'},dirty:false};
+  const outbound = [];
+  const ctx = vm.createContext({
+    S: st, setTimeout(){return 1}, clearTimeout(){}, $:()=>null, notify(){},
+    refreshState:async()=>{}, refreshVendorHints(){}, loadWorkdir(){}, renderSettings(){},
+    api:(_method, url, body)=>{
+      assert.equal(url,'/api/settings');
+      const d=pending(); outbound.push({d,workdir:body.workdir}); return d.p;
+    },
+  });
+  vm.runInContext([
+    block('function setDirty(', 'function renderSettings('),
+    block('async function saveSettings(', '// 自動儲存後只更新'),
+  ].join('\n'),ctx);
+  ctx.setDirty(true);
+  const first=ctx.saveSettings({auto:true});
+  st.cfg.workdir='latest';
+  ctx.setDirty(true);
+  const leaving=ctx.flushSave();
+  assert.equal(outbound[0].workdir,'first');
+  outbound[0].d.resolve({ok:true});
+  await first;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(outbound.length,2);
+  assert.equal(outbound[1].workdir,'latest');
+  outbound[1].d.resolve({ok:true});
+  await leaving;
+  assert.equal(st.dirty,false);
+});
+
+test('背景回合在離線期間結束，重連後排隊項目只送一次', () => {
+  const h=harness(); h.st.queue.b=[{text:'排隊'}]; h.wsOnline();
+  h.resume(); h.resume(); assert.equal(h.timers.length,1);
+  h.timers.shift()(); assert.equal(h.sent.length,1); assert.equal(h.sent[0].session_id,'b');
+  h.resume(); assert.equal(h.timers.length,0);
+});
+test('傳輸失敗時保留附件，下一次連線再送', () => {
+  const h=harness(); h.st.queue.a=[{text:'排隊',files:[{name:'n.txt'}]}];
+  h.st.ws={readyState:1, send(){throw Error('離線')}}; h.drain('a');h.timers.shift()();
+  assert.equal(h.st.queue.a.length,1); h.wsOnline(); h.resume(); h.timers.shift()();
+  assert.equal(h.sent[0].files[0].name,'n.txt'); assert.equal(h.st.queue.a.length,0);
+});
+test('第一筆設定尚未寫完時改金鑰標籤，第二筆沿用已存的名稱', async () => {
+  const row={pool:'pool',label:'甲',orig:'甲',key:''}, S={cfg:{models:[],vendors:[],keys:[row]}};
+  const posts=[], ctx=vm.createContext({S,$:()=>null,setTimeout(){},clearTimeout(){},notify(){},refreshState:async()=>{},
+    api:(_m,_u,body)=>{const d=pending();posts.push({d,body});return d.p;}});
+  vm.runInContext(block('function setDirty(', 'function renderSettings(')+block('async function saveSettings(', '// 自動儲存後只更新'),ctx);
+  ctx.setDirty(true);const first=ctx.saveSettings({auto:true});row.label='乙';ctx.setDirty(true);const last=ctx.flushSave();
+  posts[0].d.resolve({}); await first;await new Promise(setImmediate);
+  assert.equal(posts[1].body.keys[0].orig_label,'甲'); assert.equal(posts[1].body.keys[0].label,'乙');
+  posts[1].d.resolve({}); await last; assert.equal(row.orig,'乙');assert.equal(S.dirty,false);
+});
+test('自動額度查詢失敗時使用相同帳號的快照，顯示正確來源',()=>{
+  const store={},box={},S={chatgptStatus:{active:{client_id:'a'},quota:{logged_in:true,owner:'b',email:'B'}},
+    planOwner:'quota:b',planLive:{source:'codex_oauth',windows:[]},planError:'等待'};
+  const ctx=vm.createContext({S,$:()=>box,localStorage:{getItem:k=>store[k]},esc:String,ico:()=>'',avatar:()=>'',planTime:()=>'',planWindow:w=>`剩餘${w.remaining}`});
+  vm.runInContext(block('let planSeq =','async function loadPlan('),ctx);
+  store['woof.plan.a']=JSON.stringify({windows:[{remaining:17}]});ctx.drawPlan();assert.doesNotMatch(box.innerHTML,/剩餘17/);
+  store['woof.plan.quota:b']=JSON.stringify({windows:[{remaining:63}]});ctx.drawPlan();assert.match(box.innerHTML,/剩餘63/);
+  assert.doesNotMatch(box.innerHTML,/OAuth 自動更新/);assert.match(box.innerHTML,/手動快照/);
+});
+test('歷史先到、同一則串流後到，前景與背景都只留一則',()=>{
+  const a=chat('a'),b=chat('b');a.msgs=[{id:7}];b.msgs=[{id:8}];
+  const S={sid:'a',msgs:a.msgs,live:{},wait:{},tabs:[a,b]};
+  const ctx=vm.createContext({S,tabOf:id=>S.tabs.find(t=>t.sid===id),renderChat(){},renderFiles(){},renderTabbar(){}});
+  const start=src.indexOf("case 'message':",src.indexOf('function onEvent('));
+  vm.runInContext('function receive(sid,ev){switch(ev.type){'+src.slice(start,src.indexOf("case 'tool_start':",start))+'}}',ctx);
+  for (const t of S.tabs) {ctx.receive(t.sid,{type:'message',message:{id:t.msgs[0].id,role:'assistant'}});assert.equal(t.msgs.length,1);}
+});
+test('重連後切到背景分頁才讀取離線期間的歷史',async()=>{
+  const a=chat('a'),b=chat('b');a.loaded=b.loaded=true;b.msgs=[{id:1}];const h=harness([a,b]);
+  vm.runInNewContext(block('for (const t of S.tabs) if (t.sid) { t.loaded = false;', 'restoreConnection(ws);'),{S:h.st});
+  const opened=h.open('b');h.waiting.b[0].resolve([{id:1},{id:2}]);await opened;assert.deepEqual(b.msgs.map(m=>m.id),[1,2]);
+});

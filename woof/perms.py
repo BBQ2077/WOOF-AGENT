@@ -517,11 +517,58 @@ def _strings(v, skip=()) -> list[str]:
     return []
 
 
+# 發行包比較的是 ZIP 目錄裡的檔名。只有直接用在檔名篩選的字串才是比對條件。
+_PY_INPUT = re.compile(
+    r'''\A[ \t]*(?:"(?:[^"$`\n]*/)?python(?:[\d.]*|\.exe)"|(?:[\w./:-]*/)?python(?:[\d.]*|\.exe)|py)'''
+    r'''(?:[ \t]+-[BIsEu])*[ \t]+-[ \t]*<<[ \t]*'(?P<end>[a-zA-Z_]\w*)'[ \t]*\r?\n''', re.I)
+
+
+def _zip_name_filters(cmd: str) -> str:
+    import ast
+
+    if '.namelist(' not in cmd or len(cmd) > 200000:
+        return cmd
+    start = _PY_INPUT.match(cmd)
+    if not start:
+        return cmd
+    stop = re.compile(r'^' + re.escape(start['end']) + r'\r?$', re.M).search(cmd, start.end())
+    if not stop:
+        return cmd
+    code = cmd[start.end():stop.start()]
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return cmd
+    if not any(isinstance(n, ast.Import) and any(a.name == 're' and not a.asname for a in n.names) for n in tree.body):
+        return cmd
+    if any(isinstance(n, ast.Name) and n.id == 're' and isinstance(n.ctx, ast.Store) for n in ast.walk(tree)):
+        return cmd
+    rows = code.encode().split(b'\n')
+    for gen in ast.walk(tree):
+        if not (isinstance(gen, ast.comprehension) and isinstance(gen.target, ast.Name)
+                and isinstance(gen.iter, ast.Call) and isinstance(gen.iter.func, ast.Attribute)
+                and gen.iter.func.attr == 'namelist' and not gen.iter.args and not gen.iter.keywords):
+            continue
+        for cond in gen.ifs:
+            if not (isinstance(cond, ast.Call) and isinstance(cond.func, ast.Attribute)
+                    and isinstance(cond.func.value, ast.Name) and cond.func.value.id == 're'
+                    and cond.func.attr in ('match', 'search', 'fullmatch') and len(cond.args) in (2, 3)):
+                continue
+            pat, value = cond.args[:2]
+            if not (isinstance(value, ast.Name) and value.id == gen.target.id and isinstance(pat, ast.Constant)
+                    and isinstance(pat.value, str) and pat.lineno == pat.end_lineno):
+                continue
+            i = pat.lineno - 1
+            rows[i] = rows[i][:pat.col_offset] + b' ' * (pat.end_col_offset - pat.col_offset) + rows[i][pat.end_col_offset:]
+    return cmd[:start.end()] + b'\n'.join(rows).decode() + cmd[stop.start():]
+
+
 def secret_file(name: str, args: dict, cwd: str = "") -> str:
     """要讀、複製、上傳私密檔案時回傳是哪一類；沒有回空字串。"""
     home = _home()
     cmd = _cmd_of(name, args)
     if cmd:
+        cmd = _zip_name_filters(cmd)
         for seg in re.split(r"&&|\|\||;|\||\n", cmd):
             words = seg.split()
             if not words or words[0].lower() in _SECRET_USE:

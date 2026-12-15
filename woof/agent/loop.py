@@ -258,26 +258,25 @@ async def tool_specs_for(ctx: TurnContext) -> list[dict]:
         ctx.tool_include = set(les.get("tools_on") or [])
         ctx.tool_off = set(les.get("tools_off") or [])
         ctx.tool_add = set(les.get("tools_add") or [])
+    sid = getattr(ctx, "session_id", None)
+    es = (live or {}).get("engine_state") or {}
+    signature = _tool_signature(ctx.model_cfg.get("id"), es) if sid else ""
+    old = _snapshot(sid) if sid else None
+    if old and old[0] == signature:
+        return json.loads(old[1])
     specs = await REG.events.pipe("tool_specs", active_tool_specs(ctx.tool_exclude | getattr(ctx, "tool_off", set()),
                                                                   getattr(ctx, "tool_include", None)), ctx)
-    sid = getattr(ctx, "session_id", None)
     if not sid:
         return specs
-    # 工具清單在請求的最前面，清單一變整段快取重算。這個對話裡選「現在打開／現在關」、換對話模型照改；
-    # 設定頁全域開關、換生圖模型、背景的變動（MCP 晚連上、重連、延遲載入清單更新）等到下次壓縮才換：
-    # 新開的工具在設定變更裡告訴模型、用 tool_call 叫；關掉的留在清單上，執行時擋下（_run_tool 每次都查）。
-    # 清單裡沒有 tool_call（延遲載入關了）時，全域新開的工具叫不到，只好照改
-    es = (live or {}).get("engine_state") or {}
-    key = json.dumps([ctx.model_cfg.get("id"), int(es.get("compress_count") or 0), sorted(ctx.tool_exclude),
-                      sorted(getattr(ctx, "tool_off", ()) or ()), sorted(getattr(ctx, "tool_include", ()) or ())],
-                     ensure_ascii=False)
+    # 多個請求同時建清單時，沿用先完成的那份。儲存原順序，提供給模型的副本可獨立修改。
+    old = _snapshot(sid)
+    if old and old[0] == signature:
+        return json.loads(old[1])
+    encoded = json.dumps(specs, ensure_ascii=False, separators=(",", ":"))
+    if live is not None:
+        store.save_tool_snapshot(sid, signature, encoded)
+    _remember_tools(sid, (signature, encoded))
     dis = sorted(disabled_tools())
-    old = _TOOLS_FROZEN.get(sid)
-    if old and old[0] == key and (old[1] == dis or _has_call(old[2])):
-        return old[2]
-    if len(_TOOLS_FROZEN) > 200:
-        _TOOLS_FROZEN.clear()
-    _TOOLS_FROZEN[sid] = (key, dis, specs)
     cur = store.get_session(sid) if live is not None else None
     if cur is not None:   # 工具說明重新產生了：裡面已經是目前的生成模型名稱，之後只有再換才補設定變更
         from woof import media
@@ -301,13 +300,32 @@ def _has_call(specs: list[dict]) -> bool:
     return any(t.get("name") == "tool_call" for t in specs)
 
 
+def _tool_signature(model, es):
+    return json.dumps([model, es.get("compress_count", 0), es.get("tools_revision", 0),
+                       sorted(es.get("tools_off") or []), sorted(es.get("tools_on") or [])], ensure_ascii=False)
+
+
+_TOOLS_FROZEN: dict[str, tuple[str, str]] = {}
+
+
+def _remember_tools(sid, pair):
+    _TOOLS_FROZEN[sid] = pair
+    if len(_TOOLS_FROZEN) > 200:
+        _TOOLS_FROZEN.pop(next(iter(_TOOLS_FROZEN)))
+
+
+def _snapshot(sid):
+    pair = _TOOLS_FROZEN.get(sid)
+    if pair is None:
+        pair = store.tool_snapshot(sid)
+        if pair:
+            _remember_tools(sid, pair)
+    return pair
+
+
 def frozen_has_call(sid: str) -> bool | None:
-    """這個對話目前凍結的工具清單有沒有 tool_call；還沒凍結（剛開、WOOF 重開過）回 None。"""
-    old = _TOOLS_FROZEN.get(sid)
-    return _has_call(old[2]) if old else None
-
-
-_TOOLS_FROZEN: dict[str, tuple[str, list[str], list[dict]]] = {}   # 對話 → (明確設定的指紋, 當時的全域停用, 上次送的工具清單)
+    pair = _snapshot(sid)
+    return _has_call(json.loads(pair[1])) if pair else None
 
 
 async def tool_overview(ctx: TurnContext) -> list[dict]:
@@ -335,7 +353,10 @@ async def tool_overview(ctx: TurnContext) -> list[dict]:
         reasons.setdefault(n, "這個對話關了")
     pre = [t for t in REG.tool_specs() if t["name"] not in reasons]
     pre = [t for t in pre if t["name"] not in inc] + [t for t in pre if t["name"] in inc]
-    sent = {t["name"]: t for t in await REG.events.pipe("tool_specs", pre, ctx)}
+    snap = _snapshot(ctx.session_id)
+    frozen = snap and snap[0] == _tool_signature((getattr(ctx, "model_cfg", {}) or {}).get("id"), es)
+    actual = json.loads(snap[1]) if frozen else await REG.events.pipe("tool_specs", pre, ctx)
+    sent = {t["name"]: t for t in actual}
     out = []
     for t in REG.tool_specs():
         tool = REG.tools.get(t["name"])
@@ -353,10 +374,16 @@ async def tool_overview(ctx: TurnContext) -> list[dict]:
                     "drop_pending": n in set(es.get("tools_drop") or ()),
                     "add_pending": n in set(es.get("tools_add") or ())})
     for n, t in sent.items():
-        if n not in REG.tools or n in reasons:
+        if n not in REG.tools:
             chars, tok = tool_cost(n, t["description"], t.get("schema"))
             out.append({"name": n, "plugin": "tool_search", "description": t["description"], "enabled": True,
                         "reason": "", "bridge": True, "chars": chars, "tokens_est": tok})
+    order = {name: i for i, name in enumerate(sent)}
+    for row in out:
+        row["sent"] = row["name"] in sent
+        if row["deferred"] and frozen and not _has_call(actual):
+            row.update(enabled=False, reason="等待下次壓縮", session_off=True)
+    out.sort(key=lambda row: order.get(row["name"], len(sent)))
     return out
 
 
@@ -454,7 +481,7 @@ def settings_note(session: dict) -> tuple[str, dict]:
                      else _P("lang_switch", lang=reply_name(lang)))
         told["lang"] = lang
     # 工具清單凍結著（壓縮才換）時，中途換的生成模型、設定頁開關的工具補在這裡；
-    # 還沒凍結的（新對話、WOOF 重開過）這一則會照目前設定重組清單，不用另外說
+    # 還沒凍結的（新對話）這一則會照目前設定重組清單，不用另外說
     from woof import media
     has_call = frozen_has_call(session.get("id") or "")
     gen = media.gen_labels()
@@ -477,7 +504,7 @@ def settings_note(session: dict) -> tuple[str, dict]:
         told["dis"] = dis
     add = [n for n in (es.get("tools_add") or []) if n in REG.tools]
     new_add = [n for n in add if n not in (told.get("tools_add") or [])]
-    if new_add:
+    if new_add and has_call:
         lines.append(_P("tools_add_note", names="、".join(new_add), defs=tool_defs(new_add)))
     if add or told.get("tools_add"):
         told["tools_add"] = add
@@ -665,7 +692,7 @@ async def _complete(model_cfg: dict, system: str, messages: list[dict], tools, e
                     except Exception:
                         pass
                     if session_id:
-                        cachediag.finish(session_id, ev.get("input_tokens"), ev.get("cache_read"))
+                        cachediag.finish(session_id, ev.get("input_tokens"), ev.get("cache_read"), ev.get("cache_write"))
                         AUX_USAGE[session_id] = {"input_tokens": ev.get("input_tokens"), "cache_read": ev.get("cache_read")}
     except TimeoutError:
         if not tmo.expired():
@@ -1480,7 +1507,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
         partial: list[dict] = []
         text_buf = {"text": "", "thinking": ""}
         t_req, t_first, out_tok = time.time(), None, None
-        in_tok = cache_tok = None
+        in_tok = cache_tok = cache_write_tok = None
         from woof.tokens import estimate_messages, estimate_text, estimate_tools
         est_tok = estimate_messages(messages) + estimate_tools(specs) + estimate_text(system)
         first_s, idle_s = wait_limits(est_tok, api_retry)
@@ -1520,10 +1547,11 @@ async def run_model_loop(ctx: TurnContext) -> None:
                         text_buf[kind] += ev["text"]
                         await ctx.emit({"type": "delta", "session_id": ctx.session_id, "kind": kind, "text": ev["text"]})
                     elif t == "usage":
-                        usage = {k: ev.get(k) for k in ("input_tokens", "output_tokens", "cache_read", "cache_write")}
+                        usage = {k: ev.get(k) for k in ("input_tokens", "output_tokens", "cache_read", "cache_write", "reasoning_tokens")}
                         out_tok = ev.get("output_tokens") or out_tok
                         in_tok = ev.get("input_tokens") or in_tok
                         cache_tok = ev.get("cache_read") or cache_tok
+                        cache_write_tok = ev["cache_write"] if ev.get("cache_write") is not None else cache_write_tok
                         from woof.tokens import window_of
                         usage["context_window"] = window_of(ctx.model_cfg, ctx.session_id) or None
                         # input_tokens 已含快取讀寫；上下文用量＝輸入＋輸出。through＝這次請求包含到哪一則（用量錨點）
@@ -1537,7 +1565,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
                             es["usage"] = usage
                             store.update_session(ctx.session_id, engine_state=es)
                         store.log_usage(ctx.session_id, ctx.model_cfg.get("id"), usage)
-                        cachediag.finish(ctx.session_id, in_tok, cache_tok)
+                        cachediag.finish(ctx.session_id, in_tok, cache_tok, cache_write_tok)
                     elif t == "notice":
                         await ctx.emit({"type": "notice", "session_id": ctx.session_id, "text": ev.get("text", "")})
                     elif t == "message":

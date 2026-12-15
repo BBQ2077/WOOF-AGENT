@@ -601,6 +601,9 @@ def register(woof):
         req = await _request(ctx, model, prev, kept, target, redo=redo, tidy=tidy)
         if box is not None:
             box["req"] = req
+        if (req["dropped"] and not redo and _astra(model) and req["use"].get("id") == model.get("id")
+                and not getattr(ctx, "manual", False)):
+            raise _RedoTooBig("摘要加上原對話已超過窗口，這次直接在本機整理")
         if redo is not None and req["dropped"] and not getattr(ctx, "manual", False):
             raise _RedoTooBig("原本那段已經超過模型上限，送不出完整的內容")
         await ctx.emit({"type": "notice", "session_id": sid,
@@ -627,6 +630,8 @@ def register(woof):
                     req = await _request(ctx, model, prev, kept, target, fit=FIT * 0.8, redo=redo, tidy=tidy)
                     if box is not None:
                         box["req"] = req
+                    if _astra(model) and req["dropped"] and not getattr(ctx, "manual", False):
+                        raise _RedoTooBig("模型回報超過窗口，這次直接在本機整理")
                     problem = "超出模型上限"
                     await ctx.emit({"type": "notice", "session_id": sid,
                                     "text": "摘要請求超出模型上限，多拿掉一些最舊的訊息再送一次"
@@ -670,6 +675,28 @@ def register(woof):
 
     def _wait_at() -> float:
         return max(0.1, min(0.99, float(woof.settings.get("wait_at", 90) or 90) / 100.0))
+
+    def _astra(model: dict) -> bool:
+        name = str(model.get("model") or model.get("id") or "").lower().split(":")[-1].split("/")[-1]
+        return name == "gpt-6.3-astra" or name.startswith("gpt-6.3-astra-")
+
+    def _auto_at(model, window, usage):
+        # 預設門檻下，Astra 已命中原對話時沿用前綴，預留工具結果、摘要指令及輸出空間。
+        base = _trigger()
+        if not _astra(model) or not window or base != 0.70 or usage.get("estimated"):
+            return base
+        n = int(usage.get("input_tokens") or 0)
+        if n <= 0 or int(usage.get("cache_read") or 0) < n * 0.8:
+            return base
+        reserve = 2 * _sum_tok() + 12000
+        return max(base, min(0.85, _wait_at() - 0.05, FIT - reserve / window))
+
+    def _auto_trigger(sid, model):
+        from woof import store, tokens
+        if not _astra(model):
+            return _trigger()
+        es = (store.get_session(sid) or {}).get("engine_state") or {}
+        return _auto_at(model, tokens.window_of(model, sid), es.get("usage") or {})
 
     def _used_ratio(sid: str, model: dict) -> float:
         from woof import tokens
@@ -733,7 +760,7 @@ def register(woof):
             return
 
         used = tokens.current(ctx.session_id)["used"]
-        if used / window < _trigger():
+        if used / window < _auto_trigger(ctx.session_id, ctx.model_cfg):
             return
         _start_bg(ctx)
 
@@ -813,7 +840,7 @@ def register(woof):
             # 回合開始、回合中每一步：超過門檻就交給背景寫摘要，這一步照常送（不等）；
             # 背景寫好後，下一次送出自動換成「摘要＋最近幾則」。用量到等待線還沒好，才停下來等
             r = _used_ratio(sid, ctx.model_cfg)
-            if r < _trigger():
+            if r < _auto_trigger(sid, ctx.model_cfg):
                 return None
             if r < _wait_at():
                 # 剛失敗過：回合中每一步不重試，這一步結束後（after_turn）再試一次
@@ -903,6 +930,8 @@ def register(woof):
         # 上次模型實際回報的用量＋之後新增訊息的估計（剛貼進來的長文也算得到）
         used = tokens.current(ctx.session_id)["used"]
         trigger = getattr(ctx, "threshold", None) or _trigger()
+        if not force and not getattr(ctx, "manual", False) and _astra(model):
+            trigger = _auto_at(model, window, (st.get("engine_state") or {}).get("usage") or {})
 
         mid = bool(getattr(ctx, "mid_turn", False))
         msgs = store.get_messages(ctx.session_id)
@@ -965,7 +994,8 @@ def register(woof):
         # 先試只清舊工具輸出：較早、已經用過的工具結果換成一行佔位，夠降到門檻以下就不花模型呼叫寫摘要。
         # 只在本來就要壓縮時做，平常不動，快取照舊。
         # Claude 不做：它的每段思考都綁著前面的內容，改了較早的工具輸出，後面所有思考就失效（照收費、模型讀到過期的推理）
-        if not force and not redo and model.get("provider") != "anthropic":
+        # Astra 直接沿用本回合請求寫摘要，保留清單及歷史到摘要完成，換摘要時才重建一次。
+        if not force and not redo and not manual and not _astra(model) and model.get("provider") != "anthropic":
             done_through = int((es.get("prune") or {}).get("through") or 0)
             saved, last_id, n_res = 0, 0, 0
             for m in older:
@@ -1047,7 +1077,7 @@ def register(woof):
                 if more:
                     _schedule_redo(ctx, REDO_GAP)
                 return False
-            if not must:
+            if not must and not isinstance(e, _RedoTooBig):
                 raise
             text, stat, fallback = _fallback_text(prev, older), [0, 0], True
             await ctx.emit({"type": "notice", "session_id": ctx.session_id,

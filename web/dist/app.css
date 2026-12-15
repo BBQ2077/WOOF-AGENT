@@ -2008,3 +2008,31 @@ body.pane2 #paneA{padding:0}
 .auxrow .subnum small{flex-basis:100%;margin:0}
 .tr-out{line-height:1.7;max-height:60vh;overflow:auto;user-select:text}
 .chips[hidden],.fld[hidden],.frow2[hidden],.acct[hidden]{display:none}
+
+/* 窄側欄與多動作對話框 */
+.right .tabs{overflow-x:auto;scrollbar-width:thin;align-items:center}
+.right .tabs div{white-space:nowrap;flex:1 0 auto;justify-content:center;padding:0 3px}
+.mft{flex-wrap:wrap;flex-shrink:0}
+.mft .btn{height:auto;min-height:32px;max-width:100%;padding-block:5px;white-space:normal;overflow-wrap:anywhere;justify-content:center;text-align:center}
+.mft:has([data-x]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+.mft:has([data-x]) .grow{display:none}
+.modal:has(.mft [data-x]){overflow:auto}
+.mdesc,.mhd,.acct-row>span{overflow-wrap:anywhere}
+.acct-row select{max-width:100%}
+@media(max-width:480px){.mft:has([data-x]){grid-template-columns:1fr}.pickhd{flex-wrap:wrap}.pickhd input{min-width:100%}.picker label small{max-width:48%;overflow-wrap:anywhere}}
+#cgptQuota .qhd small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#cgptQuota .qbody{gap:10px;padding-block:12px}
+#cgptQuota .qmuted{margin:0;line-height:1.5;font-size:11px}
+.cg-window{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 6px;align-items:baseline;font-size:12px;font-variant-numeric:tabular-nums}
+.cg-window .ubar,.cg-window small{grid-column:1/-1}
+.cg-window .ubar{height:5px;margin:0}
+.cg-window .ubar i{background:var(--text)}
+.cg-window b{font-weight:600}
+.cg-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;font-size:12px}
+.cg-actions a{color:var(--acc);text-decoration:none}
+.cg-actions a:hover{text-decoration:underline}
+.cg-note{color:var(--dim);font-size:11px;line-height:1.45;overflow-wrap:anywhere}
+.uthink{font-size:11.5px;color:var(--dim);margin-top:5px;line-height:1.45}
+
+#paneKeys .ubar{display:block;flex:none;height:6px}
+#paneKeys .ubar i{height:100%;border-radius:inherit}

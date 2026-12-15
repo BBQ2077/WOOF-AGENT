@@ -105,6 +105,7 @@ class Fake:
                 if self.path == "/v1/responses":
                     body = json.loads(raw or b"{}")
                     outer.seen.append({"method": "POST", "path": self.path, "body": body,
+                                       "session": self.headers.get("session-id"),
                                        "auth": self.headers.get("Authorization")})
                     if not self._bearer_ok():
                         return self._json(401, {"error": {"code": "invalid_token", "message": "expired"}})
@@ -198,7 +199,54 @@ class Base(unittest.TestCase):
         return a
 
 
+class Quota(unittest.TestCase):
+    def test_codex_rpc(self):
+        from woof.chatgpt_quota import _read
+        fake = """
+import json,sys
+for key in ('initialize','initialized','account/read','account/rateLimits/read'):
+    line = sys.stdin.readline()
+    if not line: break
+    request = json.loads(line)
+    assert request['method'] == key
+    if key == 'initialized': continue
+    if key == 'account/read': assert not request['params']['refreshToken']
+    payload = {'account': {'type': 'chatgpt', 'email':'me@example.com'}} if key == 'account/read' else {
+        'rateLimitsByLimitId': {'codex': {
+            'primary': {'usedPercent':11, 'windowDurationMins':300, 'resetsAt':1900000000},
+            'secondary': {'usedPercent':2, 'windowDurationMins':10080, 'resetsAt':1900500000}}}}
+    print(json.dumps({'id': request['id'], 'result': payload}),flush=True)
+"""
+        cmd = [sys.executable, '-B', '-c', fake]
+        data = asyncio.run(_read(cmd, 'me@example.com'))
+        self.assertEqual([(w['minutes'], w['remaining']) for w in data['windows']], [(300, 89), (10080, 98)])
+        self.assertIn('error', asyncio.run(_read(cmd, 'other@example.com')))
+
+    def test_window_shapes(self):
+        from woof.chatgpt_quota import windows
+        w = {'usedPercent': 100, 'windowDurationMins': 10080}
+        self.assertEqual(windows({'rateLimits': {'primary': w}}), [{'minutes': 10080, 'remaining': 0, 'reset': None}])
+        self.assertEqual(windows({'rateLimits': {'primary': w, 'limitId': 'other'}}), [])
+        self.assertEqual(windows({'rateLimits': {'primary': {'usedPercent': 10}}}), [])
+
+    def test_reasoning_subset(self):
+        from woof import store
+        for n in (0, 9, None, 500):
+            store.log_usage('scope-test', 'model', {'input_tokens': 120, 'output_tokens': 30, 'reasoning_tokens': n})
+        s = store.usage_summary('all', 'scope-test')
+        self.assertEqual((s['input_tokens'], s['output_tokens'], s['calls']), (480, 120, 4))
+        for r in (s, s['by_model'][0]):
+            self.assertEqual((r['reasoning_tokens'], r['reasoning_calls']), (9, 2))
+
+
 class Login(Base):
+    def test_probe_shape(self):
+        from woof.server import probe_vendor
+        self.login()
+        result = asyncio.run(probe_vendor({'auth': 'chatgpt_plan'}))
+        self.assertEqual([(m['id'], m['name']) for m in result['models']], [('gpt-5.5', 'GPT-5.5')])
+        self.assertNotIn('raw', result['models'][0])
+
     def test_authorize_url(self):
         a = oo.start_login()
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(a.url).query))
@@ -210,7 +258,7 @@ class Login(Base):
         self.assertEqual(q["code_challenge_method"], "S256")
         self.assertRegex(q["redirect_uri"], r"^http://127\.0\.0\.1:\d+/auth/callback$")
         self.assertNotIn("id_token_hint", q)
-        self.assertNotIn("ext_agent_host_id", q)
+        self.assertEqual(q["ext_agent_host_id"], oo.host_id())
         self.assertTrue(oo.host_id().startswith("urn:uuid:"))
         a.cancel()
 
@@ -237,7 +285,9 @@ class Login(Base):
         st = oo.status()
         self.assertFalse(st["logged_in"])
         self.assertTrue(st["active"]["pending"])
-        b = oo.start_login()   # 沒指定帳號：沿用剛才核發的 client_id，不再註冊新的
+        fresh = oo.start_login()
+        self.assertEqual(dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(fresh.url).query))["client_id"], oo.DYNAMIC_CLIENT)
+        b = oo.start_login(ISSUED)
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(b.url).query))
         self.assertEqual(q["client_id"], ISSUED)
         self.assertNotIn("agent_name_hint", q)
@@ -246,6 +296,16 @@ class Login(Base):
         self.assertEqual(b.error, "")
         self.assertTrue(oo.status()["logged_in"])
         self.assertFalse(oo.status()["active"]["pending"])
+
+    def test_add_workspace_preserves_current(self):
+        self.login()
+        a = oo.start_login()
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(a.url).query))
+        self.assertEqual(q["client_id"], oo.DYNAMIC_CLIENT)
+        self.assertNotIn("login_hint", q)
+        self.browser(a, error="3p_login_workspace_scope_denied")
+        self.assertIn("工作區", a.error)
+        self.assertEqual(oo.ensure_token(), "at-1")
 
     def test_state_mismatch_ignored(self):
         a = oo.start_login()
@@ -265,6 +325,7 @@ class Login(Base):
         a = oo.start_login(ISSUED)
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(a.url).query))
         self.assertEqual(q.get("login_hint"), "me@example.com")
+        self.assertEqual(q["ext_agent_host_id"], oo.host_id())
         self.fake.nonce = a.nonce
         self.browser(a, client_id="oaiapp_other")
         self.assertIn("client_id", a.error)
@@ -296,6 +357,33 @@ class Login(Base):
         a = oo.start_login()
         self.browser(a, code=None, error="access_denied")
         self.assertIn("取消", a.error)
+
+
+class CacheDiag(Base):
+    def test_low_hit_is_unknown_and_diagnostics_logged(self):
+        from woof import cachediag
+        old = cachediag.LOG
+        self.addCleanup(setattr, cachediag, "LOG", old)
+        cachediag.LOG = Path(tempfile.mkdtemp(dir=TMP)) / "cache.jsonl"
+        sid = "cache-test-low-hit"
+        self.addCleanup(cachediag.forget, sid)
+        tok = cachediag.SESSION.set(sid)
+        self.addCleanup(cachediag.SESSION.reset, tok)
+        msgs = [{"role": "user", "content": "x"}]
+        cachediag.record("m", "sys", [], msgs, {"store": False})
+        cachediag.record("m", "sys", [], msgs, {"store": False})
+        cachediag.observe(response_id="resp_1", response_model="gpt-6.3-astra", service_tier="default",
+                          prompt_cache_diagnostics={"type": "unavailable"},
+                          input_transformations=[{"type": "reasoning_item_removed", "item_id": "rs_1", "reason": "prefix_mismatch"}],
+                          cache_write_reported=False)
+        cachediag.finish(sid, 20000, 0, 0)
+        rec = json.loads(cachediag.LOG.read_text(encoding="utf8").splitlines()[-1])
+        self.assertEqual((rec["where"], rec["result"]), ("low_hit", "low_hit"))
+        self.assertNotIn("服務商卻沒命中", rec.get("detail", ""))
+        self.assertEqual(rec["response_id"], "resp_1")
+        self.assertEqual(rec["prompt_cache_diagnostics"], {"type": "unavailable"})
+        self.assertEqual(rec["input_transformations"][0]["reason"], "prefix_mismatch")
+        self.assertIs(rec["cache_write_reported"], False)
 
 
 class Refresh(Base):
@@ -450,6 +538,150 @@ class Provider(Base):
         fc = [i for i in sent if i.get("type") == "function_call"][0]
         self.assertEqual(fc["namespace"], "woof")
         self.assertTrue(any(i.get("type") == "function_call_output" and i.get("call_id") == "call_1" for i in sent))
+
+    def test_gpt63_developer_and_completed_reasoning(self):
+        self.fake.responses = [("sse", [
+            {"type": "response.created", "response": {"id": "r2", "status": "in_progress"}},
+            {"type": "response.output_text.delta", "item_id": "m1", "output_index": 1, "content_index": 0, "delta": "好"},
+            {"type": "response.completed", "response": {
+                "id": "r2", "status": "completed", "model": "gpt-6.3-astra", "service_tier": "default",
+                "output": [
+                    {"type": "reasoning", "id": "rs_final", "summary": [{"type": "summary_text", "text": "最後補回"}],
+                     "encrypted_content": "enc_final"},
+                    {"type": "message", "id": "m1", "role": "assistant", "content": [{"type": "output_text", "text": "好"}]},
+                ],
+                "prompt_cache_diagnostics": {"type": "cache_hit"},
+                "input_transformations": [{"type": "reasoning_item_removed", "item_id": "rs_old", "reason": "prefix_mismatch"}],
+                "usage": {"input_tokens": 20, "output_tokens": 9,
+                          "input_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 4},
+                          "output_tokens_details": {"reasoning_tokens": 5}},
+            }},
+        ])]
+
+        async def go():
+            return [ev async for ev in self.prov.stream(
+                self.model(model="gpt-6.3-astra"), "你是 WOOF",
+                [{"role": "user", "content": [{"type": "text", "text": "hi"}]}], self.TOOLS, None)]
+
+        evs = asyncio.run(go())
+        body = self.bodies()[0]
+        self.assertNotIn("instructions", body)
+        self.assertEqual(body["input"][0], {"role": "developer", "content": [{"type": "input_text", "text": "你是 WOOF"}]})
+        self.assertEqual(body["input"][1]["role"], "user")
+        msg = [e for e in evs if e["type"] == "message"][-1]
+        think = [b for b in msg["content"] if b["type"] == "thinking"][0]
+        self.assertEqual(think["text"], "最後補回")
+        detail = think["details"][0]
+        self.assertEqual((detail["id"], detail["encrypted_content"]), ("rs_final", "enc_final"))
+        self.assertEqual(detail["summary"], [{"type": "summary_text", "text": "最後補回"}])
+
+        # 串流完全沒送 reasoning 事件，下一輪仍要帶回原樣的 reasoning item 與加密內容
+        self.fake.responses = [("sse", _done("OK"))]
+        history = [{"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                   {"role": "assistant", "content": msg["content"]}]
+
+        async def replay():
+            return [ev async for ev in self.prov.stream(self.model(model="gpt-6.3-astra"), "你是 WOOF", history, self.TOOLS, None)]
+
+        asyncio.run(replay())
+        sent = self.bodies()[1]["input"]
+        r = [i for i in sent if i.get("type") == "reasoning"][0]
+        self.assertEqual((r["id"], r["encrypted_content"]), ("rs_final", "enc_final"))
+        self.assertEqual(r["summary"], [{"type": "summary_text", "text": "最後補回"}])
+
+    def test_cache_affinity_and_ordered_replay(self):
+        from woof import cachediag
+        sid = "cache-test-tool-chain"
+        self.addCleanup(cachediag.forget, sid)
+        self.addCleanup(cachediag.SESSION.reset, cachediag.SESSION.set(sid))
+        output = [
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "sealed1", "summary": []},
+            {"type": "message", "id": "msg_1", "role": "assistant", "phase": "commentary",
+             "content": [{"type": "output_text", "text": "先看檔案"}]},
+            {"type": "reasoning", "id": "rs_2", "encrypted_content": "sealed2", "summary": []},
+            {"type": "function_call", "id": "fc_1", "namespace": "woof", "call_id": "call_1",
+             "name": "read_file", "arguments": '{"path":"a.txt"}'},
+        ]
+        self.fake.responses = [("sse", [
+            {"type": "response.output_item.added", "output_index": 3, "item": output[-1]},
+            {"type": "response.completed", "response": {"id": "resp_a", "status": "completed", "output": output}},
+        ]), ("sse", _done("完成")), ("sse", _done())]
+        history = [{"role": "user", "content": [{"type": "text", "text": "讀檔"}]}]
+        for i in range(3):
+            evs = self.run_stream(history, self.TOOLS, effort="high", model="gpt-6.3-astra")
+            msg = next(e for e in evs if e["type"] == "message")
+            history.append({"role": "assistant", "content": msg["content"], "meta": {"model": self.model()["id"]}})
+            if i == 0:
+                history.append({"role": "tool", "content": [{"type": "tool_result", "id": "call_1", "output": "test"}]})
+            else:
+                history.append({"role": "user", "content": [{"type": "text", "text": "下一題"}]})
+            history = json.loads(json.dumps(history))
+        posts = self.fake.posts("/v1/responses")
+        key = posts[0]["body"]["prompt_cache_key"]
+        self.assertRegex(key, r"^pck_[a-f0-9]{24}$")
+        for p in posts:
+            self.assertEqual((p["session"], p["body"]["prompt_cache_key"]), (key, key))
+            self.assertEqual(p["body"]["reasoning"]["context"], "all_turns")
+        first, second, third = (p["body"]["input"] for p in posts)
+        self.assertEqual(first, second[:len(first)])
+        self.assertEqual(second, third[:len(second)])
+        self.assertEqual([x.get("type") for x in second[2:]],
+                         ["reasoning", "message", "reasoning", "function_call", "function_call_output"])
+        self.assertEqual(second[3]["phase"], "commentary")
+        self.assertEqual(second[4]["encrypted_content"], "sealed2")
+        self.assertEqual(second[5], output[-1])
+
+    def test_cache_scope_and_manual_overrides(self):
+        from woof import cachediag
+        self.addCleanup(cachediag.SESSION.reset, cachediag.SESSION.set(None))
+        kw = {}
+        self.mod._cache_affinity(kw, "sys", True)
+        self.assertEqual(kw, {})
+        cachediag.SESSION.set("main")
+        self.mod._cache_affinity(kw, "sys", False)
+        self.assertNotIn("extra_headers", kw)
+        for sid, sys, tools in [("child", "sys", []), ("main", "new", []), ("main", "sys", self.TOOLS)]:
+            cachediag.SESSION.set(sid)
+            other = {"tools": tools}
+            self.mod._cache_affinity(other, sys, True)
+            self.assertNotEqual(other["prompt_cache_key"], kw["prompt_cache_key"])
+        custom = {"extra_body": {"prompt_cache_key": "my-key"}}
+        self.mod._cache_affinity(custom, "sys", True)
+        self.assertNotIn("prompt_cache_key", custom)
+        self.assertEqual(custom["extra_headers"]["session-id"], "my-key")
+        self.assertFalse(self.mod._all_turns(self.model(auth="", base_url="https://api.openai.com.example/v1")))
+        self.assertTrue(self.mod._all_turns(self.model(auth="", base_url="https://api.openai.com/v1")))
+
+    def test_replay_isolation_and_echo_settings(self):
+        model = self.model(model="gpt-6.3-astra", chatgpt_account=ISSUED)
+        detail = {"type": "reasoning", "id": "rs_test", "encrypted_content": "opaque", "summary": []}
+        thinking = {"type": "thinking", "text": "", "details": [detail], "responses_scope": self.mod._response_scope(model)}
+        msgs = [{"role": "assistant", "content": [thinking, {"type": "text", "text": "ok"}], "meta": {"model": model["id"]}},
+                {"role": "user", "content": [{"type": "text", "text": "again"}]}]
+        self.assertEqual(self.mod._to_responses(msgs, False, "all", model)[0], detail)
+        self.assertNotIn("reasoning_details", self.mod._to_chat(msgs, False, "all")[0])
+        for changes in ({"chatgpt_account": "b"}, {"model": "gpt-6.2-sol"}, {"id": "other"}):
+            self.assertFalse(any(x.get("type") == "reasoning" for x in
+                                 self.mod._to_responses(msgs, False, "all", {**model, **changes})))
+        self.fake.responses = [("sse", _done()), ("sse", _done())]
+        for echo in ("turn", "off"):
+            self.run_stream(msgs, model=model["model"], echo_reasoning=echo)
+            body = self.bodies()[-1]
+            self.assertNotIn("context", body.get("reasoning", {}))
+            self.assertEqual("include" in body, echo == "turn")
+            self.assertFalse(any(x.get("type") == "reasoning" for x in body["input"]))
+
+    def test_context_rejected_preserves_effort(self):
+        self.fake.responses = [
+            ("status", 400, {"error": {"code": "subscription_sharing_unsupported_capability",
+                                       "param": "reasoning.context", "message": "unsupported reasoning.context"}}),
+            ("sse", _done()), ("sse", _done())]
+        for _ in range(2):
+            self.run_stream([{"role": "user", "content": [{"type": "text", "text": "hi"}]}], effort="high")
+        first, retry, later = self.bodies()
+        self.assertEqual(first["reasoning"]["context"], "all_turns")
+        self.assertEqual(retry["reasoning"], {"effort": "high", "summary": "auto"})
+        self.assertEqual(retry, later)
 
     def test_401_refreshes_once(self):
         self.fake.access = "rotated-elsewhere"   # 伺服器端 token 已失效

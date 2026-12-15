@@ -1141,17 +1141,6 @@ async def get_settings():
     }
 
 
-def _read_keys_raw() -> dict:
-    import tomllib
-
-    from .config import KEYS_PATH
-
-    try:
-        return tomllib.loads(KEYS_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
 def _clamp_int(v, lo: int, hi: int, dflt: int) -> int:
     try:
         return max(lo, min(hi, int(float(v))))
@@ -1264,27 +1253,13 @@ async def put_settings(body: dict):
             del cfg["aux"][task]
     if "disabled_tools" in body:
         cfg["disabled_tools"] = sorted({str(x) for x in body["disabled_tools"] if x})
+    from .config import settings_keys
+    try:
+        pools = settings_keys(body["keys"]) if "keys" in body else None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     save_config(cfg)
-
-    if "keys" in body:
-        existing = load_keys()
-        pools: dict[str, list[dict]] = {}
-        for item in body["keys"]:
-            pool = (item.get("pool") or "").strip()
-            if not pool:
-                continue
-            key = item.get("key") or ""
-            if not key:
-                # 沒重填就沿用同一池、同一標籤的舊值；解不開的（換過電腦）也原樣留著，不偷偷刪掉
-                want = item.get("orig_label") or item.get("label")
-                old = next((e for e in existing.get(pool, []) if e.get("label") == want), None)
-                if old:
-                    key = old["key"]
-                else:
-                    raw = _read_keys_raw().get(pool) or []
-                    key = next((str(e.get("key") or "") for e in raw if isinstance(e, dict) and e.get("label") == want), "")
-            if key:
-                pools.setdefault(pool, []).append({"label": item.get("label") or "主要", "key": key})
+    if pools is not None:
         save_keys(pools)
 
     REG.load_all()
@@ -1294,9 +1269,55 @@ async def put_settings(body: dict):
 
 # ── ChatGPT 方案額度（Sign in with ChatGPT） ────────────────────────────────
 
+@app.get("/api/chatgpt/limits")
+async def chatgpt_limits(force: int = 0):
+    from . import chatgpt_quota
+    return await chatgpt_quota.query(force=bool(force))
+
+
 @app.get("/api/chatgpt/status")
 async def chatgpt_status():
-    return await asyncio.to_thread(openai_oauth.status)
+    from . import codex_quota
+    st = await asyncio.to_thread(openai_oauth.status)
+    st["quota"] = await asyncio.to_thread(codex_quota.status)
+    return st
+
+
+@app.get("/api/chatgpt/quota/status")
+async def codex_quota_status():
+    from . import codex_quota
+    return await asyncio.to_thread(codex_quota.status)
+
+
+@app.post("/api/chatgpt/quota/login/start")
+async def codex_quota_login_start():
+    """開始獨立 Codex OAuth 額度授權；前端開回傳的授權網址。"""
+    from . import codex_quota
+    try:
+        a = await asyncio.to_thread(codex_quota.start_login)
+    except Exception as e:
+        raise HTTPException(400, str(e)) from e
+
+    async def _ended():
+        await asyncio.to_thread(a.done.wait, codex_quota.LOGIN_TIMEOUT_S + 5)
+        await broadcast({"type": "chatgpt_login"})
+    t = asyncio.create_task(_ended())
+    _CGPT_WAIT.add(t)
+    t.add_done_callback(_CGPT_WAIT.discard)
+    return {"url": a.url}
+
+
+@app.post("/api/chatgpt/quota/login/cancel")
+async def codex_quota_login_cancel():
+    from . import codex_quota
+    await asyncio.to_thread(codex_quota.cancel_login)
+    return {"ok": True}
+
+
+@app.post("/api/chatgpt/quota/logout")
+async def codex_quota_logout():
+    from . import codex_quota
+    return await asyncio.to_thread(codex_quota.logout)
 
 
 _CGPT_WAIT: set = set()   # 等登入結束再推事件的背景工作（留參照，免得被回收）
@@ -1497,14 +1518,18 @@ async def probe_vendor(body: dict):
     provider = body.get("provider")
     if body.get("auth") == "chatgpt_plan":
         st = await asyncio.to_thread(openai_oauth.status)
-        if not st.get("logged_in"):
+        cid = str(body.get("chatgpt_account") or "")
+        account = next((a for a in st["accounts"] if a["client_id"] == cid), None) if cid else st.get("active")
+        if not account or not account.get("logged_in"):
             return {"ok": False, "models": [], "message": "還沒用 ChatGPT 登入"}
         try:
-            items = await asyncio.to_thread(openai_oauth.list_models, str(body.get("chatgpt_account") or ""))
+            items = await asyncio.to_thread(openai_oauth.list_models, account["client_id"])
         except Exception as e:
             return {"ok": False, "models": [], "message": f"ChatGPT 已登入，但取模型清單失敗：{e}"}
-        email = (st.get("active") or {}).get("email") or ""
-        return {"ok": True, "models": [it["id"] for it in items],
+        email = account.get("email") or ""
+        models = [{"id": it["id"], "name": it.get("label") or it["id"],
+                   "context": (it.get("raw") or {}).get("context_window")} for it in items]
+        return {"ok": True, "models": models,
                 "message": f"已連上 {email} 的 ChatGPT 方案，{len(items)} 個模型"}
     if provider == "claude_cli":
         path = shutil.which("claude")
@@ -1667,6 +1692,8 @@ async def _auto_discover_on_start():
     from . import limits
     asyncio.create_task(limits.refresh_local_all([m for m in REG.config.get("models", []) if m.get("provider") == "openai_compat"]))
     asyncio.create_task(_watch_bg_tasks())
+    from . import codex_quota
+    asyncio.create_task(codex_quota.poll_loop())
     asyncio.create_task(cron.loop(_cron_run, broadcast))
     asyncio.create_task(_snapshot_housekeeping())
 
@@ -2981,11 +3008,12 @@ async def set_session_tool(sid: str, body: dict):
     add = [x for x in (st.get("tools_add") or []) if x != name]
     glob_off = name in disabled_tools()
     when = body.get("when")
+    if when == "now":
+        st["tools_revision"] = int(st.get("tools_revision") or 0) + 1
     if body.get("on") and when == "compress":
         # 先用 tool_call、壓縮時正式加入：工具清單不動（快取不斷）
         off = off0
-        if (glob_off and name not in on) or name in off0:
-            add.append(name)
+        add.append(name)
     elif body.get("on"):
         if glob_off and name not in on:
             on.append(name)

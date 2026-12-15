@@ -201,31 +201,39 @@ function renderTabbar() {
   }).join('') + '<span class="tabnew" data-tabnew title="開新分頁：新對話，或挑一個對話">＋</span>'
     + `<span class="tabsp${S.split ? ' on' : ''}" data-split title="並排另一個對話">${ico('split')}</span>`;
 }
-// 切到某個分頁：第一次或換過對話才抓訊息，之後整組重畫
+// 先顯示分頁，再載入紀錄；晚回來的歷史只更新自己的分頁。
 async function showTab(i, fresh) {
   S.tab = i;
-  const t = tab();
+  const t = tab(), sid = t.sid;
   S.progTop = null; S.lastTop = null;
-  if (fresh) { t.loaded = false; t.top = 0; t.follow = true; }
-  if (t.sid && !t.loaded) await loadTab(t);
-  localStorage.setItem('woof.sid', t.sid || '');
+  if (fresh) { t.loaded = false; t.loadRequest = null; }
+  t.loadError = '';
+  const needsLoad = !!sid && !t.loaded;
+  localStorage.setItem('woof.sid', sid || '');
+  input.value = t.text || '';
   showView('chat');
   renderAll();
-  input.value = t.text || '';
+  if (!t.page) { renderAttach(); $('#input').focus(); }
   autosize();
-  const top = t.top || 0;
-  requestAnimationFrame(() => {
-    const c = $('#chat'); if (!c) return;
-    if (t.follow) stickBottom(); else if (top) c.scrollTop = top;
+  const visible = () => S.tabs[S.tab] === t && t.sid === sid && $('#chatView').style.display !== 'none';
+  const scroll = () => requestAnimationFrame(() => {
+    if (!visible()) return;
+    const c = $('#chat');
+    if (t.follow) stickBottom(); else if (t.top) c.scrollTop = t.top;
     updateToBottom();
   });
+  if (!needsLoad) { scroll(); return; }
+  try { await loadTab(t); }
+  catch (e) {
+    if (!visible()) return;
+    t.loadError = e.message || String(e);
+  }
+  if (visible()) { renderChat(); renderTaskBar(); renderFiles(); scroll(); }
 }
 async function switchTab(i) {
   if (!S.tabs[i]) return;
-  if (i === S.tab) { const t = tab(); if (!t.loaded) { await loadTab(t); renderAll(); } return; }
   draftFlush();
   await showTab(i);
-  $('#input').focus();
 }
 function closeTab(i) {
   if (!S.tabs[i]) return;
@@ -272,13 +280,29 @@ function openInTab(sid) {
 }
 async function loadTab(t) {
   const sid = t.sid;
+  if (!sid) { t.msgs = []; t.loaded = true; return; }
+  if (t.loadRequest?.sid === sid) return t.loadRequest.promise;
+  const req = { sid, promise: null }, before = new Set(t.msgs.map((m) => m.id));
+  const current = () => t.sid === sid && t.loadRequest === req;
+  t.loadRequest = req;
   api('GET', '/api/sessions/' + sid + '/tasks')
-    .then((x) => { S.todos[sid] = x.todos || []; S.planOn[sid] = !!x.plan; S.gate[sid] = x.gate || 'off'; if (tab() === t) renderTaskBar(); })
+    .then((x) => { S.todos[sid] = x.todos || []; S.planOn[sid] = !!x.plan; S.gate[sid] = x.gate || 'off'; if (tab() === t && t.sid === sid) renderTaskBar(); })
     .catch(() => {});
-  t.msgs = sid ? await api('GET', `/api/sessions/${sid}/messages`) : [];
-  t.loaded = true;
-  const s = S.sessions.find((x) => x.id === sid);
-  if (s && s.engine_state && s.engine_state.usage && !S.usage[sid]) S.usage[sid] = s.engine_state.usage;
+  req.promise = (async () => {
+    const msgs = await api('GET', `/api/sessions/${sid}/messages`);
+    if (!current()) return;
+    const ids = new Set(msgs.map((m) => m.id));
+    // 合併歷史快照與請求期間新到的串流訊息，同一則只留一份。
+    t.msgs = msgs.concat(t.msgs.filter(m => {
+      if (before.has(m.id) || ids.has(m.id)) return false;
+      ids.add(m.id); return true;
+    }));
+    t.loaded = true;
+    const s = S.sessions.find((x) => x.id === sid);
+    if (s && s.engine_state && s.engine_state.usage && !S.usage[sid]) S.usage[sid] = s.engine_state.usage;
+  })();
+  try { await req.promise; }
+  finally { if (current()) t.loadRequest = null; }
 }
 function renderAll() {
   renderSessions(); renderTitle(); renderModelSelect(); renderChat(); renderComposer(); renderMeter(); renderFiles(); saveTabs();
@@ -999,16 +1023,38 @@ function md(text, live) {
 }
 
 // ------------------------------------------------------------------ WebSocket
+async function restoreConnection(ws, attempt = 0) {
+  if (S.ws !== ws || ws.readyState !== 1) return;
+  try {
+    await Promise.all([loadSessions(), refreshState()]);
+    if (S.ws === ws && ws.readyState === 1) resumeQueuedSends();
+  } catch (e) {
+    if (attempt < 3) setTimeout(() => restoreConnection(ws, attempt + 1), 1000 * (attempt + 1));
+    else notify('warn', '請重新整理連線', '排隊訊息仍在，等待同步對話狀態。');
+  }
+}
 function connect() {
   const ws = new WebSocket(`${BASE ? BASE.replace(/^http/, 'ws') : 'ws://' + location.host}/ws?token=${TOKEN}`);
   S.ws = ws;
   ws.onopen = () => {
     connect.wait = 500;
-    if (connect.lost) { connect.lost = false; notify('ok', '已重新連上後端'); loadSessions(); if (S.sid) openSession(S.sid); }
-    refreshState(); loadCron();
+    if (connect.lost) {
+      connect.lost = false; notify('ok', '已重新連上後端');
+      // 斷線期間每個分頁都可能有新訊息。先補目前分頁，其餘切回時補。
+      for (const t of S.tabs) if (t.sid) { t.loaded = false; t.loadRequest = null; }
+      restoreConnection(ws);
+      const t = tab(), sid = t.sid;
+      if (sid) loadTab(t).then(() => {
+        if (tab() === t && t.sid === sid && $('#chatView').style.display !== 'none') { renderChat(); renderFiles(); }
+      }).catch(e => {
+        if (t.sid === sid) { t.loadError = e.message; if (tab() === t) renderChat(); }
+      });
+    } else refreshState();
+    loadCron();
   };
   ws.onmessage = (e) => onEvent(JSON.parse(e.data));
   ws.onclose = () => {
+    if (S.ws !== ws) return;
     S.ws = null;
     if (!connect.lost) { connect.lost = true; notify('warn', '和後端的連線中斷', '正在自動重連…'); }
     setTimeout(connect, connect.wait = Math.min((connect.wait || 500) * 2, 8000));
@@ -1019,7 +1065,8 @@ function wsSend(obj) {
   const s = JSON.stringify(obj);
   // 超過後端上限會被直接斷線、訊息也丟了：先擋下來，內容留在輸入框
   if (s.length > WS_MAX) { notify('error', '這則訊息太大，沒有送出', `圖片合計約 ${fmtBytes(s.length)}，一次最多約 ${fmtBytes(WS_MAX)}。少放幾張圖再送。`); return false; }
-  S.ws.send(s); return true;
+  try { S.ws.send(s); return true; }
+  catch { notify('error', '和後端的連線中斷', '訊息沒送出，重新連上後再送一次。'); return false; }
 }
 
 // 每個對話最近一次有動靜的時間與內容：背景子代理、審核在跑但畫面沒在閃時，用它告訴使用者「還在動」
@@ -1107,6 +1154,7 @@ function onEvent(ev) {
       petEvent(ev.pet, ev.history);
       break;
     case 'run_start':
+      QUEUE_PAUSED.delete(sid);
       S.running.add(sid); S.live[sid] = { thinking: '', text: '' }; delete S.errors[sid];
       renderSessions(); if (sid === S.sid) { renderChat(); renderComposer(); renderTaskBar(); }
       break;
@@ -1136,7 +1184,8 @@ function onEvent(ev) {
       for (const t of Object.values(S.tools)) if (t.sid === sid && t.running) { t.running = false; t.stopped = ev.status === 'stopped'; }
       delete S.srvQ[sid];
       renderSessions(); if (sid === S.sid) { renderChat(); renderComposer(); renderTaskBar(); }
-      if (ev.status !== 'stopped' || S.interrupting[sid]) { delete S.interrupting[sid]; drainQueue(sid); }
+      if (ev.status === 'stopped' && !S.interrupting[sid]) QUEUE_PAUSED.add(sid);
+      else { QUEUE_PAUSED.delete(sid); delete S.interrupting[sid]; drainQueue(sid); }
       refreshKeys(); refreshTasks(); refreshCtxPanel();
       break;
     case 'delta': {
@@ -1152,7 +1201,12 @@ function onEvent(ev) {
       if (sid === S.sid) scheduleLive();
       break;
     }
-    case 'message':
+    case 'message': {
+      const target = tabOf(sid);
+      if (target && ev.message.id != null && target.msgs.some(m => m.id === ev.message.id)) {
+        if (ev.message.role === 'assistant') { delete S.wait[sid]; delete S.live[sid]; if (sid === S.sid) renderChat(); }
+        break;
+      }
       if (ev.message.role === 'assistant') delete S.wait[sid];   // 這個請求回完了：計時停掉，下一個請求會再送 step_wait
       // 思考過程中是展開的，commit 成訊息後沿用：不然模型一動，剛才看到一半的思考就自己收起來
       if (sid === S.sid && ev.message.role === 'assistant' && typeof ev.message.id === 'number'
@@ -1180,6 +1234,7 @@ function onEvent(ev) {
       }
       renderTabbar();
       break;
+    }
     case 'tool_start':
       S.tools[ev.id] = { sid, name: ev.name, args: ev.args, out: '', running: true, t0: Date.now() };
       if (sid === S.sid) renderChat();
@@ -1316,6 +1371,7 @@ function onEvent(ev) {
       break;
     case 'chatgpt_login':
       if ($('#chatgptBox')) renderChatGPT();
+      if ($('#paneKeys.on')) loadPlan(true);
       break;
     case 'cron_changed':
       if ($('#cronView').classList.contains('on') && !document.querySelector('.modal-bg')) renderCronView(); else loadCron();
@@ -1367,24 +1423,23 @@ async function loadWorkdir() {
   if (FT.root !== S.workdir) { FT.root = S.workdir; FT.open = new Set(); FT.cache.clear(); if (paneOn('paneFiles')) loadTree(); }
 }
 
-async function openSession(sid) {
-  // 側邊欄按一下：這個對話已經開在某個分頁就切過去，不然就用目前這個分頁開
+async function openSession(sid, refresh = false) {
+  // 回到已開啟的對話，沿用畫面上的串流、歷史和捲動位置。
   const open = tabOf(sid);
-  if (open && open !== tab()) { await switchTab(S.tabs.indexOf(open)); return; }
+  if (open) {
+    draftFlush();
+    return showTab(S.tabs.indexOf(open), refresh);
+  }
   draftFlush();
   leavePage();
   const t = tab();
   attPark(t);
-  t.sid = sid; t.msgs = []; t.loaded = false; t.top = 0; t.follow = true;
+  t.sid = sid; t.msgs = []; t.loaded = !sid; t.loadRequest = null; t.top = 0; t.follow = true;
   attLoad(t); renderAttach();
-  t.text = draftGet(sid); input.value = t.text; autosize();
-  if (sid && !cur()) await loadSessions().catch(() => {});
-  localStorage.setItem('woof.sid', sid || '');
-  if (sid) await loadTab(t); else t.loaded = true;
-  showView('chat');
-  renderAll();
-  if (S.follow) requestAnimationFrame(() => { const c = $('#chat'); if (c) stickBottom(); });
-  $('#input').focus();
+  t.text = draftGet(sid);
+  const ready = showTab(S.tab);
+  if (sid && !cur()) loadSessions().catch(() => {});
+  await ready;
 }
 
 function newSession() {
@@ -1572,7 +1627,8 @@ function ftsHtml(f) {
     + `<small>${h.role === 'user' ? '你' : h.role === 'tool' ? '工具結果' : '助理'} · ${fmtTime(h.created)}${h.archived ? ' · 已封存' : ''}</small></div>`).join('');
 }
 async function gotoHit(sid, mid, q) {
-  if (S.sid !== sid) await openSession(sid);
+  await openSession(sid);
+  if (S.sid !== sid) return;
   const chat = $('#chat');
   const first = S.msgs.find((m) => typeof m.id === 'number' && !chat.querySelector(`[data-mid="${m.id}"]`) && m.id <= mid);
   if (first && chatFrom() > 0) { S.chatShow[S.sid] = S.msgs.length; S.follow = false; renderChat(); }
@@ -2827,9 +2883,16 @@ function restoreChatSel(chat, x, carry) {
   if (a && f) try { window.getSelection().setBaseAndExtent(a[0], a[1], f[0], f[1]); } catch { /* 選回不去就算了 */ }
 }
 function renderChat(scrollBottom) {
+  if ($('#chatView').style.display === 'none') return;
   if (CHAT_DRAG) { CHAT_LATE = { bottom: !!(scrollBottom || (CHAT_LATE && CHAT_LATE.bottom)) }; return; }
   renderTaskBar();
   const chat = $('#chat');
+  if (S.sid && !tab().loaded && !S.msgs.length) {
+    const error = tab().loadError;
+    chat.innerHTML = error ? `<div class="blank">對話載入失敗：${esc(error)}<br>點一下側邊欄的對話重試。</div>`
+      : '<div class="blank" role="status">正在載入對話…</div>';
+    return;
+  }
   if (scrollBottom) S.follow = true;
   // ask 卡片在對話串裡，重畫時把還沒送出的答案跟焦點留著，不要打一半被清掉
   const askFocus = document.activeElement && document.activeElement.closest && document.activeElement.closest('[data-askin]');
@@ -3150,7 +3213,7 @@ async function msgAction(act, el) {
     try {
       const r = await api('POST', `/api/sessions/${S.sid}/rewind`, { message_id: +el.dataset.mid });
       notify('ok', '已回溯', `刪掉之後的 ${r.removed} 則訊息`);
-      await openSession(S.sid);
+      await openSession(S.sid, true);
     } catch (e) { notify('error', '回溯失敗', e.message); }
     return;
   }
@@ -3359,9 +3422,10 @@ let liveRaf = 0;
 // 執行中的工具每秒更新經過時間（只改那個小字，不重畫）
 setInterval(() => { for (const e of document.querySelectorAll('.tool .st-run .el[data-t0]')) { const s = Math.floor((Date.now() - Number(e.dataset.t0)) / 1000); if (s >= 2) e.textContent = ` ${s} 秒`; } }, 1000);
 function scheduleLive() {
-  if (liveRaf) return;
+  if ($('#chatView').style.display === 'none' || liveRaf) return;
   liveRaf = requestAnimationFrame(() => {
     liveRaf = 0;
+    if ($('#chatView').style.display === 'none') return;
     const lv = $('#live');
     if (!lv) {   // 保險：找不到即時區塊時最多每秒整串重畫一次
       const now = performance.now();
@@ -3557,7 +3621,7 @@ async function send() {
   input.value = ''; S.attach = []; S.files = []; renderAttach(); autosize();
   draftFlush(); if (wasNew) draftPut(null, '');
 }
-function stop() { if (isBusy(S.sid)) wsSend({ type: 'stop', session_id: S.sid }); }
+function stop() { if (isBusy(S.sid) && wsSend({ type: 'stop', session_id: S.sid })) QUEUE_PAUSED.add(S.sid); }
 // 子代理：只停那一條，不影響主對話
 function stopSub(sid) {
   wsSend({ type: 'stop', session_id: sid });
@@ -3846,7 +3910,8 @@ function queueMsg() {
   if (!text && !S.attach.length && !(S.files || []).length) return;
   if (filesNotReady()) return;
   (S.queue[S.sid] = S.queue[S.sid] || []).push({
-    text: withFileRefs(text), images: S.attach.slice(), files: upFilesOf(S.files),
+    text: withFileRefs(text), draft: input.value, images: S.attach.slice(),
+    files: upFilesOf(S.files), draftFiles: (S.files || []).slice(),
   });
   input.value = ''; S.attach = []; S.files = []; renderAttach(); autosize(); renderQueue(); draftFlush();
 }
@@ -3868,24 +3933,53 @@ function renderQueue() {
     + `<span class="ib" data-qdel="${i}" title="刪除">${ico('trash')}</span></div>`).join('') : '';
 }
 $('#queueBox').addEventListener('click', (e) => {
-  const q = (S.sid && S.queue[S.sid]) || [];
+  const sid = S.sid, q = (sid && S.queue[sid]) || [];
   const ins = e.target.closest('[data-qins]'), del = e.target.closest('[data-qdel]'), ed = e.target.closest('[data-qedit]');
-  if (ed) { const it = q.splice(Number(ed.dataset.qedit), 1)[0]; renderQueue(); if (it) { input.value = it.text || ''; S.attach = it.images || []; renderAttach(); autosize(); draftFlush(); input.focus(); } return; }
-  if (ins) { const it = q.splice(Number(ins.dataset.qins), 1)[0]; renderQueue(); if (it) wsSend({ type: 'send', session_id: S.sid, text: it.text, images: it.images || [], files: it.files || [] }); }
+  if (ed) {
+    const it = q.splice(Number(ed.dataset.qedit), 1)[0];
+    if (it) {
+      input.value = [input.value, it.draft ?? it.text].filter(Boolean).join(NL + NL);
+      S.attach = [...S.attach, ...(it.images || [])];
+      S.files = [...(S.files || []), ...(it.draftFiles || it.files || [])];
+      renderAttach(); autosize(); draftFlush(); input.focus();
+    }
+    renderQueue();
+    return;
+  }
+  if (ins) { sendQueued(sid, q[Number(ins.dataset.qins)]); return; }
   if (del) { q.splice(Number(del.dataset.qdel), 1); renderQueue(); }
 });
-function drainQueue(sid) {
-  const q = S.queue[sid]; if (!q || !q.length) return;
-  const it = q.shift();
+const QUEUE_TIMERS = new Map(), QUEUE_PAUSED = new Set();
+function sendQueued(sid, it) {
+  const q = S.queue[sid];
+  if (!it || !q || !q.includes(it)) return false;
+  if (!wsSend({ type: 'send', session_id: sid, text: it.text, images: it.images || [], files: it.files || [] })) return false;
+  q.splice(q.indexOf(it), 1);
   if (sid === S.sid) renderQueue();
-  setTimeout(() => wsSend({ type: 'send', session_id: sid, text: it.text, images: it.images || [], files: it.files || [] }), 300);
+  return true;
+}
+function drainQueue(sid) {
+  if (!S.queue[sid]?.length || QUEUE_TIMERS.has(sid)) return;
+  QUEUE_TIMERS.set(sid, setTimeout(() => {
+    QUEUE_TIMERS.delete(sid);
+    const it = S.queue[sid]?.[0];
+    if (!it || isBusy(sid) || QUEUE_PAUSED.has(sid) || S.ws?.readyState !== 1) return;
+    sendQueued(sid, it);
+  }, 300));
+}
+function resumeQueuedSends() {
+  // 重連時可能已錯過 run_end。只接續仍在本機排隊、對話已空閒的項目。
+  for (const [sid, q] of Object.entries(S.queue)) {
+    const session = S.sessions.find(s => s.id === sid);
+    if (q?.length && session && !session.busy && !isBusy(sid) && !QUEUE_PAUSED.has(sid)) drainQueue(sid);
+  }
 }
 
 // ---- 用量（今天／7 天／30 天／此對話）
 S.usageRange = S.usageRange || 'today';
 function usageCardHtml() {
   const r = S.usageRange;
-  return `<div class="qcard usage-card"><div class="qtop"><div class="qhd"><b>用量</b><small>本機紀錄，每次模型呼叫算一次</small></div></div>`
+  return `<div class="qcard usage-card"><div class="qtop"><div class="qhd"><b>用量</b><small>本機紀錄，依模型回報的用量統計</small></div></div>`
     + `<div class="qbody"><div class="seg useg">${[['today', '今天'], ['7d', '7 天'], ['30d', '30 天'], ['session', '此對話']].map(([k, l]) => `<b class="${r === k ? 'on' : ''}" data-urange="${k}">${l}</b>`).join('')}</div>`
     + `<div id="usageBox">讀取中…</div></div></div><div id="budgetBox"></div>`;
 }
@@ -3945,16 +4039,17 @@ async function loadUsage() {
   const k = (n) => fmtCount(n);
   const maxd = Math.max(1, ...u.daily.map((d) => d.input_tokens + d.output_tokens));
   const pct = (a, b) => (b > 0 ? Math.round(a / b * 100) : 0);
-  const hit = pct(u.cache_read, u.input_tokens);
+  const hit = u.input_tokens ? pct(u.cache_read, u.input_tokens) + '%' : '—';
+  const thinking = (v) => !v.reasoning_calls ? '思考明細未提供' : `其中思考 ${f(v.reasoning_tokens)} tokens（${v.reasoning_calls}/${v.calls} 次有明細）`;
   renderBudget(u.budget);
   const costTip = (u.unpriced || []).length ? `沒填單價、沒算進去：${u.unpriced.map((x) => (modelOf(x) || {}).label || x).join('、')}` : '依模型單價計算';
   box.innerHTML = `<div class="uhead"><div class="uhero" title="${f(u.input_tokens + u.output_tokens)} tokens"><b>${k(u.input_tokens + u.output_tokens)}</b><small>tokens・${f(u.calls)} 次呼叫${u.cost ? `・<span title="${esc(costTip)}">約 ${money(u.cost)}</span>` : ''}</small></div>
       <div class="usplit"><span title="${f(u.input_tokens)}">輸入 <b>${k(u.input_tokens)}</b></span><span title="${f(u.output_tokens)}">輸出 <b>${k(u.output_tokens)}</b></span>`
-    + `<span title="輸入裡有 ${f(u.cache_read)} tokens 是讀快取（便宜很多）">快取命中 <b>${hit}%</b></span></div></div>`
+    + `<span title="輸入裡有 ${f(u.cache_read)} tokens 是讀快取（便宜很多）">快取命中 <b>${hit}</b></span></div><div class="uthink" title="思考是輸出的子項，不另加總">${thinking(u)}</div></div>`
     + (u.daily.length > 1 ? `<div class="udays">${u.daily.map((d) => `<div class="uday" title="${esc(d.day)}：${f(d.input_tokens + d.output_tokens)} tokens・${f(d.calls)} 次"><span><i style="height:${Math.max(6, Math.round((d.input_tokens + d.output_tokens) / maxd * 100))}%"></i></span><small>${esc(d.day.slice(5).replace('-', '/'))}</small></div>`).join('')}</div>` : '')
     + (u.by_model.length ? `<div class="umodels">${u.by_model.map((m) => {
       const tot = m.input_tokens + m.output_tokens; const top = u.by_model[0].input_tokens + u.by_model[0].output_tokens;
-      return `<div class="umrow" title="輸入 ${f(m.input_tokens)}（快取 ${pct(m.cache_read, m.input_tokens)}%）・輸出 ${f(m.output_tokens)}">
+      return `<div class="umrow" title="${esc((modelOf(m.model) || {}).label || m.model)} · 輸入 ${f(m.input_tokens)}（快取 ${pct(m.cache_read, m.input_tokens)}%）・輸出 ${f(m.output_tokens)} · ${thinking(m)}">
         <span class="uml">${esc((modelOf(m.model) || {}).label || m.model)}</span><span class="umn">${k(tot)}</span><span class="umc">${m.cost != null ? money(m.cost) : f(m.calls) + ' 次'}</span>
         <i class="umbar"><i style="width:${Math.max(2, Math.round(tot / Math.max(1, top) * 100))}%"></i></i></div>`;
     }).join('')}</div>`
@@ -3981,7 +4076,7 @@ async function renderToolsSet(box) {
   const byP = {};
   for (const t of tools) (byP[t.plugin] = byP[t.plugin] || []).push(t);
   const onCount = tools.filter((t) => t.enabled).length;
-  const onTok = tools.filter((t) => t.enabled).reduce((a, t) => a + (t.tokens_est || 0), 0);
+  const onTok = tools.filter((t) => t.sent ?? t.enabled).reduce((a, t) => a + (t.tokens_est || 0), 0);
   box.innerHTML = `<div class="sk-top" data-f="tAll"><span>共 ${tools.length} 個工具，已啟用 ${onCount} 個，啟用中約 ${onTok.toLocaleString()} tokens</span>`
     + `<span class="grow"></span><button class="btn sm" data-tools="allon">全部啟用</button><button class="btn sm" data-tools="alloff">全部停用</button></div>`
     + `<div class="pf-meta"><small>關掉一個工具只是模型不能呼叫它；系統提示裡的內容（記憶檔、使用者偏好等）照樣在，不會因此消失。</small></div>`
@@ -4107,7 +4202,7 @@ function cpToolSw(t) {
   const on = t.enabled && !t.drop_pending;
   const can = t.enabled || t.reason === '設定中停用' || t.session_off;
   const pend = t.drop_pending || t.add_pending;
-  const tip = t.drop_pending ? '下次壓縮時關；按一下取消' : t.add_pending ? '先用 tool_call，下次壓縮時正式加入；按一下取消'
+  const tip = t.drop_pending ? '下次壓縮時關；按一下取消' : t.add_pending ? '下次壓縮時打開；按一下取消'
     : !can ? `${t.reason}，要到對應的設定改` : on ? '這個對話關掉' : '這個對話打開';
   const act = !can ? 'noop' : t.drop_pending ? 'toolKeep' : t.add_pending ? 'toolUnadd' : on ? 'toolOff' : 'toolOn';
   return `<span class="sw sm cp-sw${on || t.add_pending ? ' on' : ''}${pend ? ' pend' : ''}${can ? '' : ' dis'}" data-cp="${act}" data-tn="${esc(t.name)}" title="${esc(tip)}"></span>`;
@@ -4145,7 +4240,7 @@ function renderCtxPanel() {
   const base = partsAll.length ? partsAll[0].text : (d.effective || '');
   const partsList = partsAll.slice(1);
   const tools = d.tools || [];
-  const onTools = tools.filter((t) => t.enabled && !t.deferred).length;
+  const onTools = tools.filter((t) => t.sent ?? (t.enabled && !t.deferred)).length;
   const nDefer = tools.filter((t) => t.deferred).length;
   const fz = d.frozen;
   const auxRows = d.aux || [];
@@ -4202,10 +4297,10 @@ function renderCtxPanel() {
       ${d.told && d.told.seq ? `<small class="cp-note">這個對話已附過 ${d.told.seq} 次設定變更，最近一次在 ${new Date(d.told.at * 1000).toLocaleString()}。</small>` : ''}
     </div>
     <div class="cp-sec">
-      <div class="cp-sh"><b>本回合工具</b><span class="pr-badge">${onTools} / ${tools.length} 個會送出${nDefer ? `・${nDefer} 個延遲載入` : ''}・約 ${tools.filter((t) => t.enabled).reduce((a, t) => a + (t.tokens_est || 0), 0).toLocaleString()} tokens</span></div>
+      <div class="cp-sh"><b>本回合工具</b><span class="pr-badge">${onTools} / ${tools.length} 個會送出${nDefer ? `・${nDefer} 個延遲載入` : ''}・約 ${tools.filter((t) => t.sent ?? t.enabled).reduce((a, t) => a + (t.tokens_est || 0), 0).toLocaleString()} tokens</span></div>
       <small class="cp-note">模型這一回合真正看得到的工具。灰色的是被排除，後面寫原因。每個工具的「字元」是名稱、說明與參數結構的 JSON 長度；tok 是粗估（英文約 4 字元 1 token，中文約 1.5 字元 1 token），實際計費以模型回報為準。</small>
-      <small class="cp-note">右邊的開關只改這個對話，新對話照「設定 → 工具」。工具清單在快取最前面，換清單那一則整段對話要重算一次。打開建議選「先用 tool_call」、關建議選「壓縮時一起關」：清單不動，壓縮時一起換，不多花。權限、插件、計畫模式擋掉的不能在這裡開。</small>
-      ${tools.map((t) => `<div class="cp-tool" style="${t.enabled && !t.deferred ? '' : 'opacity:.55'}"><span>${esc(t.name)}</span><b>${esc(t.plugin)}${t.drop_pending ? ' · 壓縮時關' : t.add_pending ? ' · 先用 tool_call，壓縮時加入' : t.session_on ? ' · 這個對話開著' : t.reason ? ' · ' + esc(t.reason) : ''}<em class="ctx-tok">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</em>${cpToolSw(t)}</b></div>`).join('') || '<small class="cp-note">沒有任何工具。</small>'}
+      <small class="cp-note">右邊的開關只改這個對話，新對話照「設定 → 工具」。工具清單在快取最前面，選「現在」會在下一則重算整段對話；選「下次壓縮」會先保留目前的清單。權限、插件、計畫模式擋掉的不能在這裡開。</small>
+      ${tools.map((t) => `<div class="cp-tool" style="${t.enabled && !t.deferred ? '' : 'opacity:.55'}"><span>${esc(t.name)}</span><b>${esc(t.plugin)}${t.drop_pending ? ' · 壓縮時關' : t.add_pending ? ' · 下次壓縮時打開' : t.session_on ? ' · 這個對話開著' : t.reason ? ' · ' + esc(t.reason) : ''}<em class="ctx-tok">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</em>${cpToolSw(t)}</b></div>`).join('') || '<small class="cp-note">沒有任何工具。</small>'}
     </div>
     <div class="cp-sec">
       <div class="cp-sh"><b>輔助模型與搜尋</b></div>
@@ -4261,64 +4356,31 @@ $('#ctxPanel').addEventListener('click', async (e) => {
     return;
   }
   if (k === 'noop') { notify('info', b.title || '這個工具不能在這裡開'); return; }
-  if (k === 'toolOff' || k === 'toolKeep') {
-    const name = b.dataset.tn;
-    let when = 'keep';
-    if (k === 'toolOff') {
-      const n = ctxUsed(S.usage[S.sid]) || 0;
+  if (['toolOff', 'toolOn', 'toolKeep', 'toolUnadd'].includes(k)) {
+    const name = b.dataset.tn, sid = S.sid;
+    const on = k === 'toolOn' || k === 'toolKeep';
+    const verb = on ? '打開' : '關閉';
+    let when = k === 'toolUnadd' ? 'unadd' : 'keep';
+    if (k === 'toolOff' || k === 'toolOn') {
+      const n = ctxUsed(S.usage[sid]) || 0;
       const cost = n ? `約 ${n.toLocaleString()} tokens` : '整段對話';
-      when = await modal({
-        title: `關掉 ${name}`,
-        desc: `工具清單在快取最前面，關掉的那一則要把整段對話重算一次（目前${cost}）。壓縮本來就要整段重算，跟壓縮一起關就不多花。`,
-        ok: '壓縮時一起關',
-        extra: `<span class="btn" data-x="compactnow">現在壓縮並關</span><span class="btn" data-x="now">現在關（重算${esc(cost)}）</span>`,
-        onOpen: (m, finish) => m.addEventListener('click', (e) => { const x = e.target.closest('[data-x]'); if (x) finish(x.dataset.x); }),
+      const bridge = on && CP.d?.tools?.some(t => t.name === 'tool_call' && t.bridge && t.sent !== false);
+      const choice = await modal({
+        title: `${verb} ${name}`,
+        desc: `現在${verb}會換掉工具清單，下一則要重算${cost}。等下次壓縮再${verb}，就能沿用目前的快取。`
+          + (bridge ? '等待期間可透過 tool_call 使用。' : ''),
+        ok: `下次壓縮時${verb}`,
+        extra: `<span class="btn" data-x="now">現在${verb}（重算）</span>`,
+        onOpen: (m, finish) => m.addEventListener('click', (e) => { if (e.target.closest('[data-x="now"]')) finish('now'); }),
       });
-      if (!when) return;
-      if (when === true) when = 'compress';
+      if (!choice || S.sid !== sid) return;
+      when = choice === 'now' ? 'now' : 'compress';
     }
     try {
-      if (when === 'keep') await api('POST', `/api/sessions/${S.sid}/tools`, { name, on: true });
-      else await api('POST', `/api/sessions/${S.sid}/tools`, { name, on: false, when: when === 'now' ? 'now' : 'compress' });
-      if (when === 'compactnow') { await compactNow(); }
-      else notify('ok', when === 'keep' ? `${name} 不關了` : when === 'now' ? `這個對話關了 ${name}` : `${name} 會在下次壓縮時關掉`, when === 'now' ? '下一則訊息整段重算一次' : '');
-      await refreshCtxPanel();
-    } catch (err) { notify('error', '改不了', err.message); }
-    return;
-  }
-  if (k === 'toolUnadd') {
-    try {
-      await api('POST', `/api/sessions/${S.sid}/tools`, { name: b.dataset.tn, on: false, when: 'unadd' });
-      notify('ok', `${b.dataset.tn} 不加入了`);
-      await refreshCtxPanel();
-    } catch (err) { notify('error', '改不了', err.message); }
-    return;
-  }
-  if (k === 'toolOn') {
-    const name = b.dataset.tn;
-    const n = ctxUsed(S.usage[S.sid]) || 0;
-    const cost = n ? `約 ${n.toLocaleString()} tokens` : '整段對話';
-    // 工具清單裡有 tool_call（延遲載入的橋接）才能先透過它用
-    const bridge = ((CP.d && CP.d.tools) || []).some((t) => t.name === 'tool_call' && t.bridge);
-    let when = await modal({
-      title: `打開 ${name}`,
-      desc: `工具清單在快取最前面，現在加進清單，下一則要把整段對話重算一次（目前${cost}）。`
-        + (bridge ? '也可以先透過 tool_call 使用（模型會收到說明），清單不動、快取不斷，等下次壓縮再正式加入。'
-                  : '這個對話的工具清單裡沒有 tool_call（延遲載入設成關閉），沒辦法先透過它用；可以跟壓縮一起加入，就不多花。'),
-      ok: bridge ? '先用 tool_call，壓縮時加入' : '現在打開',
-      extra: `<span class="btn" data-x="compactnow">現在壓縮並打開</span>`
-        + (bridge ? `<span class="btn" data-x="now">現在打開（重算${esc(cost)}）</span>` : ''),
-      onOpen: (m, finish) => m.addEventListener('click', (e) => { const x = e.target.closest('[data-x]'); if (x) finish(x.dataset.x); }),
-    });
-    if (!when) return;
-    if (when === true) when = bridge ? 'compress' : 'now';
-    try {
-      // 現在壓縮並打開：先排「壓縮時加入」，壓縮那一刻一起換
-      await api('POST', `/api/sessions/${S.sid}/tools`, { name, on: true, ...(when === 'now' ? {} : { when: 'compress' }) });
-      if (when === 'compactnow') { await compactNow(); }
-      else notify('ok', when === 'now' ? `這個對話打開了 ${name}` : `${name} 先透過 tool_call 使用，下次壓縮時正式加入`,
-        when === 'now' ? '下一則訊息整段重算一次' : '快取不斷');
-      await refreshCtxPanel();
+      await api('POST', `/api/sessions/${sid}/tools`, { name, on, when });
+      const msg = when === 'now' ? `已${verb} ${name}` : when === 'compress' ? `下次壓縮時${verb} ${name}` : `已取消變更 ${name}`;
+      notify('ok', msg);
+      if (S.sid === sid) await refreshCtxPanel();
     } catch (err) { notify('error', '改不了', err.message); }
     return;
   }
@@ -4538,6 +4600,7 @@ function setRight(show) {
 function openTab(id) {
   $$('.tabs div').forEach((x) => x.classList.toggle('on', x.dataset.p === id));
   $$('.pane').forEach((p) => p.classList.toggle('on', p.id === id));
+  $('.right .tabs .on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (id === 'paneKeys') renderKeys(true);
   if (id === 'paneTasks') refreshTasks();
   if (id === 'paneFiles') loadTree();
@@ -4884,11 +4947,117 @@ function quotaCfgHtml() {
   return '<div class="qcard qcfg"><div class="qbody">' + list.map(([id, label]) =>
     `<label class="qrow"><span class="ql">${esc(label)}</span><input type="checkbox" data-qshow="${esc(id)}"${qShown(id) ? ' checked' : ''}></label>`).join('') + '</div></div>';
 }
+// ChatGPT 方案時窗：只留數字，不保存貼上的網頁原文。
+function parsePlanWindows(raw, now) {
+  const text = raw.normalize('NFKC').replace(/\s+/g, ' ');
+  const heads = [...text.matchAll(/5\s*(?:小時|小时|[- ]?hours?)\s*(?:用量)?(?:上限|限制|limit)|每[週周](?:用量)?(?:上限|限制)|weekly (?:usage )?limit/gi)];
+  const rows = [];
+  heads.forEach((h, i) => {
+    const part = text.slice(h.index + h[0].length, Math.min(heads[i+1]?.index ?? text.length, h.index + 140));
+    const pct = part.match(/(?:剩餘|剩余|還剩|remaining)\s*(\d+(?:\.\d+)?)\s*%/i)?.[1] ?? part.match(/(\d+(?:\.\d+)?)\s*%\s*(?:left|remaining)/i)?.[1];
+    const minutes = h[0][0] === '5' ? 300 : 10080;
+    if (pct == null || +pct > 100 || rows.some((w) => w.minutes === minutes)) return;
+    const delta = (re) => Number(part.match(re)?.[1] || 0);
+    const wait = delta(/(\d+)\s*(?:天|days?\b|d\b)/i)*1440 + delta(/(\d+)\s*(?:小時|小时|hours?\b|h\b)/i)*60 + delta(/(\d+)\s*(?:分鐘|分钟|分|minutes?\b|m\b)/i);
+    rows.push({ minutes, remaining: +pct, reset: wait > 0 && wait <= minutes ? now + wait * 60 : null });
+  });
+  return rows;
+}
+function planTime(t) {
+  return new Date(t*1000).toLocaleString('zh-TW', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+}
+function planCountdown(s) {
+  const m = Math.ceil(s/60), d = Math.floor(m/1440), h = Math.floor(m%1440/60);
+  return (d ? `${d} 天 ` : '') + (h ? `${h} 小時 ` : '') + (m%60 ? `${m%60} 分鐘 ` : '') + '後重設';
+}
+function planWindow(w, now) {
+  const title = w.minutes === 300 ? '5 小時用量上限' : w.minutes === 10080 ? '每週上限' : `${w.minutes} 分鐘上限`;
+  const left = Number(w.remaining), stale = w.reset && w.reset <= now;
+  if (!Number.isFinite(left) || left < 0 || left > 100) return '';
+  return `<div class="cg-window"><span>${esc(title)}</span>` + (stale ? '<b>待更新</b>' : `<b>剩餘 ${left}%</b>
+    <div class="ubar"><i style="width:${left}%"></i></div>${w.reset ? `<small class="qmuted" title="${esc(planTime(w.reset))}">${planCountdown(w.reset-now)}</small>` : ''}`) + '</div>';
+}
+let planSeq = 0, planFetchedAt = 0;
+function planOwner(st) {
+  const q = st?.quota;
+  return q?.logged_in ? (q.owner ? 'quota:' + q.owner : '') : st?.active?.client_id || '';
+}
+function drawPlan() {
+  const box = $('#cgptQuota'); if (!box) return;
+  const st = S.chatgptStatus, a = st?.active, id = a?.client_id, q = st?.quota || {};
+  const status = !st ? '讀取中…' : q.login_pending ? '等待額度授權' : !q.logged_in ? '額度授權未連接' : '額度授權已連接';
+  const owner = planOwner(st);
+  const live = owner && S.planOwner === owner ? S.planLive : null;
+  let manual;
+  try { if (owner) manual = JSON.parse(localStorage.getItem('woof.plan.' + owner)); } catch {}
+  const data = live?.windows?.length ? live : manual;
+  const canLive = q.logged_in || (st?.logged_in && st.plan_granted);
+  const rows = canLive && Array.isArray(data?.windows) ? data.windows : [];
+  const now = Math.floor(Date.now()/1000);
+  const source = data !== live ? '手動快照' : live?.source === 'codex_oauth' ? 'Codex OAuth 自動更新' : 'Codex 工作區';
+  const warn = live?.windows && live.stale ? ` · 目前更新失敗${live.error ? '：' + live.error : ''}` : '';
+  const content = rows.length ? rows.map((w) => planWindow(w, now)).join('') + `<div class="cg-note">${esc(source)} · ${esc(planTime(data.at))} 更新${esc(warn)}</div>`
+    : `<div class="cg-note">${esc(S.planError || (q.login_pending ? '請在瀏覽器完成 ChatGPT 授權' : canLive ? '正在讀取方案限制…' : '連接額度授權後自動查詢 5 小時與每週剩餘額度'))}</div>`;
+  const name = q.logged_in ? (q.email || 'ChatGPT 額度') : st?.logged_in ? (a?.email || a?.name) : status;
+  const action = (!q.logged_in ? `<span class="btn sm" data-cg-connect>${q.login_pending ? '繼續額度授權' : '連接額度授權'}</span>` : '')
+    + (owner && canLive && S.planError && !live?.windows?.length ? '<span class="btn sm" data-cg-paste>手動快照</span>' : '');
+  const sub = q.logged_in ? `方案 ${esc(q.plan_type || 'ChatGPT')} · 獨立額度授權` : (st?.logged_in && st.plan_granted ? `推理已登入 · ${status}` : status);
+  box.innerHTML = `<div class="qtop">${avatar('ChatGPT')}<div class="qhd"><b>ChatGPT 訂閱</b><small title="${esc(name)}">${esc(name)}</small></div><span class="ib" data-cg-refresh title="重新查詢額度">${ico('refresh')}</span></div>
+    <div class="qbody"><div class="cg-note">${sub}</div>${content}<div class="cg-actions"><a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">官方用量與上限 ↗</a>${action}</div></div>`;
+}
+async function loadPlan(force=false) {
+  if (!$('#cgptQuota')) return;
+  const seq = ++planSeq;
+  try {
+    const st = await api('GET', '/api/chatgpt/status');
+    if (seq !== planSeq) return;
+    const owner = planOwner(st);
+    if (owner !== S.planOwner) S.planLive = null;
+    S.chatgptStatus = st; S.planError = '';
+    const q = st.quota || {};
+    const canLive = q.logged_in || (st.logged_in && st.plan_granted);
+    if (!canLive) { S.planLive = null; drawPlan(); return; }
+    drawPlan();
+    planFetchedAt = Date.now();
+    const result = await api('GET', `/api/chatgpt/limits?force=${force ? 1 : 0}`);
+    if (seq !== planSeq || planOwner(S.chatgptStatus) !== owner) return;
+    const resultOwner = result.source === 'codex_oauth' ? (result.owner ? 'quota:' + result.owner : '') : result.client_id;
+    if ((resultOwner || result.windows?.length) && resultOwner !== owner) {
+      S.planLive = null; S.planError = '帳號已變更，請重新整理'; drawPlan(); return;
+    }
+    S.planOwner = owner;
+    S.planLive = result; S.planError = result.error || '';
+  } catch {
+    if (seq !== planSeq) return;
+    S.planLive = null; S.planError = '暫時讀不到方案限制，請重新整理';
+  }
+  drawPlan();
+}
+function pastePlan() {
+  const id = planOwner(S.chatgptStatus);
+  if (!id) return;
+  modal({ title:'手動快照（備援）', desc:'從目前帳號的 ChatGPT 用量頁複製「5 小時用量上限」及「每週上限」兩段文字。只儲存百分比和時間，倒數從貼上時估算。',
+    body:'<textarea rows="6" maxlength="2048" data-cg-text placeholder="5 小時用量上限　4 小時 44 分鐘 後重設　剩餘 89%"></textarea>', ok:'更新快照',
+    onOk: (m) => {
+      const at = Math.floor(Date.now()/1000), windows = parsePlanWindows($('[data-cg-text]',m).value, at);
+      const nowId = planOwner(S.chatgptStatus);
+      if (!windows.length || nowId !== id) { notify('warn','請確認帳號並貼上含上限名稱、剩餘百分比的文字'); return false; }
+      localStorage.setItem('woof.plan.'+id, JSON.stringify({at, windows}));
+      ++planSeq; S.planLive = null; drawPlan();
+    } });
+}
+setInterval(() => {
+  if (!($('#paneKeys.on #cgptQuota') && !document.hidden)) return;
+  drawPlan();
+  if (S.chatgptStatus?.quota?.logged_in && Date.now() - planFetchedAt > 300000) loadPlan();
+}, 30000);
 function renderKeys(fetchUsage) {
   const pane = $('#paneKeys');
   const llm = llmPools();
   const all = S.keys || {};
   let html = '<div class="sec">模型商</div>';
+  const chat = S.vendors.some((v) => v.auth === 'chatgpt_plan');
+  S.quotaExtra = chat ? [['chatgpt_plan', 'ChatGPT 訂閱']] : [];
   if (!qShown('keys_llm')) html = '';
   let shown = 0;
   for (const [pool, names] of llm) {
@@ -4910,8 +5079,10 @@ function renderKeys(fetchUsage) {
   pane.innerHTML = (qShown('usage') ? usageCardHtml() : '<div id="budgetBox"></div>')
     + '<div class="sec">剩餘額度 <span class="ib" data-quota-refresh title="重新查詢">' + ico('refresh') + '</span>'
     + '<span class="ib" data-quota-cfg title="選擇要顯示哪些卡片">' + ico('more') + '</span></div>'
-    + (S.quotaCfgOpen ? quotaCfgHtml() : '') + '<div id="quotaBox">讀取中…</div>' + html;
+    + (S.quotaCfgOpen ? quotaCfgHtml() : '') + (chat && qShown('chatgpt_plan') ? '<div id="cgptQuota" class="qcard"></div>' : '') + '<div id="quotaBox">讀取中…</div>' + html;
   for (const [id, h] of Object.entries(keep)) { const el = $('#' + id, pane); if (el && h) el.innerHTML = h; }
+  drawPlan();
+  if (fetchUsage || (!S.chatgptStatus && pane.classList.contains('on'))) loadPlan();
   pane.scrollTop = top;
   loadUsage();
   loadQuota();
@@ -4949,6 +5120,9 @@ async function loadQuota(force) {
   } catch (e) { const bx = $('#quotaBox'); if (bx) bx.innerHTML = `<div class="qempty">讀取失敗：${esc(e.message)}</div>`; }
 }
 $('#paneKeys').addEventListener('click', (e) => {
+  if (e.target.closest('[data-cg-paste]')) pastePlan();
+  if (e.target.closest('[data-cg-connect]')) startCodexQuotaLogin();
+  if (e.target.closest('[data-cg-refresh],[data-quota-refresh]')) loadPlan(true);
   if (e.target.closest('[data-quota-refresh]')) loadQuota(true);
   if (e.target.closest('[data-quota-cfg]')) { S.quotaCfgOpen = !S.quotaCfgOpen; renderKeys(); }
 });
@@ -6318,7 +6492,9 @@ async function setFocus(id, tries) {
   return false;
 }
 async function loadCfg() {
+  const rev = S.saveRev || 0;
   const c = await api('GET', '/api/settings');
+  if (S.cfg && (S.dirty || (S.saveRev || 0) !== rev)) return;
   S.cfg = {
     workdir: c.workdir || '', allowed_dirs: c.allowed_dirs || [], terminal_shell: c.terminal_shell || 'auto',
     api_retries: c.api_retries, cmd_timeout: c.cmd_timeout, first_timeout: c.first_timeout, idle_timeout: c.idle_timeout, retry_extra: c.retry_extra,
@@ -6340,7 +6516,10 @@ async function loadCfg() {
 function setDirty(v) {
   S.dirty = v;
   clearTimeout(S.saveTimer);
-  if (v) { setSaveState('wait'); S.saveTimer = setTimeout(() => saveSettings({ auto: true }), 700); }
+  if (v) {
+    S.saveRev = (S.saveRev || 0) + 1;
+    setSaveState('wait'); S.saveTimer = setTimeout(() => saveSettings({ auto: true }), 700);
+  }
 }
 function setSaveState(st, msg) {
   const el = $('#setSaved'); if (!el) return;
@@ -7420,7 +7599,7 @@ function renderVendors(box) {
           ${isOA ? `<label>驗證</label><select data-vf="auth"><option value="">API key</option><option value="chatgpt_plan"${v.auth === 'chatgpt_plan' ? ' selected' : ''}>ChatGPT 方案登入</option></select>` : ''}
           ${v.provider !== 'claude_cli' && v.auth !== 'chatgpt_plan' ? `<label>金鑰池</label><select data-vf="key_pool"><option value="">（不用 key）</option>${opt(pools, v.key_pool)}<option value="__new">＋ 新的金鑰池…</option></select>` : ''}
           ${isOA ? `<label>思考參數</label><select data-vf="effort_style">${opt(['', 'openai', 'openrouter', 'deepseek', 'nim', 'none'], v.effort_style || '', { '': '自動（依位址判斷）', openai: 'OpenAI reasoning_effort', openrouter: 'OpenRouter reasoning', deepseek: 'DeepSeek thinking', nim: 'NVIDIA enable_thinking', none: '不送' })}</select>
-            <label>思考回傳</label><select data-vf="echo_reasoning" title="模型上一步的思考要不要跟著送回去">${opt(['', 'all', 'turn', 'off'], v.echo_reasoning === true ? 'all' : v.echo_reasoning === false ? 'off' : (v.echo_reasoning || ''), { '': '自動：DeepSeek 每回合，其他只回傳這一回合', all: '每回合都回傳（新回合不用重新預填）', turn: '只回傳這一回合（工具呼叫裡的）', off: '都不回傳' })}</select>
+            <label>思考回傳</label><select data-vf="echo_reasoning" title="模型上一步的思考要不要跟著送回去">${opt(['', 'all', 'turn', 'off'], v.echo_reasoning === true ? 'all' : v.echo_reasoning === false ? 'off' : (v.echo_reasoning || ''), { '': '自動：DeepSeek 和支援跨回合推理的官方 GPT 每回合回傳，其他只回傳這一回合', all: '每回合都回傳（新回合不用重新預填）', turn: '只回傳這一回合（工具呼叫裡的）', off: '都不回傳' })}</select>
             <label>API 介面</label><select data-vf="api_style" title="這個模型商走哪種 OpenAI API。沒設定＝自動：官方 OpenAI 的推理模型走 Responses，其他相容端點維持 Chat Completions。模型自己在設定檔寫了就以模型的為準">${opt(['', 'chat', 'responses'], v.api_style || '', { '': '自動（推理模型走 Responses）', chat: 'Chat Completions', responses: 'Responses API' })}</select>` : ''}
         </div>
         ${v.auth === 'chatgpt_plan' ? '<div class="acct" id="chatgptBox">讀取中…</div>' : ''}
@@ -7506,7 +7685,14 @@ function modelFromProbe(vid, pm) {
   return { id: '', vendor: vid, label: pm.name && pm.name !== pm.id ? pm.name : pm.id.split('/').pop(), model: pm.id, context_window: pm.context ? Number(pm.context) : undefined, _new: true };   // 目錄寫只收文字也不寫 vision：目錄可能寫錯，先直接送圖、被拒才自動改走看圖模型
 }
 async function probe(body) {
-  try { return await api('POST', '/api/vendors/probe', body); }
+  try {
+    const r = await api('POST', '/api/vendors/probe', body);
+    const seen = new Set();
+    r.models = (r.models || []).map((m) => typeof m === 'string' ? { id: m } : m)
+      .filter((m) => m && typeof m.id === 'string' && m.id.trim() && !seen.has(m.id) && seen.add(m.id))
+      .map((m) => ({ ...m, name: m.name || m.label || m.id }));
+    return r;
+  }
   catch (e) { return { ok: false, models: [], message: e.message }; }
 }
 function openVendorDialog(tpl) {
@@ -7584,7 +7770,7 @@ function openVendorDialog(tpl) {
 function addVendor(tpl) { return openVendorDialog(tpl); }
 async function vendorProbe(v, fetchModels) {
   const n = notify('info', `${v.label || v.id}：連線中…`, '', 0);
-  const r = await probe({ provider: v.provider, auth: v.auth, base_url: v.base_url, key_pool: v.key_pool });
+  const r = await probe({ provider: v.provider, auth: v.auth, chatgpt_account: v.chatgpt_account, base_url: v.base_url, key_pool: v.key_pool });
   n.remove();
   if (!r.ok) { notify('error', `${v.label || v.id} 連線失敗`, r.message); return; }
   if (!fetchModels) { notify('ok', `${v.label || v.id} 連線正常`, r.message); return; }
@@ -8102,7 +8288,11 @@ $('#sbVer').onclick = () => openSettings('about');
 // ---- 儲存
 // auto：打字途中的自動儲存，不重畫畫面（不搶游標）、沒填完的模型先不送；不帶 auto＝新增模型商等動作後的完整儲存
 async function saveSettings(opt = {}) {
-  if (S.savingP && !opt._chain) { await S.savingP.catch(() => {}); }
+  if (S.savingP) {
+    await S.savingP.catch(() => {});
+    if (S.savingP) return saveSettings(opt);
+  }
+  if (opt.auto && !S.dirty) return;
   const clean = (o) => { const r = {}; for (const [k, v] of Object.entries(o)) if (!k.startsWith('_') && v !== '' && v != null && !(Array.isArray(v) && !v.length)) r[k] = v; return r; };
   for (const m of S.cfg.models) {
     if (!m.label && !m.model) continue;   // 還沒填名稱：先不存，填了再存
@@ -8110,7 +8300,10 @@ async function saveSettings(opt = {}) {
     if (m.default_effort && (m.efforts || []).length && !m.efforts.includes(m.default_effort)) delete m.default_effort;
   }
   const ready = S.cfg.models.filter((m) => m.label || m.model).map((m) => clean({ ...m, label: m.label || m.model }));
-  const sentDirty = S.dirty;
+  const sentRev = S.saveRev || 0;
+  const sentKeys = S.cfg.keys.filter(k => k.key || k.orig || !k._new).map(row => ({
+    row, item: {pool: row.pool, label: row.label || '主要', orig_label: row.orig || '', key: row.key || '', new: !!row._new},
+  }));
   clearTimeout(S.saveTimer);
   setSaveState('busy');
   const run = (async () => {
@@ -8119,9 +8312,12 @@ async function saveSettings(opt = {}) {
       api_retries: S.cfg.api_retries, cmd_timeout: S.cfg.cmd_timeout, first_timeout: S.cfg.first_timeout, idle_timeout: S.cfg.idle_timeout, retry_extra: S.cfg.retry_extra,
       vendors: S.cfg.vendors.map(clean), models: ready, aux: S.cfg.aux, prompts: S.cfg.prompts, flow: S.cfg.flow, redact_secrets: S.cfg.redact_secrets !== false,
       vision_route: S.cfg.vision_route === 'aux' ? 'aux' : 'native',
-      keys: S.cfg.keys.map((k) => ({ pool: k.pool, label: k.label, orig_label: k.orig || '', key: k.key || '' })),
+      keys: sentKeys.map(entry => entry.item),
     });
-    for (const k of S.cfg.keys) k.orig = k.label;   // 標籤改名已寫入，下次以新名稱對應
+    for (const {row, item} of sentKeys) {
+      row.orig = item.label;
+      delete row._new;
+    }
     for (const m of S.cfg.models) if (m.id) delete m._new;
     if (r && r.dropped_aux && r.dropped_aux.length) notify('warn', '已清除失效的輔助模型指派', r.dropped_aux.join('；'));
     return r;
@@ -8129,10 +8325,11 @@ async function saveSettings(opt = {}) {
   S.savingP = run;
   try {
     await run;
-    if (S.dirty === sentDirty) S.dirty = false;
-    setSaveState('ok');
+    if (S.savingP === run) S.savingP = null; // 重新整理畫面狀態前先放開存檔鎖，下一筆修改才能接著送
+    if ((S.saveRev || 0) === sentRev) S.dirty = false;
+    setSaveState(S.dirty ? 'wait' : 'ok');
     await refreshState();
-    if (!opt.auto) { await loadCfg(); loadWorkdir(); renderSettings(); setSaveState('ok'); }
+    if (!opt.auto && !S.dirty) { await loadCfg(); loadWorkdir(); renderSettings(); }
     else if (S.setSec === 'vendors' || S.setSec === 'aux') refreshVendorHints();
   } catch (e) {
     setSaveState('err', e.message);
@@ -8146,46 +8343,78 @@ function refreshVendorHints() {}
 // 登入在瀏覽器完成，授權後瀏覽器回到 WOOF 本機的 127.0.0.1 回呼；登入結束（成功、失敗、取消、逾時）後端推 chatgpt_login 事件
 function cgptMins(sec) { const m = Math.floor((sec || 0) / 60); return m > 0 ? `token ${m} 分後到期（自動續期）` : 'token 使用時自動續期'; }
 async function renderChatGPT() {
-  const box = $('#chatgptBox');
+  const box = $('.modal #chatgptBox') || $('#chatgptBox');
   if (!box) return;
   let st;
   try { st = await api('GET', '/api/chatgpt/status'); }
   catch (e) { box.innerHTML = `<div class="errbox">讀不到 ChatGPT 登入狀態：${esc(e.message)}</div>`; return; }
+  const prev = S.chatgptStatus?.active;
+  const prevQ = S.chatgptStatus?.quota;
   S.chatgptStatus = st;
   const a = st.active || {};
+  const q = st.quota || {};
+  if ($('#paneKeys.on') && (prev?.client_id !== a.client_id || prev?.logged_in !== a.logged_in || prevQ?.logged_in !== q.logged_in)) loadPlan(true);
   const usage = `<a href="${esc(st.usage_url)}" target="_blank" rel="noopener">查看 ChatGPT 用量與上限</a>`;
+  const quotaErr = q.login_error ? `<div class="errbox">上次額度授權沒完成：${esc(q.login_error)}</div>` : '';
+  const quotaHtml = q.login_pending
+    ? `<div class="acct-row"><span class="tag t-off">等待額度授權</span><span>在瀏覽器登入 ChatGPT 並允許 Codex 額度查詢授權。</span><span class="grow"></span><span class="btn sm" id="quotaReopen">重新開啟授權頁</span><span class="btn sm" id="quotaCancel">取消</span></div>`
+    : q.logged_in
+    ? `<div class="acct-row"><span class="tag t-ok">額度授權</span><span>${esc(q.email || 'ChatGPT')}${q.plan_type ? ' · ' + esc(q.plan_type) : ''} · 自動查詢 5 小時／每週額度</span><span class="grow"></span><span class="btn sm" id="quotaRelogin">重新授權</span><span class="btn sm" id="quotaLogout">中斷額度授權</span></div>`
+    : `<div class="acct-row"><span class="tag t-rl">額度未連接</span><span>獨立 Codex 授權，只查剩餘額度；不需要安裝 Codex CLI，也不送模型請求</span><span class="grow"></span><span class="btn sm" id="quotaLogin">連接額度授權</span></div>`;
+  const bindQuota = () => {
+    const b = $('#quotaLogin', box), r = $('#quotaRelogin', box);
+    if (b) b.onclick = startCodexQuotaLogin;
+    if (r) r.onclick = startCodexQuotaLogin;
+    const ro = $('#quotaReopen', box);
+    if (ro) ro.onclick = () => { const url = S.codexQuotaUrl || q.login_url; if (url) window.open(url, '_blank'); };
+    const ca = $('#quotaCancel', box);
+    if (ca) ca.onclick = async () => { try { await api('POST', '/api/chatgpt/quota/login/cancel'); } catch (e) { /* 已結束 */ } renderChatGPT(); };
+    const lo = $('#quotaLogout', box);
+    if (lo) lo.onclick = async () => {
+      if (!await confirmBox('中斷額度授權', '會刪掉 WOOF 儲存的獨立額度授權 token；ChatGPT 推理登入不受影響。', { ok: '中斷', danger: true })) return;
+      try { await api('POST', '/api/chatgpt/quota/logout'); toast('已中斷額度授權'); } catch (e) { toast('中斷失敗：' + e.message, 5000); }
+      renderChatGPT();
+    };
+  };
   if (st.login_pending) {
-    box.innerHTML = `<div class="acct-row"><span class="tag t-off">等待授權</span><span>在瀏覽器登入 ChatGPT 並按允許，完成後這裡會自動更新</span><span class="grow"></span>
+    box.innerHTML = `<div class="acct-row"><span class="tag t-off">等待授權</span><span>在瀏覽器登入 ChatGPT 並按允許。若提示「僅供工作區成員使用」，請取消後選「新增帳號或工作區」。</span><span class="grow"></span>
         <span class="btn sm" id="cgptReopen">重新開啟授權頁</span><span class="btn sm" id="cgptCancel">取消</span></div>`;
-    $('#cgptReopen').onclick = () => { if (S.cgptUrl) window.open(S.cgptUrl, '_blank'); };
-    $('#cgptCancel').onclick = async () => { try { await api('POST', '/api/chatgpt/login/cancel'); } catch (e) { /* 已結束 */ } renderChatGPT(); };
+    box.insertAdjacentHTML('beforeend', quotaHtml + quotaErr);
+    $('#cgptReopen', box).onclick = () => { if (S.cgptUrl) window.open(S.cgptUrl, '_blank'); };
+    $('#cgptCancel', box).onclick = async () => { try { await api('POST', '/api/chatgpt/login/cancel'); } catch (e) { /* 已結束 */ } renderChatGPT(); };
+    bindQuota();
     return;
   }
   const err = st.login_error ? `<div class="errbox">上次登入沒完成：${esc(st.login_error)}</div>` : '';
-  const others = (st.accounts || []).filter((x) => x.logged_in && x.client_id !== a.client_id);
-  const switcher = others.length ? `<div class="acct-row"><span>切換帳號</span><select id="cgptActive"><option value="">${esc(a.email || a.client_id || '')}</option>${others.map((x) => `<option value="${esc(x.client_id)}">${esc(x.email || x.client_id)}</option>`).join('')}</select></div>` : '';
+  const label = (x) => `${x.email || x.name || (x.pending ? '未完成註冊' : '已登出')} · ${x.client_id.slice(-8)}`;
+  const others = (st.accounts || []).filter((x) => x.client_id !== a.client_id);
+  const switcher = others.length ? `<div class="acct-row"><span>其他註冊</span><select id="cgptActive"><option value="">選擇帳號或工作區</option>${others.map((x) => `<option value="${esc(x.client_id)}">${x.logged_in ? '切換' : x.pending ? '繼續註冊' : '重新登入'}：${esc(label(x))}</option>`).join('')}</select></div>` : '';
+  const add = `<span class="btn sm" id="cgptAdd">${a.client_id ? '新增帳號或工作區' : '用 ChatGPT 登入'}</span>`;
+  const note = `<div class="acct-note">同一工作區請沿用原註冊；換帳號或工作區請選「新增帳號或工作區」。登入時請允許「使用 ChatGPT 方案」。</div>`;
   if (!st.logged_in) {
-    const again = a.client_id ? `<div class="acct-note">會沿用這台電腦先前在 ChatGPT 註冊的 WOOF（${esc(a.client_id)}）</div>` : '';
-    box.innerHTML = `<div class="acct-row"><span class="tag t-rl">尚未登入</span><span class="grow"></span><span class="btn primary" id="cgptLogin">用 ChatGPT 登入</span></div>
-      <div class="acct-note">用 ChatGPT Plus／Pro／Business 等方案的額度跑模型；登入時請允許「使用 ChatGPT 方案」。免費方案目前無法完成登入。</div>${again}${err}${switcher}`;
-    $('#cgptLogin').onclick = () => startChatGPTLogin(a.client_id || '');
+    const again = a.client_id ? `<span>${esc(label(a))}</span><span class="btn sm" id="cgptRelogin">${a.pending ? '繼續未完成註冊' : '重新登入'}</span>` : '';
+    box.innerHTML = `<div class="acct-row"><span class="tag t-rl">尚未登入</span>${again}${add}</div>${note}${err}${switcher}`;
   } else {
-    const plan = st.plan_granted ? '' : '<div class="errbox">這次登入沒有授權「使用 ChatGPT 方案」，WOOF 用不到方案額度。請重新登入並允許。</div>';
-    box.innerHTML = `<div class="acct-row"><span class="tag t-ok">已登入</span><span>${esc(a.email || a.name || a.client_id)}</span><span>${cgptMins(a.expires_in)}</span><span class="grow"></span>
-        <span class="btn sm" id="cgptRelogin">重新登入</span><span class="btn sm" id="cgptAdd">加另一個帳號</span><span class="btn sm" id="cgptLogout">登出</span></div>
-      ${plan}${err}${switcher}<div class="acct-note">${usage}</div>`;
-    $('#cgptRelogin').onclick = () => startChatGPTLogin(a.client_id);
-    $('#cgptAdd').onclick = () => startChatGPTLogin('');
-    $('#cgptLogout').onclick = async () => {
+    const plan = st.plan_granted ? '' : '<div class="errbox">請重新登入並允許「使用 ChatGPT 方案」。</div>';
+    box.innerHTML = `<div class="acct-row"><span class="tag t-ok">已登入</span><span>${esc(label(a))}</span><span>${cgptMins(a.expires_in)}</span><span class="grow"></span>
+        <span class="btn sm" id="cgptRelogin">重新登入</span>${add}<span class="btn sm" id="cgptLogout">登出</span></div>
+      ${plan}${err}${switcher}${note}<div class="acct-note">${usage}</div>`;
+    $('#cgptLogout', box).onclick = async () => {
       if (!await confirmBox('登出 ChatGPT', '會撤銷 WOOF 拿到的 token。WOOF 在 ChatGPT 的註冊會留著，之後重新登入沿用同一個。', { ok: '登出', danger: true })) return;
       try { await api('POST', '/api/chatgpt/logout', { client_id: a.client_id }); toast('已登出 ChatGPT'); }
       catch (e) { toast('登出失敗：' + e.message, 5000); }
       renderChatGPT();
     };
   }
-  const sel = $('#cgptActive');
+  box.insertAdjacentHTML('beforeend', quotaHtml + quotaErr);
+  bindQuota();
+  $('#cgptAdd', box).onclick = () => startChatGPTLogin('');
+  if (a.client_id) $('#cgptRelogin', box).onclick = () => startChatGPTLogin(a.client_id);
+  const sel = $('#cgptActive', box);
   if (sel) sel.onchange = async () => {
     if (!sel.value) return;
+    const selected = others.find((x) => x.client_id === sel.value);
+    if (selected && !selected.logged_in) return startChatGPTLogin(selected.client_id);
     try { await api('POST', '/api/chatgpt/active', { client_id: sel.value }); } catch (e) { toast('切換失敗：' + e.message, 5000); }
     renderChatGPT();
   };
@@ -8197,6 +8426,15 @@ async function startChatGPTLogin(clientId) {
   S.cgptUrl = r.url;
   try { window.open(r.url, '_blank'); } catch (e) { toast('無法開啟瀏覽器'); }
   renderChatGPT();
+}
+async function startCodexQuotaLogin() {
+  let r;
+  try { r = await api('POST', '/api/chatgpt/quota/login/start'); }
+  catch (e) { toast('無法開始額度授權：' + e.message, 6000); return; }
+  S.codexQuotaUrl = r.url;
+  try { window.open(r.url, '_blank'); } catch (e) { toast('無法開啟瀏覽器'); }
+  if ($('#chatgptBox')) renderChatGPT();
+  if ($('#paneKeys.on')) loadPlan(true);
 }
 
 // ------------------------------------------------------------------ 視窗按鈕
@@ -8217,7 +8455,7 @@ if (D) {
     restoreTabs();
     const cur0 = tab();
     if (!cur0.page && !input.value) { input.value = cur0.text || ''; autosize(); }
-    if (cur0.sid) { await loadTab(cur0); showView('chat'); renderAll(); }
+    if (cur0.sid) await showTab(S.tab);
     else { showView('chat'); renderAll(); renderChat(true); }
     loadWorkdir();
     refreshTasks();

@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Optional
 
 from woof import dpapi
 from woof.config import DATA
@@ -48,14 +48,10 @@ PLAN_SCOPE = "chatgpt.tokens.use.direct"
 CALLBACK_PATH = "/auth/callback"
 DEFAULT_PORT = 1455
 USAGE_URL = "https://chatgpt.com/settings/usage"
-# 授權網址帶不帶 ext_agent_host_id：官方 devkit（openai/sign-in-with-chatgpt-devkit，packages/local）預設不帶，
-# 註明「授權端支援才開」。host id 照樣產生並保存，之後要開改這裡或設環境變數 WOOF_SIWC_HOST_ID=1
-SEND_HOST_ID = os.environ.get("WOOF_SIWC_HOST_ID") == "1"
-
 DEAD_CODES = frozenset({"invalid_grant", "invalid_refresh_token", "token_expired",
                         "refresh_token_invalidated", "refresh_token_reused"})
 REFRESH_MARGIN_S = 120
-LOCK_TIMEOUT_S = 30.0
+LOCK_TIMEOUT_S = 90.0
 LOGIN_TIMEOUT_S = 900
 
 STORE_FILE = DATA / "openai_oauth.json"
@@ -129,29 +125,9 @@ def _dec(v: str) -> str:
     return dpapi.decrypt(v) if v else ""
 
 
-@contextlib.contextmanager
-def _lock(timeout: float = LOCK_TIMEOUT_S) -> Iterator[None]:
-    """跨行程鎖（O_EXCL）。鎖檔放太久（當掉留下的）就接手。"""
-    deadline = time.time() + timeout
-    while True:
-        try:
-            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            break
-        except FileExistsError:
-            with contextlib.suppress(OSError):
-                if time.time() - LOCK_FILE.stat().st_mtime > timeout:
-                    LOCK_FILE.unlink()
-                    continue
-            if time.time() >= deadline:
-                raise TimeoutError("等不到 ChatGPT 憑證鎖，請確認沒有另一個 WOOF 正在刷新")
-            time.sleep(0.1)
-    try:
-        yield
-    finally:
-        with contextlib.suppress(OSError):
-            LOCK_FILE.unlink()
+def _lock(timeout: float = LOCK_TIMEOUT_S):
+    from .oauth_lock import exclusive
+    return exclusive(LOCK_FILE, timeout)
 
 
 def host_id() -> str:
@@ -178,10 +154,11 @@ def active_client_id() -> str:
 
 
 def set_active(client_id: str) -> None:
-    store = _load_store()
-    if client_id in store["accounts"]:
-        store["active"] = client_id
-        _save_store(store)
+    with _lock():
+        store = _load_store()
+        if client_id in store["accounts"]:
+            store["active"] = client_id
+            _save_store(store)
 
 
 def _record(client_id: str = "") -> dict:
@@ -301,6 +278,7 @@ class LoginAttempt:
         self.state = secrets.token_urlsafe(32)
         self.nonce = secrets.token_urlsafe(32)
         self.verifier, challenge = _pkce()
+        self.commit = threading.RLock()
         self.done = threading.Event()
         self.result: dict | None = None
         self.error: str = ""
@@ -319,10 +297,7 @@ class LoginAttempt:
             "code_challenge_method": "S256",
             "code_challenge": challenge,
         }
-        if SEND_HOST_ID:
-            q["ext_agent_host_id"] = host_id()
-        else:
-            host_id()   # 先產生並保存，之後開啟時沿用同一個
+        q["ext_agent_host_id"] = host_id()
         if client_id:
             # 不放 id_token_hint：網址會經過瀏覽器和開啟程式的參數（官方 devkit 也拿掉了），改用 login_hint
             rec = accounts().get(client_id) or {}
@@ -358,9 +333,10 @@ class LoginAttempt:
                 self._server.server_close()
 
     def cancel(self) -> None:
-        if not self.done.is_set():
-            self.error = "已取消"
-            self.done.set()
+        with self.commit:
+            if not self.done.is_set():
+                self.error = "已取消"
+                self.done.set()
 
     def _on_callback(self, p: dict) -> tuple[bool, str]:
         if self.done.is_set():
@@ -368,6 +344,8 @@ class LoginAttempt:
         if p.get("state") != self.state:
             return False, "state 不符，這不是 WOOF 剛發出的登入（已忽略）"
         try:
+            if "3p_login_workspace_scope_denied" in (p.get("error"), p.get("error_code")):
+                raise RuntimeError("此註冊限原工作區。請選原帳號與工作區，或在 WOOF 選「新增帳號或工作區」（3p_login_workspace_scope_denied）")
             if p.get("error"):
                 if p["error"] == "access_denied":
                     raise PlanNotGranted("你在 ChatGPT 取消了授權")
@@ -385,7 +363,7 @@ class LoginAttempt:
                     raise RuntimeError("註冊沒有完成（回呼沒有核發 client_id）")
                 cid = got
                 _remember_registration(cid)   # 一次性授權碼可能換失敗：先記住核發的 client_id，重新登入沿用，不再註冊一個新的
-            self.result = _finish(cid, code, self.verifier, self.redirect_uri, self.nonce)
+            self.result = _finish(cid, code, self.verifier, self.redirect_uri, self.nonce, self)
             self.done.set()
             return True, f"WOOF 已連上 {self.result.get('email') or 'ChatGPT'} 的方案額度"
         except Exception as e:
@@ -403,22 +381,16 @@ class LoginAttempt:
 
 
 def _remember_registration(client_id: str) -> None:
-    store = _load_store()
-    if client_id not in store["accounts"]:
-        store["accounts"][client_id] = {"client_id": client_id, "ext_agent_host_id": store.get("host_id") or "",
-                                        "scopes": [], "dead": True, "pending": True, "saved_at": int(time.time())}
-        store.setdefault("active", client_id)
-        _save_store(store)
+    with _lock():
+        store = _load_store()
+        if client_id not in store["accounts"]:
+            store["accounts"][client_id] = {"client_id": client_id, "ext_agent_host_id": store.get("host_id") or "",
+                                            "scopes": [], "dead": True, "pending": True, "saved_at": int(time.time())}
+            store.setdefault("active", client_id)
+            _save_store(store)
 
 
-def _pending_registration() -> str:
-    for cid, rec in accounts().items():
-        if rec.get("pending"):
-            return cid
-    return ""
-
-
-def _finish(client_id: str, code: str, verifier: str, redirect_uri: str, nonce: str) -> dict:
+def _finish(client_id: str, code: str, verifier: str, redirect_uri: str, nonce: str, attempt: LoginAttempt) -> dict:
     tok = _post_form(TOKEN_URL, {
         "grant_type": "authorization_code", "client_id": client_id, "code": code,
         "code_verifier": verifier, "redirect_uri": redirect_uri, "resource": RESOURCE,
@@ -427,15 +399,22 @@ def _finish(client_id: str, code: str, verifier: str, redirect_uri: str, nonce: 
         raise RuntimeError("token 回應沒有 access_token")
     claims = _verify_id_token(tok.get("id_token") or "", client_id, nonce)
     scopes = sorted(str(tok.get("scope") or "").split())
-    store = _load_store()
-    old = store["accounts"].get(client_id)
-    if old and old.get("subject") and old["subject"] != claims["sub"]:
-        raise RuntimeError("登入的 ChatGPT 帳號跟這組登記的帳號不同，已拒絕（要加別的帳號請用「新增帳號」）")
-    rec = _token_record(tok, client_id, claims, scopes, store.get("host_id") or host_id())
-    store = _load_store()
-    store["accounts"][client_id] = rec
-    store["active"] = client_id
-    _save_store(store)
+    with _lock(), attempt.commit:
+        if attempt.done.is_set():
+            raise RuntimeError("已取消")
+        store = _load_store()
+        old = store["accounts"].get(client_id)
+        if old and old.get("subject") and old["subject"] != claims["sub"]:
+            raise RuntimeError("登入的 ChatGPT 帳號跟這組登記的帳號不同，已拒絕（要加別的帳號請用「新增帳號」）")
+        rec = _token_record(tok, client_id, claims, scopes, store.get("host_id") or host_id())
+        store = _load_store()
+        store["accounts"][client_id] = rec
+        store["active"] = client_id
+        _save_store(store)
+        attempt.result = public(rec)
+        if PLAN_SCOPE not in scopes:
+            attempt.error = "請在登入時允許使用 ChatGPT 方案"
+        attempt.done.set()
     if PLAN_SCOPE not in scopes:
         raise PlanNotGranted("登入成功，但沒有授權 WOOF 使用 ChatGPT 方案額度（授權頁要勾「Use your ChatGPT plan」）")
     return public(rec)
@@ -470,16 +449,20 @@ def _num(v: Any) -> int:
 
 
 _ATTEMPT: dict[str, LoginAttempt] = {}
+_LOGIN_LOCK = threading.RLock()
 
 
 def start_login(client_id: str = "") -> LoginAttempt:
     """開始登入（同時只留一個）。client_id 空白＝新增帳號（動態註冊）。"""
-    for a in _ATTEMPT.values():
-        a.cancel()
-    _ATTEMPT.clear()
-    a = LoginAttempt(client_id or _pending_registration())
-    _ATTEMPT["current"] = a
-    return a
+    if client_id and client_id not in accounts():
+        raise ValueError("找不到這筆 ChatGPT 註冊，請選「新增帳號或工作區」")
+    with _LOGIN_LOCK:
+        for a in _ATTEMPT.values():
+            a.cancel()
+        _ATTEMPT.clear()
+        a = LoginAttempt(client_id)
+        _ATTEMPT["current"] = a
+        return a
 
 
 def current_attempt() -> Optional[LoginAttempt]:
@@ -563,24 +546,35 @@ def force_refresh(client_id: str = "") -> None:
 
 
 def mark_dead(client_id: str = "") -> None:
-    store = _load_store()
-    cid = client_id or store.get("active") or ""
-    if cid in store["accounts"]:
-        store["accounts"][cid]["dead"] = True
-        _save_store(store)
+    with _lock():
+        store = _load_store()
+        cid = client_id or store.get("active") or ""
+        if cid in store["accounts"]:
+            store["accounts"][cid]["dead"] = True
+            _save_store(store)
 
 
 def logout(client_id: str = "") -> dict:
     """撤銷 refresh token 再清掉本機 token；保留帳號與 client_id 對應和 host id，之後重新登入沿用。"""
-    store = _load_store()
-    cid = client_id or store.get("active") or ""
-    rec = store["accounts"].get(cid)
-    if not rec:
-        return {"ok": True, "revoked": False}
+    with _LOGIN_LOCK:
+        a = current_attempt()
+        if a and (not client_id or not a.reuse or a.reuse == client_id):
+            a.cancel()
+    with _lock():
+        store = _load_store()
+        cid = client_id or store.get("active") or ""
+        rec = store["accounts"].get(cid)
+        if not rec:
+            return {"ok": True, "revoked": False}
+        rt = ""
+        with contextlib.suppress(Exception):
+            rt = _dec(rec.get("refresh_token", ""))
+        rec["access_token"] = rec["refresh_token"] = ""   # email、client_id 留著，重新登入沿用同一個註冊
+        rec["dead"] = True
+        rec["expires_at"] = 0
+        store["accounts"][cid] = rec
+        _save_store(store)
     revoked = False
-    rt = ""
-    with contextlib.suppress(Exception):
-        rt = _dec(rec.get("refresh_token", ""))
     if rt:
         url = ""
         with contextlib.suppress(Exception):
@@ -599,11 +593,6 @@ def logout(client_id: str = "") -> dict:
                     break
             except Exception:
                 continue
-    rec["access_token"] = rec["refresh_token"] = ""   # email、client_id 留著，重新登入沿用同一個註冊
-    rec["dead"] = True
-    rec["expires_at"] = 0
-    store["accounts"][cid] = rec
-    _save_store(store)
     return {"ok": True, "revoked": revoked}
 
 
