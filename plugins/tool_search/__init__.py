@@ -181,14 +181,16 @@ def register(woof):
         if len(calls) > MAX_CALLS:
             return {"output": f"一次最多 {MAX_CALLS} 筆，請分批", "is_error": True}
         ctx = tctx.turn
-        outs = []
+        outs, batch = [], []
         for i, c in enumerate(calls):
             name = str((c or {}).get("name") or "")
             if name in BRIDGE:
+                outs.extend(await loop.run_tool_batch(batch, ctx))
+                batch.clear()
                 outs.append({"type": "tool_result", "name": name, "output": "不能用 tool_call 呼叫橋接工具", "is_error": True})
                 continue
-            sub = {"id": f"{tctx.call_id}-{i + 1}", "name": name, "args": (c or {}).get("arguments") or {}}
-            outs.append(await loop._run_tool(sub, ctx))
+            batch.append({"id": f"{tctx.call_id}-{i + 1}", "name": name, "args": (c or {}).get("arguments") or {}})
+        outs.extend(await loop.run_tool_batch(batch, ctx))
         pictures = [image for o in outs for image in o.get("images", []) if not o["is_error"]]
         if len(outs) == 1:
             return {"images": pictures, "output": outs[0]["output"], "is_error": outs[0]["is_error"]}

@@ -747,7 +747,7 @@ def _clip(text: str, call_id: str) -> str:
 # （模型同時發「截圖」和「看圖」時，看圖要等截圖完成，不然看到的是舊圖或沒圖）
 PARALLEL_SAFE = {"read_file", "search_files", "list_tree", "vision_analyze", "view_page", "watch_video", "skill_view", "skills_list",
                  "current_time", "system_info", "session_search", "tool_search", "tool_describe", "memory_view",
-                 "web_search", "web_extract", "image_generate", "video_generate", "delegate_task"}
+                 "web_search", "web_extract", "image_generate", "image_generate_gpt", "video_generate", "delegate_task"}
 _SCOPED_READERS = {"read_file", "search_files", "list_tree", "vision_analyze", "view_page", "watch_video"}
 _SCOPED_WRITERS = {"write_file", "patch"}
 _PATH_LOCKS: dict[str, asyncio.Lock] = {}
@@ -843,6 +843,21 @@ def plan_segments(calls: list[dict], cwd: str | None) -> list[tuple[str, list[in
         close(); seq([i])
     close()
     return segs
+
+
+async def run_tool_batch(calls: list[dict], ctx: TurnContext) -> list[dict]:
+    """一般呼叫和延遲載入的工具共用排程，結果照呼叫順序回傳。"""
+    results: list = [None] * len(calls)
+    for kind, idx in plan_segments(calls, ctx.cwd):
+        # 使用者插話了：正在跑的工具跑完就好，還沒開始的不跑，模型帶著插話重新決定
+        if kind == "parallel" and not _user_steer_waiting(ctx.session_id):
+            for i, r in zip(idx, await asyncio.gather(*[_run_tool(calls[i], ctx) for i in idx])):
+                results[i] = r
+        else:
+            for i in idx:
+                results[i] = (await _steer_skip(calls[i], ctx) if _user_steer_waiting(ctx.session_id)
+                              else await _run_tool(calls[i], ctx))
+    return results
 
 
 # 「先問我」模式下不用確認的唯讀工具
@@ -1761,16 +1776,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
                 continue
             return
         try:
-            results: list = [None] * len(calls)
-            for kind, idx in plan_segments(calls, ctx.cwd):
-                # 使用者插話了：正在跑的工具跑完就好，還沒開始的不跑，模型帶著插話重新決定
-                if kind == "parallel" and not _user_steer_waiting(ctx.session_id):
-                    for i, r in zip(idx, await asyncio.gather(*[_run_tool(calls[i], ctx) for i in idx])):
-                        results[i] = r
-                else:
-                    for i in idx:
-                        results[i] = (await _steer_skip(calls[i], ctx) if _user_steer_waiting(ctx.session_id)
-                                      else await _run_tool(calls[i], ctx))
+            results = await run_tool_batch(calls, ctx)
         except asyncio.CancelledError:
             # 工具階段被停止：前面那則 assistant（模型剛說的話）要標成已停止，前端才會顯示
             store.mark_message_stopped(m["id"])

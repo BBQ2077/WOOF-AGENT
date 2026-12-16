@@ -1,6 +1,7 @@
 """用模擬的 GPT HTTP 傳輸測試生圖工具、權限、額度上限與插件載入。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -87,6 +88,37 @@ class GPTImageGate(unittest.IsolatedAsyncioTestCase):
 
     async def ask(self, **args):
         return await loop._run_tool({"name": N, "id": "gpt-1", "args": {"prompt": "雨中的貓", **args}}, self.ctx)
+
+    async def test_同回合二十筆生圖並行且結果依原順序(self):
+        calls = [{"name": N, "id": str(i), "args": {"prompt": str(i)}} for i in range(20)]
+        self.assertEqual(loop.plan_segments(calls + [{"name": "image_generate", "args": {}}], None),
+                         [("parallel", list(range(21)))])
+        for bridge, count in ((False, 20), (True, 10)):
+            ready = asyncio.Barrier(count)
+
+            async def run(call, ctx):
+                await ready.wait()
+                return {"name": call["name"], "output": call["args"]["prompt"], "is_error": False}
+
+            with patch.object(loop, "_run_tool", run):
+                async with asyncio.timeout(5):
+                    if bridge:
+                        args = {"calls": [{"name": N, "arguments": c["args"]} for c in calls[:count]]}
+                        result = await REG.tools["tool_call"].handler(args, SimpleNamespace(turn=self.ctx, call_id="batch"))
+                        rows = json.loads(result["output"])
+                    else:
+                        rows = await loop.run_tool_batch(calls, self.ctx)
+            self.assertEqual([r["output"] for r in rows], [str(i) for i in range(count)])
+
+    async def test_並行預留不超額且失敗歸還名額(self):
+        sid = self.ctx.session_id
+        self.state["engine_state"]["gpt_image_limit"] = 3
+        slots = await asyncio.gather(*(asyncio.to_thread(codex_image._reserve, sid) for _ in range(20)),
+                                     return_exceptions=True)
+        self.assertEqual(sum(isinstance(x, codex_image.ImageGenerationError) for x in slots), 17)
+        self.assertEqual(codex_image.quota_info(sid)["used"], 3)
+        codex_image._release(sid)
+        self.assertEqual(codex_image.quota_info(sid)["remaining"], 1)
 
     async def test_預設關閉且與一般生圖分開設定(self):
         rows = {r["name"]: r for r in await server.list_tools()}

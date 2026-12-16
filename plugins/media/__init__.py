@@ -138,7 +138,7 @@ def register(woof):
     woof.add_tool(
         "image_generate_gpt",
         "image_generate2-GPT（GPT Image）：用已連接的 ChatGPT／Codex 訂閱授權，從文字生成一張圖，可能消耗額度。"
-        "使用者指名 GPT 生圖時使用；一般生圖用 image_generate。"
+        "使用者指名 GPT 生圖時使用；一般生圖用 image_generate。多張互不依賴的圖，在同一回合並行呼叫，每張一次。"
         "完成時用 MEDIA:<路徑> 顯示。",
         {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "畫面描述"},
