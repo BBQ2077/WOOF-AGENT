@@ -368,6 +368,7 @@ async def tool_overview(ctx: TurnContext) -> list[dict]:
         chars, tok = tool_cost(n, t["description"], t.get("schema"))
         deferred = n not in reasons and n not in sent
         out.append({"name": n, "plugin": getattr(tool, "plugin", ""), "description": t["description"],
+                    **({"mcp_server": tool.mcp_server} if getattr(tool, "mcp_server", None) else {}),
                     "bridge": bool(getattr(tool, "bridge", False)), "enabled": n not in reasons, "reason": reasons.get(n, "") or ("延遲載入：用到時才載入說明" if deferred else ""),
                     "deferred": deferred, "chars": chars, "tokens_est": 0 if deferred else tok,
                     "session_on": n in inc and n not in reasons,
@@ -394,7 +395,7 @@ WRITE_EXCLUDE = {"process", "skill_write"}  # 寫入子代理可以用 terminal 
 
 
 def mutating_tools(read_only: bool) -> set[str]:
-    names = set(READ_ONLY_EXCLUDE if read_only else WRITE_EXCLUDE)
+    names = set(READ_ONLY_EXCLUDE if read_only else WRITE_EXCLUDE) | {"computer_use"}
     # 外部 MCP 工具會不會改東西無從得知，子代理一律不給
     names |= {n for n, t in REG.tools.items() if getattr(t, "plugin", "") == "mcp_client"}
     return names
@@ -628,6 +629,8 @@ def vision_chain(turn_model: dict | None) -> list[dict]:
 
 def disabled_tools() -> set[str]:
     s = set(REG.config.get("disabled_tools") or [])
+    if REG.config.get("computer_use_enabled") is not True:
+        s.add("computer_use")
     if "memory" in s:  # 舊設定：memory 拆成 memory_view（只讀）與 memory_write 之前停用的，當成停用寫入
         s.add("memory_write")
     return s
@@ -761,6 +764,10 @@ def _overlap(a: Path, b: Path) -> bool:
 def plan_segments(calls: list[dict], cwd: str | None) -> list[tuple[str, list[int]]]:
     """把一回合的工具呼叫切成依序執行的段落：("parallel", [索引…]) 一起跑、("seq", [索引…]) 一個一個跑。
     順序不會跨過前面的屏障，結果和全部照順序跑一樣，只是能一起的一起。"""
+    from .desktop import parallel_target
+    windows = set()
+    computer = REG.plugins.get('computer')
+    foreground = computer and computer.settings.get('mode') == '前景操作'
     segs: list[tuple[str, list[int]]] = []
     cur: list[int] = []
     held: list[tuple[Path, bool]] = []
@@ -778,11 +785,20 @@ def plan_segments(calls: list[dict], cwd: str | None) -> list[tuple[str, list[in
         elif cur:
             seq(cur)
         cur, held = [], []
+        windows.clear()
 
     for i, c in enumerate(calls):
         name, args = c.get("name") or "", c.get("args")
         if not isinstance(args, dict) or "_raw" in args:
             close(); seq([i]); continue
+        if name == 'computer_use' and not foreground and (h := parallel_target(args)):
+            if (cur and not windows) or h in windows:
+                close()
+            windows.add(h)
+            cur.append(i)
+            continue
+        if windows:
+            close()
         if name in _SCOPED_READERS or name in _SCOPED_WRITERS:
             subs = [x for x in args["images"] if isinstance(x, dict)] if isinstance(args.get("images"), list) else [args]
             ps = [p for p in (_call_scope(name, x, cwd) for x in subs) if p is not None]
@@ -941,6 +957,9 @@ async def _run_tool(call: dict, ctx: TurnContext) -> dict:
         return {"type": "tool_result", "id": cid, "name": name, "output": output, "is_error": True}
     if tool is None:
         output, is_error = f"找不到工具：{name}", True
+    elif tool.plugin == 'mcp_client' and (getattr(ctx, 'session', {}).get('parent') or
+            'mcp_client' in ((getattr(ctx, 'session', {}).get('engine_state') or {}).get('plugins_off') or [])):
+        output, is_error = '這個對話沒有開啟 MCP 工具', True
     elif isinstance(args, dict) and "_raw" in args:
         output, is_error = _P("raw_args"), True
     elif name in getattr(ctx, "tool_exclude", ()) or (name not in getattr(ctx, "tool_add", ()) and (
@@ -2443,6 +2462,33 @@ def load_image_b64(block: dict) -> tuple[str, str]:
 _SNAP_MT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
 _MT_EXT = {v: k for k, v in _SNAP_MT.items() if k != ".jpeg"}
 SNAP_DIR = DATA / "imgsnap"
+
+
+def save_tool_picture(image, session_id: str) -> dict:
+    """把桌面或 MCP 回傳的圖片依對話存一份，回傳的尺寸就是模型用的座標系。"""
+    import io
+    from PIL import Image
+
+    folder = SNAP_DIR / session_id
+    folder.mkdir(parents=True, exist_ok=True)
+    size = img_fit(*image.size)
+    if image.size != size:
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    image.save(buf, 'PNG')
+    ext = '.png'
+    if buf.tell() > IMG_JPEG_OVER and 'A' not in image.getbands():
+        buf = io.BytesIO()
+        image.convert('RGB').save(buf, 'JPEG', quality=88)
+        ext = '.jpg'
+    raw = buf.getvalue()
+    path = folder / (hashlib.sha256(raw).hexdigest()[:32] + ext)
+    if not path.exists():
+        tmp = folder / (uuid.uuid4().hex + '.tmp')
+        tmp.write_bytes(raw)
+        tmp.replace(path)
+    return {'type': 'image', 'path': path.as_posix(), 'snap': path.as_posix(),
+            'media_type': _SNAP_MT[ext], 'size': list(size), 'tool_image': True}
 
 
 def snapshot_image(block: dict, session_id: str | None) -> dict:

@@ -1080,17 +1080,30 @@ async def list_tools():
         sp = specs.get(t.name) or {}
         chars, tok = tool_cost(t.name, tool_desc(t), sp.get("schema"))
         out.append({"name": t.name, "plugin": t.plugin, "description": tool_desc(t),
+                    **({"mcp_server": t.mcp_server} if getattr(t, "mcp_server", None) else {}),
                     "enabled": t.name not in off, "chars": chars, "tokens_est": tok})
     return out
 
 
 @app.post("/api/tools")
 async def set_tools(body: dict):
-    """body: {"disabled": [...]}；只改 disabled_tools，立即生效。"""
+    """儲存工具清單和電腦操作的預設開關。"""
     cfg = load_config()
-    cfg["disabled_tools"] = sorted({str(x) for x in body.get("disabled") or [] if x})
+    if "disabled" in body:
+        cfg["disabled_tools"] = sorted({str(x) for x in body.get("disabled") or [] if x})
+    if 'computer_use_enabled' in body:
+        if type(body['computer_use_enabled']) is not bool:
+            raise HTTPException(400, '桌面操作開關必須是 true 或 false')
+        cfg['computer_use_enabled'] = body['computer_use_enabled']
+        disabled = set(cfg.get('disabled_tools') or [])
+        if cfg['computer_use_enabled']:
+            disabled.discard('computer_use')
+        else:
+            disabled.add('computer_use')
+        cfg['disabled_tools'] = sorted(disabled)
     save_config(cfg)
-    REG.config["disabled_tools"] = cfg["disabled_tools"]
+    REG.config["disabled_tools"] = cfg.get("disabled_tools", [])
+    REG.config["computer_use_enabled"] = cfg.get("computer_use_enabled", False)
     await broadcast({"type": "state_changed"})
     return await list_tools()
 

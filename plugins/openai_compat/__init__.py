@@ -55,7 +55,7 @@ def _echo_mode(model: dict) -> str:
     return "turn"
 
 
-def _to_chat(messages: list[dict], vision: bool, echo: str) -> list[dict]:
+def _to_chat(messages: list[dict], vision: bool, echo: str, tool_images: bool = False) -> list[dict]:
     out: list[dict] = []
     # 這一回合從使用者最後一則真正的訊息開始（WOOF 自動發的接續、補推不算新回合）
     turn_start = 0
@@ -97,13 +97,25 @@ def _to_chat(messages: list[dict], vision: bool, echo: str) -> list[dict]:
                 msg["reasoning_details"] = details
             out.append(msg)
         elif role == "tool":
+            extra = []
             for b in blocks:
-                if b["type"] == "tool_result":
-                    out.append({"role": "tool", "tool_call_id": b["id"], "content": b["output"] or "(無輸出)"})
-            # 工具給的圖：tool 訊息很多服務商只收文字，所以放在工具結果後面另起一則 user（各家都收）。
+                if b["type"] != "tool_result":
+                    continue
+                content = b["output"] or "(無輸出)"
+                images = b.get("images") or []
+                # 官方 Flash 直接把桌面與 MCP 圖片放在對應的工具結果，舊訊息維持原格式。
+                if vision and tool_images and images and all(p.get('tool_image') for p in images):
+                    content = [{"type": "text", "text": content}]
+                    for p in images:
+                        mt, data = load_image_b64(p)
+                        content.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{data}"}})
+                else:
+                    extra.extend(images)
+                out.append({"role": "tool", "tool_call_id": b["id"], "content": content})
+            # 一般相容端點把圖片放在工具結果後。
             # 圖在前、便條在後：便條只出現在最後一次請求，拿掉時圖那段的快取前綴不變
             parts = []
-            for p in _tool_images(blocks):
+            for p in extra:
                 if vision:
                     mt, data = load_image_b64(p)
                     parts.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{data}"}})
@@ -694,7 +706,9 @@ class OpenAICompat:
         client = openai.AsyncOpenAI(api_key=key, base_url=model.get("base_url"), timeout=600,
                                     max_retries=sdk_retries(model))
         chat = [{"role": "system", "content": system}] + _to_chat(
-            messages, bool(model.get("vision")), _echo_mode(model))
+            messages, bool(model.get("vision")), _echo_mode(model),
+            tool_images=(urlsplit(model.get('base_url') or '').hostname == 'api.deepseek.com'
+                         and (model.get('model') or model['id']) == 'deepseek-flash'))
         kw: dict = {
             "model": model.get("model") or model["id"],
             "messages": chat,

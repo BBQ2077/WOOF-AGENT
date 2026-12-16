@@ -5,7 +5,7 @@
   tool_search(queries, limit?)   用關鍵字找工具（可一次多個查詢）
   tool_describe(names)           拿完整參數說明
   tool_call(calls)               執行，calls＝[{name, arguments}, ...]
-tool_search 的說明裡附一份「名稱＋一句話」的清單，模型看到名稱就能直接 tool_describe。
+MCP 目錄留在本機，模型用關鍵字查詢；少用的內建工具只附簡介。
 tool_call 會拆開，每一筆照一般工具的流程執行（停用檢查、先問我、快照等掛鉤都照常）。
 
 哪些可延遲：MCP 工具一律可以；內建工具只有設定裡列出的。
@@ -83,9 +83,8 @@ def register(woof):
         listing = _listing(deferred)
         return [
             {"name": "tool_search",
-             "description": ("搜尋還沒載入的工具。下面清單裡的工具要用時，先 tool_describe 拿參數，再用 tool_call 執行；"
-                             "不確定名稱就用 tool_search 以關鍵字找（queries 可一次放多個）。\n"
-                             "可用但未載入的工具：\n" + listing),
+             "description": ("搜尋 MCP 與延遲載入的工具，可用服務名、工具名或功能關鍵字。用 tool_describe 取得參數，再用 tool_call 執行。"
+                             + ("\n內建工具：\n" + listing if listing else "")),
              "schema": {"type": "object", "properties": {
                  "queries": {"type": "array", "items": {"type": "string"}, "description": "一個或多個查詢，每個是一種能力的關鍵字"},
                  "limit": {"type": "integer", "description": "每個查詢最多回傳幾個（預設 5）"}},
@@ -116,10 +115,14 @@ def register(woof):
         if mode == "關閉":
             return plain
         deferred = [t for t in plain if _deferrable(t["name"])]
-        if not deferred or (mode == "自動" and estimate_tools(deferred) < float(woof.settings.get("threshold") or 1500)):
+        mcp = {t["name"] for t in deferred if loop.REG.tools[t["name"]].plugin == "mcp_client"}
+        builtin = [t for t in deferred if t["name"] not in mcp]
+        if mode == "自動" and estimate_tools(builtin) < float(woof.settings.get("threshold") or 1500):
+            builtin = []
+        if not (mcp or builtin or getattr(ctx, "mcp_configured", False)):
             return plain + _light_bridge()
-        keep = [t for t in plain if t not in deferred]
-        return keep + _bridge_specs(deferred)
+        hidden = mcp | {t["name"] for t in builtin}
+        return [t for t in plain if t["name"] not in hidden] + _bridge_specs(builtin)
 
     def _pool(ctx) -> dict[str, dict]:
         """這個回合可以透過橋接取用的工具（已排除停用的）。"""
@@ -153,7 +156,7 @@ def register(woof):
             results.append(row)
             for n in hits:
                 req = (pool[n].get("schema") or {}).get("required") or []
-                tools[n] = {"description": pool[n]["description"], "required": req}
+                tools[n] = {"description": _first_sentence(pool[n]["description"], 160), "required": req}
         return {"output": json.dumps({"results": results, "tools": tools}, ensure_ascii=False, indent=1)}
 
     async def h_describe(args, tctx):
@@ -186,9 +189,10 @@ def register(woof):
                 continue
             sub = {"id": f"{tctx.call_id}-{i + 1}", "name": name, "args": (c or {}).get("arguments") or {}}
             outs.append(await loop._run_tool(sub, ctx))
+        pictures = [image for o in outs for image in o.get("images", []) if not o["is_error"]]
         if len(outs) == 1:
-            return {"output": outs[0]["output"], "is_error": outs[0]["is_error"]}
-        return {"output": json.dumps([{"name": o["name"], "ok": not o["is_error"], "output": o["output"]} for o in outs],
+            return {"images": pictures, "output": outs[0]["output"], "is_error": outs[0]["is_error"]}
+        return {"images": pictures, "output": json.dumps([{"name": o["name"], "圖片數": len(o.get("images", [])), "ok": not o["is_error"], "output": o["output"]} for o in outs],
                                      ensure_ascii=False, indent=1),
                 "is_error": all(o["is_error"] for o in outs)}
 

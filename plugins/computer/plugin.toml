@@ -1,0 +1,26 @@
+name = "computer"
+version = "0.2.0"
+kinds = ["tool"]
+description = "Windows 桌面、視窗與控制元件。可在本回合工具開啟 computer_use。"
+enabled = true
+
+[settings.mode]
+type = "select"
+options = ["優先背景", "僅限背景", "前景操作"]
+default = "優先背景"
+label = "操作模式｜優先背景會先問你再用實體鍵鼠，僅限背景只操作指定視窗，前景操作共用你的桌面。"
+
+[settings.activity]
+type = "boolean"
+default = true
+label = "偵測使用者操作｜你正在使用目標視窗時，暫停輸入並回報進度。"
+
+[settings.controls]
+type = "boolean"
+default = true
+label = "優先使用控制元件｜指定元件點擊或輸入時，直接操作按鈕或設定欄位值。"
+
+[settings.optimize]
+type = "boolean"
+default = true
+label = "自動最佳化截圖｜同一對話重複擷取相同範圍時，只送變動區域。需要完整畫面可指定 full。"

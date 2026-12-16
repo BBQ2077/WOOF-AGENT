@@ -21,7 +21,7 @@ import re
 CATS = {
     "read": ("讀取", "讀檔、搜尋檔案、看圖、網頁截圖、讀 Skill"),
     "write": ("寫入檔案", "建立、修改檔案，寫 Skill"),
-    "exec": ("執行指令", "terminal、背景程序"),
+    "exec": ("執行指令", "terminal、背景程序、桌面操作"),
     "network": ("網路", "網頁搜尋、讀網頁、生成圖片影片"),
     "agent": ("子代理與排程", "派子代理、建立排程"),
     "mcp": ("MCP 工具", "外部 MCP 伺服器提供的工具"),
@@ -52,7 +52,7 @@ TOOL_CAT = {
     "current_time": "read", "system_info": "read", "todo": "read", "ask_user": "read",
     "tool_search": "read", "tool_describe": "read", "tool_call": "read", "session_search": "read",
     "write_file": "write", "patch": "write", "skill_write": "write", "Write": "write", "Edit": "write",
-    "terminal": "exec", "process": "exec", "Bash": "exec",
+    "computer_use": "exec", "terminal": "exec", "process": "exec", "Bash": "exec",
     "web_search": "network", "web_extract": "network", "image_generate": "network", "video_generate": "network",
     "memory": "write", "memory_view": "read", "memory_write": "write",
     "delegate_task": "agent", "schedule": "agent",

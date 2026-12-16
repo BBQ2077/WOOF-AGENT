@@ -109,7 +109,9 @@ class Prefix(unittest.TestCase):
             on=lambda name, fn, order: self.reg.events.on(name, fn, 'tool_search', order)))
         first = self.specs()
         self.assertIn('tool_search', [s['name'] for s in first])
-        self.assertIn('mcp_local_x', wire(first).decode())
+        self.assertNotIn('mcp_local_x', wire(first).decode())
+        self.assertNotIn('查詢初版', wire(first).decode())
+        self.assertTrue({'tool_search','tool_describe','tool_call'} <= {t['name'] for t in first})
         self.reg.tools.pop('mcp_local_x')
         self.assertWire(first, self.specs(), '斷線')
         self.define('mcp_server_y', '新工具', {'type': 'object'}, None, 'mcp_client')
@@ -166,6 +168,8 @@ class Prefix(unittest.TestCase):
             Image.new('RGB', (24, 24), (i * 44, 10, 35)).save(path)
             picture = self.loop.snapshot_image({'path': str(path)}, self.sid)
             self.assertTrue(picture.get('snap'))
+            if i > 0:
+                picture['tool_image'] = True
             add('assistant', [{'type': 'thinking', 'text': f'步驟{i}', 'details': [] if chat else [
                 {'type': 'reasoning', 'id': f'rs_{i}', 'summary': [], 'encrypted_content': f'sealed_{i}'}]},
                 {'type': 'text', 'phase': 'commentary', 'text': f'查看第{i}張'},
@@ -184,6 +188,11 @@ class Prefix(unittest.TestCase):
             self.assertWire(last[field], now[field][:len(last[field])], f'第{i+1}次接續的歷史')
             self.assertEqual(wire(now[field]).count(b'data:image/'), i+1)
             if chat:
+                results = [m for m in now[field] if m['role'] == 'tool']
+                self.assertIsInstance(results[0]['content'], str)
+                for n, item in enumerate(results[1:], 1):
+                    self.assertEqual(item['tool_call_id'], f'call_{n}')
+                    self.assertEqual([p['type'] for p in item['content']], ['text', 'image_url'])
                 self.assertEqual([m['reasoning_content'] for m in now[field] if m.get('tool_calls')], [f'步驟{n}' for n in range(i+1)])
             else:
                 calls = [m for m in now[field] if m.get('type') == 'function_call']

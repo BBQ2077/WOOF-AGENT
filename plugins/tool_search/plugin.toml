@@ -8,7 +8,7 @@ enabled = true
 type = "select"
 default = "自動"
 options = ["自動", "開啟", "關閉"]
-label = "自動＝延遲的工具說明合計超過門檻才啟用；開啟＝有可延遲的工具就啟用；關閉＝全部工具照常送出。沒關閉時工具清單一律帶 tool_call，對話中途開的工具不用換清單"
+label = "自動＝MCP 工具按需搜尋，其他指定工具超過門檻才延遲載入；開啟＝有可延遲的工具就啟用；關閉＝全部工具照常送出。沒關閉時工具清單一律帶 tool_call，對話中途開的工具不用換清單"
 
 [settings.defer]
 type = "text"
@@ -23,4 +23,4 @@ label = "自動模式的門檻：延遲工具的說明合計超過幾個 token �
 [settings.listing_max]
 type = "number"
 default = 4000
-label = "工具清單最多佔幾個 token（超過就只列名稱，再超過只列來源）"
+label = "延遲載入的內建工具簡介最多佔幾個 token（超過就只列名稱，再超過只列來源）"

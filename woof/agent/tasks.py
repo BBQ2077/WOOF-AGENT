@@ -24,7 +24,7 @@ log = logging.getLogger("woof.tasks")
 
 TODO_STATUS = ("pending", "doing", "done", "skipped", "failed", "cancelled")
 TODO_CLOSED = ("done", "skipped", "failed", "cancelled")
-PLAN_TOOLS = {"write_file", "patch", "terminal", "process"}
+PLAN_TOOLS = {"computer_use", "write_file", "patch", "terminal", "process"}
 ASKS: dict[str, dict] = {}
 GOAL_TASKS: dict[str, asyncio.Task] = {}
 FLOW_BATCH: dict[str, str] = {}   # 這一輪方案流程的批次 id：拓展、方案審核、驗收子代理在側欄收成同一批

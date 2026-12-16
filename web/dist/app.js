@@ -17,7 +17,7 @@ const EFFORT_LABEL = { none: '關', off: '關', on: '開', minimal: '最小', lo
 const EFFORT_SCALE = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const EFFORT_HINT = { on: '開啟思考，先推理再回答', off: '不思考，最快', none: '不思考，最快', minimal: '幾乎不思考', low: '快速回答', medium: '一般難度', high: '仔細推理', xhigh: '更深入推理', max: '想得更久', ultra: '想最久，慢但最完整' };
 const TOOL_ICON = { delegate_task: '🤖', terminal: '⌨️', read_file: '📄', write_file: '✏️', patch: '🩹', search_files: '🔎', list_tree: '🗂️', skill_view: '📘',
-  skills_list: '📚', web_search: '🌐', web_extract: '🌐', vision_analyze: '👁️', view_page: '🖼️', watch_video: '🎬', Bash: '⌨️', Read: '📄', Write: '✏️',
+  skills_list: '📚', web_search: '🌐', web_extract: '🌐', vision_analyze: '👁️', view_page: '🖼️', watch_video: '🎬', computer_use: '🖥️', Bash: '⌨️', Read: '📄', Write: '✏️',
   Edit: '🩹', Grep: '🔎', Glob: '🔎', WebSearch: '🌐', WebFetch: '🌐', Task: '🤖', TodoWrite: '📝' };
 const BACKEND_LABEL = { openai_compat: 'OpenAI 相容 API', anthropic: 'Anthropic', claude_cli: 'Claude Code CLI' };
 const TOOL_POOL_LABEL = { firecrawl: 'Firecrawl', tavily: 'Tavily' };
@@ -4069,7 +4069,70 @@ function renderScopePill() {
   const p = $('#scopePill'); if (p) p.title = '這個對話能用哪些插件（' + (s ? scopeLabel(s) : '全部') + '）';
 }
 // ---- 設定：工具分區（依插件分組，每個工具一個開關；全域同一份停用清單）
+// 同一份工具目錄用在設定、外部 MCP 和上下文；分組只改顯示。
+function mcpDirectory(tools, row, servers) {
+  const groups = new Map((servers || []).map(s => [s.name, { server:s, items:[] }]));
+  for (const t of tools) {
+    const key = t.mcp_server || 'MCP';
+    if (!groups.has(key)) {
+      if (servers) continue;
+      groups.set(key, { items:[] });
+    }
+    groups.get(key).items.push(t);
+  }
+  if (!groups.size) return '';
+  const parts = [...groups].map(([key, {server:s, items}]) => {
+    const status = !s ? '' : !s.enabled ? '已停用' : s.connected ? '已連線' : s.error || '下次對話連線';
+    const summary = `<summary><strong>${esc(key)}</strong>${s ? `<small>${esc(s.transport || '')}</small>` : ''}`
+      + `<small class="mcp-count">${items.length ? `${items.filter(t => t.enabled).length} / ${items.length} 已啟用` : ''}</small>`
+      + (s ? `<span class="tag${s.enabled && s.connected ? ' t-ok' : s.enabled && s.error ? ' t-ex' : ''}">${esc(status)}</span>` : '') + '</summary>';
+    const controls = s ? `<div class="mcp-actions"><button class="sw sm${s.enabled ? ' on' : ''}" role="switch" aria-checked="${!!s.enabled}" aria-label="啟用 ${esc(key)}" data-mcp="${esc(key)}"></button><button class="btn sm" data-mcp-rm="${esc(key)}">移除</button></div>` : '';
+    const body = items.map(t => `<div class="mcp-item">${row(t)}</div>`).join('');
+    return `<div class="mcp-group" data-source="${esc(key)}"><details>${summary}${body || '<div class="mcp-hint">連線後會在這裡列出工具。</div>'}</details>${controls}</div>`;
+  });
+  return `<div class="mcp-dir${servers ? ' mcp-manage' : ''}"><div class="mcp-find"><input type="search" aria-label="搜尋 MCP 伺服器或工具" placeholder="搜尋伺服器、工具或功能"><small>${parts.length} 個伺服器</small></div>${parts.join('')}<div class="mcp-hint" hidden>找不到相符的伺服器或工具</div></div>`;
+}
+function filterMcp(input) {
+  const dir = input.closest('.mcp-dir');
+  const q = input.value.trim().toLowerCase();
+  let matched = 0;
+  for (const group of dir.querySelectorAll('.mcp-group')) {
+    const details = group.querySelector('details');
+    const all = group.dataset.source.toLowerCase().includes(q);
+    let hits = 0;
+    for (const item of group.querySelectorAll('.mcp-item')) {
+      item.hidden = !all && !item.textContent.toLowerCase().includes(q) && !(item.firstElementChild.dataset.desc || '').toLowerCase().includes(q);
+      if (!item.hidden) hits++;
+    }
+    group.hidden = !all && !hits;
+    if (!group.hidden) matched++;
+    if (q) {
+      if (!details.hasAttribute('data-was-open')) details.dataset.wasOpen = String(details.open);
+      details.open = !!hits;
+    } else if (details.hasAttribute('data-was-open')) {
+      details.open = details.dataset.wasOpen === 'true';
+      delete details.dataset.wasOpen;
+    }
+  }
+  dir.lastElementChild.hidden = matched !== 0;
+}
+document.addEventListener('input', e => { if (e.target.matches('.mcp-find input')) filterMcp(e.target); });
+function mcpView(box) {
+  const q = box.querySelector('.mcp-find input')?.value || '';
+  const open = new Set([...box.querySelectorAll('.mcp-group')].filter(g => {
+    const d = g.querySelector('details');
+    return d.dataset.wasOpen != null ? d.dataset.wasOpen === 'true' : d.open;
+  }).map(g => g.dataset.source));
+  return () => {
+    for (const group of box.querySelectorAll('.mcp-group')) group.querySelector('details').open = open.has(group.dataset.source);
+    const input = box.querySelector('.mcp-find input');
+    if (q && input) { input.value = q; filterMcp(input); }
+  };
+}
+
+function toolSettingRow(t) { return `<div class="trow${t.enabled ? '' : ' off'}"><button type="button" role="switch" aria-label="${esc(t.name)}" aria-checked="${!!t.enabled}" class="sw sm${t.enabled ? ' on' : ''}" data-tsw="${esc(t.name)}"></button><span class="tn"><code title="${esc(t.name)}">${esc(t.name)}</code><span class="ctx-tok" title="名稱＋說明＋參數結構的字元數；tok 為粗估">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</span></span><span class="d" title="${esc(t.description || '')}">${esc(t.description || '')}</span></div>`; }
 async function renderToolsSet(box) {
+  const restore = mcpView(box);
   if (!S.toolsAll) await loadToolsAll();
   const tools = S.toolsAll || [];
   if (!tools.length) { box.innerHTML = '<div class="blank">沒有工具（插件沒載入，或工具清單讀取失敗）</div>'; return; }
@@ -4078,23 +4141,27 @@ async function renderToolsSet(box) {
   const onCount = tools.filter((t) => t.enabled).length;
   const onTok = tools.filter((t) => t.sent ?? t.enabled).reduce((a, t) => a + (t.tokens_est || 0), 0);
   box.innerHTML = `<div class="sk-top" data-f="tAll"><span>共 ${tools.length} 個工具，已啟用 ${onCount} 個，啟用中約 ${onTok.toLocaleString()} tokens</span>`
-    + `<span class="grow"></span><button class="btn sm" data-tools="allon">全部啟用</button><button class="btn sm" data-tools="alloff">全部停用</button></div>`
+    + `<span class="grow"></span><button class="btn sm" data-tools="allon" title="只開啟一般工具">啟用一般工具</button><button class="btn sm" data-tools="alloff">全部停用</button></div>`
     + `<div class="pf-meta"><small>關掉一個工具只是模型不能呼叫它；系統提示裡的內容（記憶檔、使用者偏好等）照樣在，不會因此消失。</small></div>`
     + Object.keys(byP).sort().map((pl) => {
       const list = byP[pl];
       const n = list.filter((t) => t.enabled).length;
+      if (pl === 'mcp_client') return `<div class="tgrp"><h4>外部 MCP<small>${n}/${list.length} 已啟用</small></h4>${mcpDirectory(list,toolSettingRow)}</div>`;
       return `<div class="tgrp"><h4>${esc(pl)}<small>${n}/${list.length} 已啟用</small></h4><div class="list">`
-        + list.map((t) => `<div class="trow${t.enabled ? '' : ' off'}"><span class="sw sm${t.enabled ? ' on' : ''}" data-tsw="${esc(t.name)}"></span><span class="tn"><code>${esc(t.name)}</code><span class="ctx-tok" title="名稱＋說明＋參數結構的字元數；tok 為粗估">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</span></span><span class="d" title="${esc(t.description || '')}">${esc(t.description || '')}</span></div>`).join('')
+        + list.map(toolSettingRow).join('')
         + `</div></div>`;
     }).join('');
+  restore();
   box.onclick = async (e) => {
     const bulk = e.target.closest('[data-tools]');
     if (bulk) {
       const on = bulk.dataset.tools === 'allon';
-      const next = (S.toolsAll || []).map((t) => ({ ...t, enabled: on }));
       try {
-        await api('POST', '/api/tools', { disabled: on ? [] : next.map((t) => t.name) });
-        S.toolsAll = next; notify('ok', on ? '已全部啟用工具' : '已全部停用工具'); renderToolsSet(box);
+        S.toolsAll = await api('POST', '/api/tools', {
+          disabled: on ? [] : (S.toolsAll || []).map((t) => t.name),
+          ...(on ? {} : { computer_use_enabled: false }),
+        });
+        notify('ok', on ? '已啟用一般工具' : '已全部停用工具'); renderToolsSet(box);
       } catch (err) { notify('error', '切換失敗', err.message); }
       return;
     }
@@ -4197,6 +4264,7 @@ function sysNotify(title, body) {
 // ------------------------------------------------------------------ 上下文面板：用量、統計、這個對話的總提示詞、壓縮
 const CP = { sid: null, d: null, stats: null, draft: null };
 // 本回合工具每一列的開關：只改這個對話。權限、插件、計畫模式擋掉的不能開（灰色、不能按）
+function contextToolRow(t) { return `<div class="cp-tool" ${t.mcp_server ? `data-desc="${esc(t.description || '')}"` : ''} style="${t.enabled && !t.deferred ? '' : 'opacity:.55'}"><span title="${esc(t.name)}">${esc(t.name)}</span><b>${esc(t.plugin)}${t.drop_pending ? ' · 壓縮時關' : t.add_pending ? ' · 下次壓縮時打開' : t.session_on ? ' · 這個對話開著' : t.reason ? ' · ' + esc(t.reason) : ''}<em class="ctx-tok">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</em>${cpToolSw(t)}</b></div>`; }
 function cpToolSw(t) {
   if (t.bridge) return '';
   const on = t.enabled && !t.drop_pending;
@@ -4230,6 +4298,8 @@ async function refreshCtxPanel() {
 function renderCtxPanel() {
   const p = $('#ctxPanel');
   if (!p.classList.contains('on') || !CP.d || CP.sid !== S.sid) return;
+  const restoreMcp = p.dataset.mcpSid === S.sid ? mcpView(p) : null;
+  p.dataset.mcpSid = S.sid;
   const d = CP.d, st = CP.stats || {}, u = st.usage || {};
   const usage = S.usage[S.sid], m = selectedModel();
   const win = winOf(usage, m);
@@ -4300,7 +4370,7 @@ function renderCtxPanel() {
       <div class="cp-sh"><b>本回合工具</b><span class="pr-badge">${onTools} / ${tools.length} 個會送出${nDefer ? `・${nDefer} 個延遲載入` : ''}・約 ${tools.filter((t) => t.sent ?? t.enabled).reduce((a, t) => a + (t.tokens_est || 0), 0).toLocaleString()} tokens</span></div>
       <small class="cp-note">模型這一回合真正看得到的工具。灰色的是被排除，後面寫原因。每個工具的「字元」是名稱、說明與參數結構的 JSON 長度；tok 是粗估（英文約 4 字元 1 token，中文約 1.5 字元 1 token），實際計費以模型回報為準。</small>
       <small class="cp-note">右邊的開關只改這個對話，新對話照「設定 → 工具」。工具清單在快取最前面，選「現在」會在下一則重算整段對話；選「下次壓縮」會先保留目前的清單。權限、插件、計畫模式擋掉的不能在這裡開。</small>
-      ${tools.map((t) => `<div class="cp-tool" style="${t.enabled && !t.deferred ? '' : 'opacity:.55'}"><span>${esc(t.name)}</span><b>${esc(t.plugin)}${t.drop_pending ? ' · 壓縮時關' : t.add_pending ? ' · 下次壓縮時打開' : t.session_on ? ' · 這個對話開著' : t.reason ? ' · ' + esc(t.reason) : ''}<em class="ctx-tok">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</em>${cpToolSw(t)}</b></div>`).join('') || '<small class="cp-note">沒有任何工具。</small>'}
+      ${tools.filter(t => !t.mcp_server).map(contextToolRow).join('') + mcpDirectory(tools.filter(t => t.mcp_server),contextToolRow) || '<small class="cp-note">沒有任何工具。</small>'}
     </div>
     <div class="cp-sec">
       <div class="cp-sh"><b>輔助模型與搜尋</b></div>
@@ -4324,6 +4394,7 @@ function renderCtxPanel() {
       ${cpSum ? `<details class="cp-sum"><summary>看摘要內容</summary>${md(cpSum).outerHTML}</details>` : ''}
       <div class="cp-btns"><span class="btn" data-cp="compact">立即壓縮</span></div>
     </div>`;
+  restoreMcp?.();
 }
 $('#ctxPanel').addEventListener('input', (e) => { if (e.target.id === 'cpPrompt') CP.draft = e.target.value; });
 $('#ctxPanel').addEventListener('click', async (e) => {
@@ -5812,15 +5883,17 @@ function toolRows(p) {
   if (!S.toolsAll) return '<span>讀取中…</span>';
   const ts = S.toolsAll.filter((t) => t.plugin === p.name);
   if (!ts.length) return p.loaded ? '<span>這個插件沒有提供工具</span>' : '<span>啟用後才會列出</span>';
-  return ts.map((t) => `<div class="trow${t.enabled ? '' : ' off'}"><span class="sw sm${t.enabled ? ' on' : ''}" data-tsw="${esc(t.name)}"></span><span class="tn"><code>${esc(t.name)}</code><span class="ctx-tok" title="名稱＋說明＋參數結構的字元數；tok 為粗估">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</span></span><span class="d" title="${esc(t.description || '')}">${esc(t.description || '')}</span></div>`).join('');
+  return p.name === 'mcp_client' ? mcpDirectory(ts,toolSettingRow) : ts.map(toolSettingRow).join('');
 }
 async function toggleToolGlobal(name) {
   const next = (S.toolsAll || []).map((t) => (t.name === name ? { ...t, enabled: !t.enabled } : t));
   const hit = next.find((t) => t.name === name);
+  if (!hit) return;
   try {
-    await api('POST', '/api/tools', { disabled: next.filter((t) => !t.enabled).map((t) => t.name) });
-    S.toolsAll = next;
-    notify('ok', `${name} 已${hit && hit.enabled ? '啟用' : '停用'}`, '進行中的對話下一則會告訴模型，工具清單壓縮時才換（快取不斷）');
+    const patch = { disabled: next.filter((t) => !t.enabled).map((t) => t.name) };
+    if (name === 'computer_use') patch.computer_use_enabled = hit.enabled;
+    S.toolsAll = await api('POST', '/api/tools', patch);
+    notify('ok', `${name} 已${hit.enabled ? '啟用' : '停用'}`, '進行中的對話下一則會告訴模型，工具清單壓縮時才換（快取不斷）');
   } catch (e) { notify('error', '切換失敗', e.message); }
   renderPlugins();
 }
@@ -6117,17 +6190,30 @@ async function renderMcpSec(box) {
   const st = info.running ? '<span class="tag t-ok">執行中</span>'
     : info.enabled ? `<span class="tag t-ex">${info.error ? '未啟動' : '啟動中…'}</span> ${esc(info.error || '')}` : '<span class="tag">已關閉</span>';
   const tools = ['list_sessions', 'get_session', 'list_models', 'list_vendors', 'get_config', 'get_prompts_mode', 'send_message', 'set_prompts_mode', 'set_compress'];
-  box.innerHTML = `<div class="mcpst" data-f="mcpInfo">
+  box.innerHTML = `<div id="extMcp" data-f="mcpExt"></div>
+    <details class="mcp-service" data-f="mcpInfo"><summary><strong>讓其他程式連入 WOOF</strong><small>本機 MCP 服務</small>${st}</summary><div class="mcpst">
       <div class="frow"><div><b>對外提供 MCP</b><small>讓其他程式（例如 Claude Code）用 MCP 操作 WOOF；不用就關著，開程式比較快</small></div><div><span class="sw${info.enabled ? ' on' : ''}" id="mcpOn"></span></div></div>
-      <div class="frow"><div><b>狀態</b></div><div>${st}</div></div>
       <div class="frow"><div><b>網址</b></div><div><code>${esc(info.url)}</code></div></div>
-      <div class="frow"><div><b>權杖</b><small>外部模型連線時放在 Authorization: Bearer 後面</small></div><div class="mcp-tok"><code id="mcpTok">${esc(info.token)}</code><span class="btn" id="mcpCopy">複製</span></div></div>
+      <div class="frow"><div><b>權杖</b><small>外部模型連線時放在 Authorization: Bearer 後面</small></div><div class="mcp-tok"><code id="mcpTok">••••••••••••</code><button class="btn sm" id="mcpReveal" aria-pressed="false">顯示</button><button class="btn sm" id="mcpCopy">複製</button></div></div>
       <div class="frow"><div><b>可用工具</b><small>send_message 會跑完整回合並計費，其餘只讀或只改設定；API 金鑰不會經過 MCP</small></div><div class="mcp-tools">${tools.map((t) => `<code>${t}</code>`).join('')}</div></div>
 
-    </div>
-    <div class="sec-h">外部 MCP 伺服器（WOOF 當 client 去連）</div>
-    <div id="extMcp" data-f="mcpExt"></div>`;
-  $('#mcpCopy').onclick = () => { navigator.clipboard.writeText(info.token); notify('ok', '已複製權杖'); };
+    </div></details>`;
+  const tok = box.querySelector('#mcpTok'), reveal = box.querySelector('#mcpReveal');
+  const service = box.querySelector('.mcp-service');
+  let timer;
+  const show = yes => {
+    clearTimeout(timer);
+    tok.textContent = yes ? info.token : '••••••••••••';
+    reveal.textContent = yes ? '隱藏' : '顯示';
+    reveal.setAttribute('aria-pressed',String(yes));
+    if (yes) timer = setTimeout(() => show(false), 15000);
+  };
+  reveal.onclick = () => show(reveal.getAttribute('aria-pressed') !== 'true');
+  service.ontoggle = () => { if (!service.open) show(false); };
+  box.querySelector('#mcpCopy').onclick = async () => {
+    try { await navigator.clipboard.writeText(info.token); show(false); notify('ok', '已複製權杖'); }
+    catch { notify('error', '無法複製權杖'); }
+  };
   $('#mcpOn').onclick = async (e) => {
     const sw = e.currentTarget;
     if (sw.classList.contains('dis')) return;
@@ -7978,16 +8064,19 @@ function renderKeyEditor(box) {
 
 // ---- MCP / 進階
 function renderExternalMcpSec(box) {
-  box.innerHTML = `<div class="list" id="mcpRows"><div class="blank">讀取中…</div></div>
+  box.innerHTML = `<div class="mcp-bar"><div><b>外部 MCP 伺服器</b><small>連接外部服務，展開後可管理個別工具。</small></div><button class="btn sm" id="mcpRefresh">重新整理</button></div><div id="mcpRows"><div class="blank">讀取中…</div></div>
     <div class="card mcpadd" id="mcpAdd"><div class="mcpadd-h"><b>新增伺服器</b><small>stdio 填「指令 參數」；HTTP 填網址，標頭可省略</small></div>
       <div class="mcpform">
         <label>名稱</label><input id="mcpName" placeholder="例如 fs" maxlength="40">
         <label>類型</label><select id="mcpKind"><option value="stdio">stdio（本機指令）</option><option value="http">HTTP（網址）</option></select>
         <label>指令／網址</label><input id="mcpTarget" class="mono" placeholder="npx -y @modelcontextprotocol/server-filesystem C:/path">
-        <label>標頭</label><input id="mcpHeader" class="mono" placeholder="可省略，例如 Authorization:Bearer 你的權杖">
+        <label for="mcpHeader" hidden>標頭</label><input id="mcpHeader" hidden type="password" autocomplete="off" class="mono" placeholder="可省略，例如 Authorization:Bearer 你的權杖">
         <span></span><span class="mcpbtns"><span class="btn primary" id="mcpSave">加入</span></span>
       </div></div>`;
-  $('#mcpKind').addEventListener('change', (e) => { $('#mcpTarget').placeholder = e.target.value === 'http' ? 'https://example.com/mcp' : 'npx -y 套件名 參數'; });
+  $('#mcpRefresh').onclick = loadMcp;
+  $('#mcpKind').addEventListener('change', (e) => {
+    $('#mcpHeader').hidden = box.querySelector('label[for=mcpHeader]').hidden = e.target.value !== 'http';
+    $('#mcpTarget').placeholder = e.target.value === 'http' ? 'https://example.com/mcp' : 'npx -y 套件名 參數'; });
   $('#mcpSave').onclick = addMcpServer;
   loadMcp();
 }
@@ -7997,7 +8086,7 @@ async function addMcpServer() {
   if (/[|\r\n]/.test(name)) { notify('warn', '名稱不能含 | 或換行'); return; }
   const kind = $('#mcpKind').value;
   if (kind === 'http' && !/^https?:\/\//.test(target)) { notify('warn', 'HTTP 要以 http:// 或 https:// 開頭'); return; }
-  const line = [name, target, hdr].filter((x, i) => i < 2 || x).join(' | ');
+  const line = [name, target, kind === 'http' ? hdr : ''].filter((x, i) => i < 2 || x).join(' | ');
   try {
     const cur = await api('GET', '/api/mcp/servers');
     const lines = String(cur.servers || '').split('\n').filter(Boolean);
@@ -8021,17 +8110,28 @@ async function removeMcpServer(name) {
 async function loadMcp() {
   const box = $('#mcpRows');
   if (!box) return;
-  let rows = [];
-  try { rows = await api('GET', '/api/mcp'); } catch (e) { box.innerHTML = `<div class="blank">${esc(e.message)}</div>`; return; }
-  box.innerHTML = rows.length ? rows.map((r) => {
-    const st = r.connected ? `<span class="tag t-ok">已連線 · ${r.tools} 個工具</span>` : `<span class="tag t-ex">${esc(r.error || '尚未連線')}</span>`;
-    return `<div class="lrow">${avatar(r.name)}<div class="vname"><b>${esc(r.name)}</b><small>${esc(r.command || r.url || '')}</small></div>${st}<span class="sw${r.enabled ? ' on' : ''}" data-mcp="${esc(r.name)}"></span><span class="ib" data-mcp-rm="${esc(r.name)}" title="移除">${ico('x') || '✕'}</span></div>`;
-  }).join('') : '<div class="blank sm">還沒有外部伺服器<small>用下面的表單加入；連上後它的工具會出現在「工具」頁</small></div>';
-  box.querySelectorAll('[data-mcp-rm]').forEach((b) => (b.onclick = () => removeMcpServer(b.dataset.mcpRm)));
-  box.querySelectorAll('[data-mcp]').forEach((b) => (b.onclick = async () => {
-    await api('POST', '/api/mcp/' + encodeURIComponent(b.dataset.mcp), { enabled: !b.classList.contains('on') });
-    loadMcp();
-  }));
+  const restore = mcpView(box);
+  const request = box._request = Symbol();
+  try {
+    const [rows, tools] = await Promise.all([api('GET','/api/mcp'), api('GET','/api/tools')]);
+    if (box._request !== request || !box.isConnected) return;
+    S.toolsAll = tools;
+    box.innerHTML = mcpDirectory(tools.filter(t => t.mcp_server),toolSettingRow,rows)
+      || '<div class="list"><div class="blank sm">還沒有外部伺服器<small>在下方加入服務，下一次對話會自動連線。</small></div></div>';
+    restore();
+  } catch (e) { box.innerHTML = `<div class="blank">${esc(e.message)}</div>`; return; }
+  box.onclick = async e => {
+    const b = e.target.closest('[data-mcp-rm],[data-mcp],[data-tsw]');
+    if (!b || b.disabled) return;
+    if (b.dataset.mcpRm) return removeMcpServer(b.dataset.mcpRm);
+    b.disabled = true;
+    try {
+      if (b.dataset.tsw) await toggleToolGlobal(b.dataset.tsw);
+      else await api('POST','/api/mcp/' + encodeURIComponent(b.dataset.mcp),{enabled:!b.classList.contains('on')});
+      await loadMcp();
+    } catch (err) { notify('error','切換失敗',err.message); }
+    finally { b.disabled = false; }
+  };
 }
 function renderAbout(box) {
   box.innerHTML = `<div class="ab-hero"><span class="brand-mark xl"><svg><use href="#i-woof"/></svg></span>
