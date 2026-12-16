@@ -5,7 +5,8 @@
 - 授權碼換 token：https://auth.openai.com/oauth/token
 - 查額度：GET https://chatgpt.com/backend-api/wham/usage
 這條授權跟 WOOF 的 Sign in with ChatGPT 推理登入分開，憑證獨立存在 data/codex_quota.json
-（access／refresh／id token 用 DPAPI 加密）；只查額度，不送任何模型請求。
+（access／refresh／id token 用 DPAPI 加密）；背景刷新額度資料。
+「image_generate2-GPT」開啟後，會用這份授權呼叫 GPT Image。
 refresh token 會輪替，刷新時用執行緒鎖＋跨行程鎖。查詢失敗時保留上次成功資料。
 """
 from __future__ import annotations
@@ -386,6 +387,19 @@ def _refresh_locked(store: dict, force: bool = False) -> str:
     store["account"] = rec
     _save_store(store)   # 寫回失敗就丟例外：舊 refresh token 可能已被換掉，不能假裝成功
     return str(tok["access_token"])
+
+
+def credentials_for_image() -> tuple[str, str]:
+    """回傳 GPT 生圖用的 access token 與 ChatGPT 帳號 ID。"""
+    with _lock():
+        store = _load_store()
+        account_id = str(store["account"].get("account_id") or "")
+        if not account_id:
+            raise ReloginRequired("尚未連接 ChatGPT 帳號，請重新連接 Codex 額度授權")
+        access = _refresh_locked(store)
+        if not access:
+            raise ReloginRequired("ChatGPT 授權不可用，請重新連接")
+        return access, account_id
 
 
 def _usage_request(access: str, account_id: str) -> dict:

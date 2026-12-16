@@ -2281,7 +2281,7 @@ function toolCard(call, result) {
   el.className = `tool${running ? ' open' : ''}${isErr ? ' err' : ''}`;
   el.dataset.id = call.id;
   const args = fmtArgs(call.args);
-  el.innerHTML = `<div class="th"><span class="ti">${TOOL_ICON[call.name] || '🔧'}</span><code>${esc(call.name)}</code><span class="arg" title="${esc(toolArgSummary(call.name, call.args))}">${esc(toolArgSummary(call.name, call.args))}</span><span class="st">${st}</span>${ico('right', 'chev')}</div><pre></pre>`;
+  el.innerHTML = `<div class="th"><span class="ti">${TOOL_ICON[call.name] || '🔧'}</span><code>${esc(toolSwitchLabel(call.name))}</code><span class="arg" title="${esc(toolArgSummary(call.name, call.args))}">${esc(toolArgSummary(call.name, call.args))}</span><span class="st">${st}</span>${ico('right', 'chev')}</div><pre></pre>`;
   if (isErr && !running) {
     const eb = document.createElement('div');
     eb.className = 'terr';
@@ -2350,7 +2350,7 @@ function toolCard(call, result) {
     el.classList.add('ask', 'open');
     const bar = document.createElement('div');
     bar.className = 'approve';
-    bar.innerHTML = `<span class="q"><b>需要你確認</b> · 允許執行 <code>${esc(call.name)}</code>？${ap.reason ? `<small class="ap-why${/^危險/.test(ap.reason) ? ' bad' : ''}">${esc(ap.reason)}</small>` : ''}</span>`
+    bar.innerHTML = `<span class="q"><b>需要你確認</b> · 允許執行 <code>${esc(toolSwitchLabel(call.name))}</code>？${ap.reason ? `<small class="ap-why${/^危險/.test(ap.reason) ? ' bad' : ''}">${esc(ap.reason)}</small>` : ''}</span>`
       + `<span class="btn sm" data-approve="deny" data-id="${esc(call.id)}">拒絕</span>`
       + `<span class="btn sm" data-approve="always" data-id="${esc(call.id)}" title="這個對話之後的工具都直接執行（含危險指令；絕對禁止和黑名單照擋）。換權限模式就取消">這個對話都允許</span>`
       + `<span class="btn sm primary" data-approve="allow" data-id="${esc(call.id)}">允許</span>`;
@@ -4069,6 +4069,8 @@ function renderScopePill() {
   const p = $('#scopePill'); if (p) p.title = '這個對話能用哪些插件（' + (s ? scopeLabel(s) : '全部') + '）';
 }
 // ---- 設定：工具分區（依插件分組，每個工具一個開關；全域同一份停用清單）
+const GPT_IMAGE_TOOL = 'image_generate_gpt';
+const toolSwitchLabel = (name) => name === GPT_IMAGE_TOOL ? 'image_generate2-GPT' : name;
 // 同一份工具目錄用在設定、外部 MCP 和上下文；分組只改顯示。
 function mcpDirectory(tools, row, servers) {
   const groups = new Map((servers || []).map(s => [s.name, { server:s, items:[] }]));
@@ -4130,7 +4132,7 @@ function mcpView(box) {
   };
 }
 
-function toolSettingRow(t) { return `<div class="trow${t.enabled ? '' : ' off'}"><button type="button" role="switch" aria-label="${esc(t.name)}" aria-checked="${!!t.enabled}" class="sw sm${t.enabled ? ' on' : ''}" data-tsw="${esc(t.name)}"></button><span class="tn"><code title="${esc(t.name)}">${esc(t.name)}</code><span class="ctx-tok" title="名稱＋說明＋參數結構的字元數；tok 為粗估">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</span></span><span class="d" title="${esc(t.description || '')}">${esc(t.description || '')}</span></div>`; }
+function toolSettingRow(t) { return `<div class="trow${t.enabled ? '' : ' off'}"><button type="button" role="switch" aria-label="${esc(toolSwitchLabel(t.name))}" aria-checked="${!!t.enabled}" class="sw sm${t.enabled ? ' on' : ''}" data-tsw="${esc(t.name)}"></button><span class="tn"><code title="${esc(toolSwitchLabel(t.name))}">${esc(toolSwitchLabel(t.name))}</code><span class="ctx-tok" title="名稱＋說明＋參數結構的字元數；tok 為粗估">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</span></span><span class="d" title="${esc(t.description || '')}">${esc(t.description || '')}</span></div>`; }
 async function renderToolsSet(box) {
   const restore = mcpView(box);
   if (!S.toolsAll) await loadToolsAll();
@@ -4159,7 +4161,7 @@ async function renderToolsSet(box) {
       try {
         S.toolsAll = await api('POST', '/api/tools', {
           disabled: on ? [] : (S.toolsAll || []).map((t) => t.name),
-          ...(on ? {} : { computer_use_enabled: false }),
+          ...(on ? {} : { gpt_image_enabled: false, computer_use_enabled: false }),
         });
         notify('ok', on ? '已啟用一般工具' : '已全部停用工具'); renderToolsSet(box);
       } catch (err) { notify('error', '切換失敗', err.message); }
@@ -4264,7 +4266,7 @@ function sysNotify(title, body) {
 // ------------------------------------------------------------------ 上下文面板：用量、統計、這個對話的總提示詞、壓縮
 const CP = { sid: null, d: null, stats: null, draft: null };
 // 本回合工具每一列的開關：只改這個對話。權限、插件、計畫模式擋掉的不能開（灰色、不能按）
-function contextToolRow(t) { return `<div class="cp-tool" ${t.mcp_server ? `data-desc="${esc(t.description || '')}"` : ''} style="${t.enabled && !t.deferred ? '' : 'opacity:.55'}"><span title="${esc(t.name)}">${esc(t.name)}</span><b>${esc(t.plugin)}${t.drop_pending ? ' · 壓縮時關' : t.add_pending ? ' · 下次壓縮時打開' : t.session_on ? ' · 這個對話開著' : t.reason ? ' · ' + esc(t.reason) : ''}<em class="ctx-tok">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</em>${cpToolSw(t)}</b></div>`; }
+function contextToolRow(t) { return `<div class="cp-tool" ${t.mcp_server ? `data-desc="${esc(t.description || '')}"` : ''} style="${t.enabled && !t.deferred ? '' : 'opacity:.55'}"><span title="${esc(toolSwitchLabel(t.name))}">${esc(toolSwitchLabel(t.name))}</span><b>${esc(t.plugin)}${t.drop_pending ? ' · 壓縮時關' : t.add_pending ? ' · 下次壓縮時打開' : t.session_on ? ' · 這個對話開著' : t.reason ? ' · ' + esc(t.reason) : ''}<em class="ctx-tok">${(t.chars || 0).toLocaleString()} 字 ≈ ${(t.tokens_est || 0).toLocaleString()} tok</em>${cpToolSw(t)}</b></div>`; }
 function cpToolSw(t) {
   if (t.bridge) return '';
   const on = t.enabled && !t.drop_pending;
@@ -4314,6 +4316,7 @@ function renderCtxPanel() {
   const nDefer = tools.filter((t) => t.deferred).length;
   const fz = d.frozen;
   const auxRows = d.aux || [];
+  const gi = d.gpt_image || { limit: 0, used: 0, remaining: 0 };
   const AUX_NAMES = { fallback: '備用模型', vision: '看圖（VIS）', compact: '壓縮', subagent: '子代理', review: '自動審核' };
   const draft = CP.draft ?? base;
   const sm = ((cur() || {}).engine_state || {}).summary;
@@ -4373,6 +4376,12 @@ function renderCtxPanel() {
       ${tools.filter(t => !t.mcp_server).map(contextToolRow).join('') + mcpDirectory(tools.filter(t => t.mcp_server),contextToolRow) || '<small class="cp-note">沒有任何工具。</small>'}
     </div>
     <div class="cp-sec">
+      <div class="cp-sh"><b>GPT 生圖上限（這個對話）</b><span class="pr-badge${gi.limit ? ' ov' : ''}">${gi.limit ? `${gi.used} / ${gi.limit} 張（剩 ${gi.remaining}）` : `已生 ${gi.used} 張`}</span></div>
+      <small class="cp-note">只算這個對話成功生出的 GPT 圖（image_generate2-GPT）。留空或 0＝不限制；改數字只改總上限，已生的張數照算：例如上限 30 已生完，改成 35 只能再生 5 張。</small>
+      <div class="cp-win"><input id="cpGptImgLimit" type="number" min="0" step="1" placeholder="0＝不限制" value="${gi.limit || ''}"><span>張</span>
+        <span class="btn" data-cp="gptImgReset">不限制</span><span class="btn primary" data-cp="gptImgSave">套用</span></div>
+    </div>
+    <div class="cp-sec">
       <div class="cp-sh"><b>輔助模型與搜尋</b></div>
       <small class="cp-note">看圖（VIS）、壓縮、子代理、備用模型用哪個模型。在設定頁的「輔助模型」改。</small>
       ${auxRows.map((a) => `<div class="cp-tool"><span>${esc(AUX_NAMES[a.task] || a.task)}</span><b>${esc(a.label)}</b></div>`).join('')}
@@ -4386,7 +4395,7 @@ function renderCtxPanel() {
         <div><span>模型耗時（平均）</span><b>${fmtDur(tm.avg_model_ms)}</b></div>
         <div><span>工具耗時（總）</span><b>${fmtDur(tm.tool_ms_total)}</b></div>
       </div>
-      ${(tm.tools || []).length ? (tm.tools || []).slice(0, 8).map((t) => `<div class="cp-tool"><span>${esc(t.name)}</span><b>${t.calls} 次 · 平均 ${fmtDur(t.avg_ms)}${t.errors ? ` · 失敗 ${t.errors}` : ''}</b></div>`).join('') : '<small class="cp-note">還沒有工具呼叫。</small>'}
+      ${(tm.tools || []).length ? (tm.tools || []).slice(0, 8).map((t) => `<div class="cp-tool"><span>${esc(toolSwitchLabel(t.name))}</span><b>${t.calls} 次 · 平均 ${fmtDur(t.avg_ms)}${t.errors ? ` · 失敗 ${t.errors}` : ''}</b></div>`).join('') : '<small class="cp-note">還沒有工具呼叫。</small>'}
     </div>
     <div class="cp-sec">
       <div class="cp-sh"><b>壓縮</b></div>
@@ -4422,6 +4431,18 @@ $('#ctxPanel').addEventListener('click', async (e) => {
       const s = S.sessions.find((x) => x.id === sid);
       if (s) { s.engine_state = { ...(s.engine_state || {}) }; if (r.tok) s.engine_state.img_tok = r.tok; else delete s.engine_state.img_tok; }
       notify('ok', r.tok ? `這個對話每張圖最多 ${r.tok.toLocaleString()} token` : '這個對話的圖片改回照設定');
+      renderCtxPanel();
+    } catch (err) { notify('error', '設定失敗', err.message); }
+    return;
+  }
+  if (k === 'gptImgSave' || k === 'gptImgReset') {
+    const sid = S.sid, v = k === 'gptImgReset' ? 0 : Math.max(0, Math.round(Number($('#cpGptImgLimit').value) || 0));
+    try {
+      const r = await api('POST', `/api/sessions/${sid}/gpt_image_limit`, { limit: v });
+      if (CP.d && CP.sid === sid) CP.d.gpt_image = { limit: r.limit, used: r.used, remaining: r.remaining };
+      const s = S.sessions.find((x) => x.id === sid);
+      if (s) { s.engine_state = { ...(s.engine_state || {}) }; if (r.limit) s.engine_state.gpt_image_limit = r.limit; else delete s.engine_state.gpt_image_limit; }
+      notify('ok', r.limit ? `這個對話的 GPT 生圖上限：${r.limit} 張（已生 ${r.used} 張，剩 ${r.remaining} 張）` : `這個對話的 GPT 生圖不限制（已生 ${r.used} 張）`);
       renderCtxPanel();
     } catch (err) { notify('error', '設定失敗', err.message); }
     return;
@@ -5889,11 +5910,14 @@ async function toggleToolGlobal(name) {
   const next = (S.toolsAll || []).map((t) => (t.name === name ? { ...t, enabled: !t.enabled } : t));
   const hit = next.find((t) => t.name === name);
   if (!hit) return;
+  const gpt = name === GPT_IMAGE_TOOL;
+  if (gpt && hit.enabled && !await confirmBox('啟用image_generate2-GPT？',
+    '使用已連接的 ChatGPT／Codex 授權生圖，可能消耗訂閱額度。', { ok: '啟用' })) return;
   try {
-    const patch = { disabled: next.filter((t) => !t.enabled).map((t) => t.name) };
+    const patch = gpt ? { gpt_image_enabled: hit.enabled } : { disabled: next.filter((t) => !t.enabled).map((t) => t.name) };
     if (name === 'computer_use') patch.computer_use_enabled = hit.enabled;
     S.toolsAll = await api('POST', '/api/tools', patch);
-    notify('ok', `${name} 已${hit.enabled ? '啟用' : '停用'}`, '進行中的對話下一則會告訴模型，工具清單壓縮時才換（快取不斷）');
+    notify('ok', `${toolSwitchLabel(name)} 已${hit.enabled ? '啟用' : '停用'}`, '進行中的對話下一則會告訴模型，工具清單壓縮時才換（快取不斷）');
   } catch (e) { notify('error', '切換失敗', e.message); }
   renderPlugins();
 }
@@ -8460,7 +8484,7 @@ async function renderChatGPT() {
     ? `<div class="acct-row"><span class="tag t-off">等待額度授權</span><span>在瀏覽器登入 ChatGPT 並允許 Codex 額度查詢授權。</span><span class="grow"></span><span class="btn sm" id="quotaReopen">重新開啟授權頁</span><span class="btn sm" id="quotaCancel">取消</span></div>`
     : q.logged_in
     ? `<div class="acct-row"><span class="tag t-ok">額度授權</span><span>${esc(q.email || 'ChatGPT')}${q.plan_type ? ' · ' + esc(q.plan_type) : ''} · 自動查詢 5 小時／每週額度</span><span class="grow"></span><span class="btn sm" id="quotaRelogin">重新授權</span><span class="btn sm" id="quotaLogout">中斷額度授權</span></div>`
-    : `<div class="acct-row"><span class="tag t-rl">額度未連接</span><span>獨立 Codex 授權，只查剩餘額度；不需要安裝 Codex CLI，也不送模型請求</span><span class="grow"></span><span class="btn sm" id="quotaLogin">連接額度授權</span></div>`;
+    : `<div class="acct-row"><span class="tag t-rl">額度未連接</span><span>獨立 Codex 授權可查剩餘額度，也供啟用後的 image_generate2-GPT 生圖使用。無需安裝 Codex CLI。</span><span class="grow"></span><span class="btn sm" id="quotaLogin">連接額度授權</span></div>`;
   const bindQuota = () => {
     const b = $('#quotaLogin', box), r = $('#quotaRelogin', box);
     if (b) b.onclick = startCodexQuotaLogin;

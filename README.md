@@ -201,7 +201,8 @@ effort_style = "openai"
 
 - 適用 ChatGPT Plus、Pro、Business 等付費方案；免費方案在換 token 那一步會被 ChatGPT 拒絕（`invalid_grant`）。
 - 同帳號、同工作區選「重新登入」；切換到其他帳號或工作區選「新增帳號或工作區」，會用這台電腦固定的主機識別碼建立獨立註冊。已核發但尚未完成授權的註冊可個別繼續。
-- 「額度 → 剩餘額度 → ChatGPT 訂閱」的額度查詢使用獨立的 Codex OAuth 授權，不需要安裝 Codex CLI：在卡片按「連接額度授權」（或在「設定 → 模型商 → ChatGPT 方案」按「連接額度授權」），用瀏覽器登入 ChatGPT 並允許授權。WOOF 用官方 Codex CLI 公開的 OAuth client 與 WHAM usage 端點查詢，憑證獨立存在 `data/codex_quota.json`（DPAPI 加密），跟推理用的 Sign in with ChatGPT 登入分開，不送模型請求、不消耗推理額度。
+- 「額度 → 剩餘額度 → ChatGPT 訂閱」的額度查詢使用獨立的 Codex OAuth 授權，不需要安裝 Codex CLI：在卡片按「連接額度授權」（或在「設定 → 模型商 → ChatGPT 方案」按「連接額度授權」），用瀏覽器登入 ChatGPT 並允許授權。WOOF 用官方 Codex CLI 公開的 OAuth client 與 WHAM usage 端點查詢，憑證獨立存在 `data/codex_quota.json`（DPAPI 加密），跟推理用的 Sign in with ChatGPT 登入分開。查詢額度本身不送模型請求、不消耗推理額度。
+- **image_generate2-GPT**：預設關閉。在「上下文 → 本回合工具」開啟，只套用到這個對話。「設定 → 工具 → media」可調整所有對話的預設值。聊天時指名「用 GPT 生圖」時，用已連接的 ChatGPT／Codex 授權透過 GPT Image 生圖；可在對話的「上下文」面板設定這個對話的累計上限（例如 30 張，改成 35 只多出 5 張）。透過已連接的 ChatGPT／Codex 授權使用訂閱額度；帳號權限與實際扣抵上限由服務端決定。
 - 額度連上後背景每 5 分鐘自動刷新，卡片顯示 5 小時與每週剩餘百分比、重設倒數、資料更新時間；查詢失敗時保留最後一次成功資料並標示更新失敗原因。授權失效時卡片會提示重新連接。
 - 備援：後端電腦有 Codex CLI 並用相同信箱登入時，也可透過 `codex app-server` 讀 `account/rateLimits/read`；或開啟 [ChatGPT 用量與上限](https://chatgpt.com/settings/usage) 複製「5 小時用量上限」「每週上限」文字，在卡片按「手動快照」。手動快照按帳號保留百分比與時間。
 - 用量卡總數為服務商回報的輸入加輸出。思考是輸出的子項；有明細時另外顯示數量及涵蓋的呼叫數。快取命中率為快取讀取 token 佔輸入 token 的比例。

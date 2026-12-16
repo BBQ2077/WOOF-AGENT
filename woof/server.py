@@ -400,6 +400,7 @@ async def get_session_prompt(sid: str):
                          "label": (m or {}).get("label") or want or ("不使用" if task in ("fallback", "review") else "自動（沿用對話模型）")})
     web = REG.plugins.get("web_search")
     web_order = (web.settings.get("order") if web is not None else "") or ""
+    from woof import codex_image
     return {
         "default": base_prompt(),
         "override": ov,
@@ -412,6 +413,7 @@ async def get_session_prompt(sid: str):
         "web_order": web_order,
         "focus": (s.get("engine_state") or {}).get("focus_last"),
         "told": (s.get("engine_state") or {}).get("told"),
+        "gpt_image": codex_image.quota_info(sid),
     }
 
 
@@ -1070,8 +1072,8 @@ AUX_TASKS = ("fallback", "vision", "compact", "subagent", "review")
 
 @app.get("/api/tools")
 async def list_tools():
-    from woof.agent.loop import tool_cost
-    off = set(REG.config.get("disabled_tools") or [])
+    from woof.agent.loop import disabled_tools, tool_cost
+    off = disabled_tools()
     specs = {t["name"]: t for t in REG.tool_specs()}
     out = []
     for t in sorted(REG.tools.values(), key=lambda t: (t.plugin, t.name)):
@@ -1087,10 +1089,10 @@ async def list_tools():
 
 @app.post("/api/tools")
 async def set_tools(body: dict):
-    """儲存工具清單和電腦操作的預設開關。"""
+    """更新工具開關；image_generate_gpt 由 gpt_image_enabled 單獨控制。"""
     cfg = load_config()
     if "disabled" in body:
-        cfg["disabled_tools"] = sorted({str(x) for x in body.get("disabled") or [] if x})
+        cfg["disabled_tools"] = sorted({str(x) for x in body.get("disabled") or [] if x and x != "image_generate_gpt"})
     if 'computer_use_enabled' in body:
         if type(body['computer_use_enabled']) is not bool:
             raise HTTPException(400, '桌面操作開關必須是 true 或 false')
@@ -1101,9 +1103,14 @@ async def set_tools(body: dict):
         else:
             disabled.add('computer_use')
         cfg['disabled_tools'] = sorted(disabled)
+    if "gpt_image_enabled" in body:
+        if type(body["gpt_image_enabled"]) is not bool:
+            raise HTTPException(400, "GPT 生圖開關必須是 true 或 false")
+        cfg["gpt_image_enabled"] = body["gpt_image_enabled"]
     save_config(cfg)
     REG.config["disabled_tools"] = cfg.get("disabled_tools", [])
     REG.config["computer_use_enabled"] = cfg.get("computer_use_enabled", False)
+    REG.config["gpt_image_enabled"] = cfg.get("gpt_image_enabled", False)
     await broadcast({"type": "state_changed"})
     return await list_tools()
 
@@ -1265,7 +1272,7 @@ async def put_settings(body: dict):
             dropped.append(f"{task}（原指向 {cfg['aux'][task]}）")
             del cfg["aux"][task]
     if "disabled_tools" in body:
-        cfg["disabled_tools"] = sorted({str(x) for x in body["disabled_tools"] if x})
+        cfg["disabled_tools"] = sorted({str(x) for x in body["disabled_tools"] if x and x != "image_generate_gpt"})
     from .config import settings_keys
     try:
         pools = settings_keys(body["keys"]) if "keys" in body else None
@@ -2967,6 +2974,28 @@ async def set_img_tok(sid: str, body: dict):
         st.pop("img_tok", None)
     store.update_session(sid, engine_state=st)
     return {"ok": True, "tok": n}
+
+
+@app.post("/api/sessions/{sid}/gpt_image_limit")
+async def set_gpt_image_limit(sid: str, body: dict):
+    """這個對話的 GPT 生圖累計上限；0＝不限制。調高只增加差額，已生張數照算。"""
+    s = store.get_session(sid)
+    if not s:
+        raise HTTPException(404)
+    try:
+        n = int(body.get("limit") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "limit 要是整數（0＝不限制）")
+    if n < 0:
+        raise HTTPException(400, "上限要是 0 或正整數")
+    st = dict(s.get("engine_state") or {})
+    if n:
+        st["gpt_image_limit"] = n
+    else:
+        st.pop("gpt_image_limit", None)
+    store.update_session(sid, engine_state=st)
+    from woof import codex_image
+    return {"ok": True, **codex_image.quota_info(sid)}
 
 
 @app.post("/api/sessions/{sid}/goal")

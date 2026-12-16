@@ -114,3 +114,36 @@ def register(woof):
         }, "required": ["prompt"]},
         video_generate,
     )
+
+    from woof import codex_image
+    from woof.loader import REG
+
+    async def image_generate_gpt(args, ctx):
+        from woof.agent.loop import tool_enabled
+
+        def gpt_enabled() -> bool:
+            tool = REG.tools.get("image_generate_gpt")
+            return bool(tool and tool.plugin == "media" and tool_enabled(tool.name, ctx.turn, live=True))
+
+        await ctx.output("正在用 GPT Image 生圖（可能需要幾分鐘）…\n")
+        try:
+            root_sid = getattr(getattr(ctx, "turn", None), "root_session_id", None) or ctx.session_id
+            path = await codex_image.generate(args.get("prompt"), session_id=ctx.session_id,
+                                              size=args.get("size", "auto"), quality=args.get("quality", "auto"),
+                                              still_enabled=gpt_enabled, quota_session_id=root_sid)
+        except codex_image.ImageGenerationError as exc:
+            return {"output": str(exc), "is_error": True}
+        return {"output": f"GPT 生圖完成：{path}\n回覆時寫 MEDIA:{path} 讓介面顯示這張圖。"}
+
+    woof.add_tool(
+        "image_generate_gpt",
+        "image_generate2-GPT（GPT Image）：用已連接的 ChatGPT／Codex 訂閱授權，從文字生成一張圖，可能消耗額度。"
+        "使用者指名 GPT 生圖時使用；一般生圖用 image_generate。"
+        "完成時用 MEDIA:<路徑> 顯示。",
+        {"type": "object", "properties": {
+            "prompt": {"type": "string", "description": "畫面描述"},
+            "size": {"type": "string", "enum": list(codex_image.SIZES), "description": "尺寸；預設 auto"},
+            "quality": {"type": "string", "enum": list(codex_image.QUALITIES), "description": "畫質；預設 auto"},
+        }, "required": ["prompt"], "additionalProperties": False},
+        image_generate_gpt,
+    )

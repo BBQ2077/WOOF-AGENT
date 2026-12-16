@@ -631,9 +631,31 @@ def disabled_tools() -> set[str]:
     s = set(REG.config.get("disabled_tools") or [])
     if REG.config.get("computer_use_enabled") is not True:
         s.add("computer_use")
+    if REG.config.get("gpt_image_enabled") is True:
+        s.discard("image_generate_gpt")
+    else:
+        s.add("image_generate_gpt")
     if "memory" in s:  # 舊設定：memory 拆成 memory_view（只讀）與 memory_write 之前停用的，當成停用寫入
         s.add("memory_write")
     return s
+
+
+def tool_enabled(name: str, ctx, *, live: bool = False) -> bool:
+    """一般呼叫看本回合開關；等待確認或授權後，依這個對話最新的設定判斷。"""
+    if name in getattr(ctx, "tool_exclude", ()):
+        return False
+    if live:
+        session = store.get_session(ctx.session_id)
+        tool = REG.tools.get(name)
+        if not session or not tool:
+            return False
+        es = session.get("engine_state") or {}
+        if tool.plugin in (es.get("plugins_off") or ()):
+            return False
+        add, off, include = (es.get(k) or () for k in ("tools_add", "tools_off", "tools_on"))
+    else:
+        add, off, include = (getattr(ctx, k, ()) or () for k in ("tool_add", "tool_off", "tool_include"))
+    return name in add or (name not in off and (name in include or name not in disabled_tools()))
 
 
 def active_tool_specs(exclude: set[str] | None = None, include: set[str] | None = None) -> list[dict]:
@@ -962,8 +984,7 @@ async def _run_tool(call: dict, ctx: TurnContext) -> dict:
         output, is_error = '這個對話沒有開啟 MCP 工具', True
     elif isinstance(args, dict) and "_raw" in args:
         output, is_error = _P("raw_args"), True
-    elif name in getattr(ctx, "tool_exclude", ()) or (name not in getattr(ctx, "tool_add", ()) and (
-            (name in disabled_tools() and name not in getattr(ctx, "tool_include", ())) or name in getattr(ctx, "tool_off", ()))):
+    elif not tool_enabled(name, ctx):
         output, is_error = f"工具 {name} 已被停用", True
     elif not (ok := await _approved(call, ctx))[0]:
         output, is_error = ok[1], True

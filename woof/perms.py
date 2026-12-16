@@ -53,7 +53,7 @@ TOOL_CAT = {
     "tool_search": "read", "tool_describe": "read", "tool_call": "read", "session_search": "read",
     "write_file": "write", "patch": "write", "skill_write": "write", "Write": "write", "Edit": "write",
     "computer_use": "exec", "terminal": "exec", "process": "exec", "Bash": "exec",
-    "web_search": "network", "web_extract": "network", "image_generate": "network", "video_generate": "network",
+    "web_search": "network", "web_extract": "network", "image_generate": "network", "image_generate_gpt": "network", "video_generate": "network",
     "memory": "write", "memory_view": "read", "memory_write": "write",
     "delegate_task": "agent", "schedule": "agent",
 }
