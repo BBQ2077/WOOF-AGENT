@@ -146,6 +146,10 @@ class Prefix(unittest.TestCase):
                    auth='' if chat else 'chatgpt_plan', effort_style='deepseek' if chat else 'openai')
         tools = await self.loop.tool_specs_for(self.ctx)
         history = self.loop.history(self.sid)
+        if self.ctx.session['engine_state'].get('summary'):
+            hooks = {}
+            plugin('context').register(NS(settings={}, on=lambda ev, fn, **kw: hooks.setdefault(ev, fn)))
+            history = hooks['before_request'](history, self.ctx)
         engine = self.oa.OpenAICompat(NS(settings={}))
         fn = engine._once_chat if chat else engine._once_responses
         with patch.object(self.oa.openai, 'AsyncOpenAI', return_value=sdk), patch.object(engine, '_max_out', AsyncMock(return_value=4096)):
@@ -199,6 +203,22 @@ class Prefix(unittest.TestCase):
                 self.assertEqual(calls[-1]['arguments'], '{"n":'+str(i)+'}')
                 self.assertEqual(sum('encrypted_content' in m for m in now[field]), i+1)
                 self.assertEqual(sum(m.get('phase') == 'commentary' for m in now[field]), i+1)
+            last = now
+
+        # 中途壓縮後，使用者插話及下一回合只能在已送出的內容後面追加。
+        boundary = self.store.get_messages(self.sid)[-1]['id']
+        self.state(compress_count=1, summary={'through': boundary, 'text': '已檢查五張', 'quotes': '',
+                   'inflight': boundary, 'inflight_text': '壓縮當時的原話：繼續'})
+        add('assistant', [{'type': 'text', 'text': '目前進度'}])
+        last = asyncio.run(self.request(chat))
+        self.assertIn('壓縮當時的原話：繼續', wire(last[field]).decode())
+        for text, meta in [('補充說明', {'steer': True}), ('下一題', {})]:
+            self.store.add_message(self.sid, 'user', [{'type': 'text', 'text': text}], meta)
+            self.loop._TOOLS_FROZEN.clear()
+            now = asyncio.run(self.request(chat))
+            self.assertWire(last[field], now[field][:len(last[field])], '壓縮後的歷史')
+            self.assertIn(text, wire(now[field][len(last[field]):]).decode())
+            add('assistant', [{'type': 'text', 'text': '收到'}])
             last = now
 
     def test_Astra連續五張截圖跨回合(self):

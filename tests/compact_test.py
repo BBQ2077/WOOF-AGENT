@@ -322,6 +322,44 @@ class Flow(unittest.TestCase):
         hist = {m["id"]: m for m in loop.history(self.sid)}
         self.assertEqual(got[-2:], [hist[m["id"]] for m in self.sent[-2:]])   # 之後新增的照主對話的送法接在後面
 
+    def test_壓縮後的原話在插話換回合和重載後都相同(self):
+        def add(role, text, meta=None):
+            return store.add_message(self.sid, role, [{"type": "text", "text": text}], meta or {})
+
+        add("user", "保留這句追加要求", {"steer": True})
+        add("assistant", big(4000))
+        add("assistant", "進度")
+        self.ctx.mid_turn = True
+        self.run_with(["@@ 改 7\n- 在讀 f3"])
+        saved = self.summ()["inflight_text"]
+        self.assertIn("第 3 個追加要求", saved)
+        self.assertIn("保留這句追加要求", saved)
+        first = self.hooks["before_request"](loop.history(self.sid), self.ctx)
+        self.assertIn(saved, first[0]["content"][0]["text"])
+        for text, meta in [("先等一下", {"steer": True}), ("換下一個任務", {})]:
+            add("user", text, meta)
+            hooks = {}
+            C.register(types.SimpleNamespace(settings={}, on=lambda ev, fn, **kw: hooks.setdefault(ev, fn)))
+            now = hooks["before_request"](loop.history(self.sid), self.ctx)
+            self.assertEqual(first, now[:len(first)])
+            self.assertNotIn(text, now[0]["content"][0]["text"])
+            self.assertIn(text, str(now[-1]["content"]))
+            first = now
+
+    def test_既有摘要按上次實際送出的位置保留原話(self):
+        earlier, later = self.sent[-2]["id"], self.sent[-1]["id"]
+        for anchor, present in [(earlier, True), (later, False)]:
+            es = {"summary": {"text": PREV, "through": earlier, "inflight": self.sent[0]["id"], "quotes": ""},
+                  "usage": {"through": anchor}}
+            store.update_session(self.sid, engine_state=es)
+            head = self.hooks["before_request"](loop.history(self.sid), self.ctx)[0]
+            self.assertEqual("最早的要求" in head["content"][0]["text"], present)
+            es = store.get_session(self.sid)["engine_state"]
+            self.assertEqual(bool(es["summary"]["inflight_text"]), present)
+            es["usage"]["through"] = later
+            store.update_session(self.sid, engine_state=es)
+            self.assertEqual(head, self.hooks["before_request"](loop.history(self.sid), self.ctx)[0])
+
     def test_first_summary_full_text(self):
         es = dict(store.get_session(self.sid)["engine_state"])
         es.pop("summary")

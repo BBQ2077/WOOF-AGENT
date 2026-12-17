@@ -4,7 +4,7 @@
 之後的回合只送「摘要 + 最近幾則」。原始訊息留在資料庫，不刪除。
 
 摘要存在對話的 engine_state.summary：
-  {"through": 最後被摘要的訊息 id, "text": 摘要, "at": 時間, "kept": [...], "quotes": 附的原話, "inflight": ..., "cache": [輸入, 快取讀取]}
+  {"through": 最後被摘要的訊息 id, "text": 摘要, "at": 時間, "kept": [...], "quotes": 附的原話, "inflight": 進行中的要求 id, "inflight_text": 壓縮時附上的原話, "cache": [輸入, 快取讀取]}
 
 設定（插件 context）：
   window    壓縮用的上下文大小（token）；0＝照模型的 context_window
@@ -983,7 +983,7 @@ def register(woof):
         if cut <= 0:
             ctx.compact_reason = f"還沒壓縮過的部分都在原樣保留的量（約 {_tail_tok():,} token）以內，不需要壓縮"
             return
-        # 回合進行中、使用者這次的要求被切進摘要：在摘要後面原文重述（before_request），模型才知道還在做什麼
+        # 回合進行中、使用者這次的要求被切進摘要：在摘要後面原文重述，模型才知道還在做什麼
         inflight = 0
         if mid and (req is None or cut > req):
             inflight = pending[req]["id"] if req is not None else int(summary.get("inflight") or 0)
@@ -1114,6 +1114,9 @@ def register(woof):
         at = time.time()
         cur["summary"] = {"through": older[-1]["id"], "text": text, "quotes": quotes, "at": at,
                           "kept": sorted(recent_ids), "mode": mode, "inflight": inflight, "cache": stat}
+        if inflight and inflight <= older[-1]["id"]:
+            request = _turn_requests(msgs, inflight)
+            cur["summary"]["inflight_text"] = _prompt_get("compact_inflight", request=request) if request else ""
         if fallback:
             # 記下整理之前的那份摘要，之後請模型照原本的內容重寫
             base = {k: v for k, v in summary.items() if k not in ("fallback", "redo")}
@@ -1169,14 +1172,23 @@ def register(woof):
             body += _prompt_get("compact_users", users=users)
         if "session_search" in getattr(getattr(ctx, "registry", None), "tools", {}):
             body += _prompt_get("compact_recall", sid=ctx.session_id)
-        # 回合中途壓縮時，使用者這一回合的訊息被摘要進去了：在摘要後面原文重述，模型才知道還在做什麼。
-        # 一回合＝最後一則不是插話的使用者訊息起，加上之後的插話；全部依時間貼出，不只最後一則（插話常是補充，單貼會被當成整個任務）
+        # 壓縮時附的原話和摘要一起保留。後續發言和插話只接在後面。
         inf = int(summary.get("inflight") or 0)
-        newer_user = any(m["role"] == "user" and not (m.get("meta") or {}).get("internal") for m in kept)
-        if inf and inf <= through and not newer_user:
-            req_text = _turn_requests(messages, inf)
-            if req_text:
-                body += _prompt_get("compact_inflight", request=req_text)
+        if inf and inf <= through:
+            if "inflight_text" not in summary:
+                # 已有的對話按上次送到哪一則還原，這次才加的訊息不算進去。
+                from woof.prompts import previous_inflight
+
+                es = st.get("engine_state") or {}
+                anchor = int((es.get("usage") or {}).get("through") or 0)
+                sent_later = any(m["role"] == "user" and not (m.get("meta") or {}).get("internal")
+                                 and int(m.get("id") or 0) <= anchor for m in kept)
+                request = "" if sent_later else _turn_requests(messages, inf)
+                text = previous_inflight(request) if request else ""
+                summary = {**summary, "inflight_text": text}
+                if ctx.session_id not in _override:
+                    store.update_session(ctx.session_id, engine_state={**es, "summary": summary})
+            body += summary["inflight_text"]
         body += _prompt_get("compact_end")
         head = {"role": "user", "content": [{"type": "text", "text": body}]}
         return [head, *kept]

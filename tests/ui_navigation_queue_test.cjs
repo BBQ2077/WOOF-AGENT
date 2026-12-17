@@ -162,3 +162,27 @@ test('重連後切到背景分頁才讀取離線期間的歷史',async()=>{
   vm.runInNewContext(block('for (const t of S.tabs) if (t.sid) { t.loaded = false;', 'restoreConnection(ws);'),{S:h.st});
   const opened=h.open('b');h.waiting.b[0].resolve([{id:1},{id:2}]);await opened;assert.deepEqual(b.msgs.map(m=>m.id),[1,2]);
 });
+
+test('重開立即顯示已存用量，切換對話、壓縮及重連時保留最新數字', async () => {
+  const ring = {style:{setProperty(){}},classList:{toggle(){},remove(){}}};
+  const el = {'#meterFill':{parentElement:ring},'#meterTxt':{},'#meterTip':{}};
+  const saved = {id:'a',engine_state:{compress_count:11,usage:{context_used:112500}}};
+  const S = {sid:'a',usage:{},tabs:[],sessions:[saved,{id:'b'}],ctxCap:225000};
+  let response = pending();
+  const ctx = vm.createContext({S,$:s=>el[s],cur:()=>S.sessions.find(s=>s.id===S.sid),
+    selectedModel:()=>({context_window:272000}),api:()=>response.p,loadGroups:async()=>{}});
+  vm.runInContext([block('const currentUsage =', '// ------------------------------------------------------------------ 對話內容'),
+    block('const sessWin =','async function renderCompressSec('),
+    block('async function loadSessions(', 'async function loadGroups(')].join('\n'),ctx);
+  const text = () => { ctx.renderMeter(); return el['#meterTxt'].textContent; };
+  assert.equal(text(),'上下文 50% · 壓縮 11 次');
+  S.sid='b'; assert.equal(text(),'上下文 —');
+  S.sid='a'; S.usage.a={context_used:45000,estimated:true};
+  assert.equal(text(),'上下文 約 20% · 壓縮 11 次');
+  const first=ctx.loadSessions(true); response.resolve([saved]); await first;
+  assert.equal(el['#meterTxt'].textContent,'上下文 50% · 壓縮 11 次');
+  S.usage.a={context_used:90000}; response=pending();
+  const second=ctx.loadSessions(true); S.usage.a={input_tokens:67000,output_tokens:500};
+  response.resolve([saved]); await second;
+  assert.equal(el['#meterTxt'].textContent,'上下文 30% · 壓縮 11 次');
+});

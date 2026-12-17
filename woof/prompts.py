@@ -257,10 +257,10 @@ _e("auto_review", "權限", "自動審核", "「先問我」時，先請審核�
 _e("tool_pruned", "壓縮", "舊工具輸出的佔位", "壓縮時先把較早、已經用過的工具輸出換成這一行（夠的話就不用寫摘要）",
    "[舊工具輸出已清掉：{name}，{status}，原本約 {chars} 字。要看內容就重新執行或讀取]",
    "[這是較早的工具輸出，為了節省上下文已經清掉：{name}，{status}，原本約 {chars} 字。還需要內容的話，重新執行或重新讀取]", vars="name, status, chars"),
-_e("compact_inflight", "壓縮", "壓縮時仍在進行中", "回合做到一半壓縮、使用者這次的要求被摘要進去時，接在摘要後面",
-   "\n\n【這一回合還在做】使用者這一回合的訊息（原文，依時間；後面的是他途中追加或修改的）。還沒做完：接著做，不要重做。\n\n{request}",
-   "\n\n【這一回合還在做】下面是使用者這一回合的訊息，原文照錄、依時間排列；後面的是他在途中追加或修改的。"
-   "壓縮時還沒做完：請接著做完，不要從頭開始，已經完成的步驟不要重做。\n\n{request}", vars="request"),
+_e("compact_inflight", "壓縮", "壓縮時的要求", "回合中途壓縮時，將當時的要求及插話照時間附在摘要後面",
+   "\n\n【壓縮當時的要求】若這回合仍在進行，接著做未完成的部分。後續有新訊息，以最新要求為準。\n\n{request}",
+   "\n\n【壓縮當時的要求】以下是當時的使用者原話和插話，依時間排列。若這回合仍在進行，從未完成的部分接著做。"
+   "後面有新訊息時，以最新要求為準，已完成的步驟不必重做。\n\n{request}", vars="request"),
 _e("vision", "其他", "看圖助手", "看圖工具，以及不能看圖的模型收到圖片時交給看圖模型",
    "你是看圖助手，用繁體中文精確回答。",
    "你是看圖助手，用繁體中文精確、有依據地回答，看不清楚的地方直接說看不清楚。"),
@@ -410,6 +410,17 @@ def get(key: str, cfg: dict | None = None, **fmt) -> str:
     """取得某段內部提示詞（有覆寫用覆寫）。fmt 代入 {名稱}。"""
     text = _lang(overrides().get(key) or CATALOG[key][_mode(cfg)])
     return text.format(**fmt) if fmt else text
+
+
+def previous_inflight(request: str) -> str:
+    """還原已送出的摘要原話，保留當時的格式。"""
+    template = overrides().get("compact_inflight")
+    if not template:
+        template = ("\n\n【這一回合還在做】使用者這一回合的訊息（原文，依時間；後面的是他途中追加或修改的）。還沒做完：接著做，不要重做。\n\n{request}"
+                    if _mode(None) == "lean" else
+                    "\n\n【這一回合還在做】下面是使用者這一回合的訊息，原文照錄、依時間排列；後面的是他在途中追加或修改的。"
+                    "壓縮時還沒做完：請接著做完，不要從頭開始，已經完成的步驟不要重做。\n\n{request}")
+    return _lang(template).format(request=request)
 
 
 def get_in(key: str, mode: str, **fmt) -> str:

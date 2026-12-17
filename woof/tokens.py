@@ -124,6 +124,7 @@ def _estimate_all(session_id: str, es: dict, upto: int = 0) -> int:
         through = int(summ.get("through") or 0)
         hist = [m for m in hist if int(m.get("id") or 0) > through]
         n += estimate_text(summ["text"]) + estimate_text(summ.get("quotes") or "") + 300
+        n += estimate_text(summ.get("inflight_text") or "")
     cut = int(es.get("think_cut") or 0)
     hist = [{**m, "content": [b for b in m.get("content") or [] if b.get("type") not in ("thinking", "redacted_thinking")]}
             if m.get("role") == "assistant" and int(m.get("id") or 0) <= cut else m for m in hist]

@@ -41,7 +41,10 @@ class BranchBoundary(unittest.TestCase):
         self.assertEqual(state["prune"]["through"], messages[-1]["id"])
 
     def test_full_branch_keeps_valid_summary(self):
+        self.state["summary"].update(inflight=self.early, inflight_text="原對話進行中的要求")
+        store.update_session(self.sid, engine_state=self.state)
         branch = store.fork_session(self.sid, 0, "完整分支")
+        self.assertNotIn("inflight_text", branch["engine_state"]["summary"])
         messages = store.get_messages(branch["id"])
         self.assertEqual(len(messages), 3)
         self.assertEqual(branch["engine_state"]["summary"]["through"], messages[1]["id"])

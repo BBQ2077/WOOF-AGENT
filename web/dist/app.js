@@ -298,8 +298,6 @@ async function loadTab(t) {
       ids.add(m.id); return true;
     }));
     t.loaded = true;
-    const s = S.sessions.find((x) => x.id === sid);
-    if (s && s.engine_state && s.engine_state.usage && !S.usage[sid]) S.usage[sid] = s.engine_state.usage;
   })();
   try { await req.promise; }
   finally { if (current()) t.loadRequest = null; }
@@ -1026,7 +1024,7 @@ function md(text, live) {
 async function restoreConnection(ws, attempt = 0) {
   if (S.ws !== ws || ws.readyState !== 1) return;
   try {
-    await Promise.all([loadSessions(), refreshState()]);
+    await Promise.all([loadSessions(true), refreshState()]);
     if (S.ws === ws && ws.readyState === 1) resumeQueuedSends();
   } catch (e) {
     if (attempt < 3) setTimeout(() => restoreConnection(ws, attempt + 1), 1000 * (attempt + 1));
@@ -1360,7 +1358,7 @@ function onEvent(ev) {
       if (i >= 0) S.sessions[i] = ev.session; else S.sessions.unshift(ev.session);
       if (ev.session.id === S.sid && prevSum !== JSON.stringify(((ev.session.engine_state || {}).summary) || null)) renderChat();
       if (ev.session.parent && !S.sessions.some((x) => x.id === ev.session.parent)) refreshState();
-      renderSessions(); if (ev.session.id === S.sid) { renderTitle(); renderTaskBar(); }
+      renderSessions(); if (ev.session.id === S.sid) { renderTitle(); renderTaskBar(); renderMeter(); }
       break;
     }
     case 'state_changed':
@@ -1401,8 +1399,14 @@ async function refreshState() {
   renderModelSelect(); renderPlugins(); renderKeys(); renderSessions(); renderComposer();
 }
 async function refreshKeys() { try { S.keys = (await api('GET', '/api/state')).keys; renderKeys(); } catch {} }
-async function loadSessions() {
+async function loadSessions(reconnect = false) {
+  const before = reconnect ? { ...S.usage } : null;
   S.sessions = await api('GET', '/api/sessions');
+  // 重連時補上斷線期間的用量，保留等待清單時剛收到的即時回報。
+  if (before) for (const s of S.sessions) {
+    if (s.engine_state?.usage && before[s.id] && S.usage[s.id] === before[s.id]) delete S.usage[s.id];
+  }
+  renderMeter();
   // 分頁開著的對話已經不在（在別處被刪掉）：關掉那個分頁，不然標題、上下文面板會一直讀到 404
   const ids = new Set(S.sessions.map((x) => x.id));
   const gone = new Set((S.tabs || []).map((t) => t.sid).filter((id) => id && !ids.has(id)));
@@ -2150,14 +2154,16 @@ $('#effortMenu').onclick = async (e) => {
 };
 
 // 上下文用量：模型回報的輸入（已含快取）＋輸出；舊資料沒有 context_used 時自己算
+// 底部用量圈和上下文面板都先看即時回報；重開分頁時直接讀對話存好的用量。
+const currentUsage = () => S.usage[S.sid] ?? cur()?.engine_state?.usage;
 const ctxUsed = (u) => !u ? 0 : u.context_used != null ? Number(u.context_used) || 0 : (u.input_tokens || 0) + (u.output_tokens || 0);
 function renderMeter() {
-  const u = S.usage[S.sid], m = selectedModel();
+  const u = currentUsage(), m = selectedModel();
   const comp = Number(((cur() || {}).engine_state || {}).compress_count || 0);
   const win = winOf(u, m);
   const ring = $('#meterFill').parentElement;
   const compTxt = comp ? ` · 壓縮 ${comp} 次` : '';
-  if (!u) { ring.style.setProperty('--p', 0); $('#meterTxt').textContent = '上下文 —' + compTxt; $('#meterTip').textContent = '上下文用量：送出第一則訊息後才會有數字'; return; }
+  if (!u) { ring.classList.remove('hot'); ring.style.setProperty('--p', 0); $('#meterTxt').textContent = '上下文 —' + compTxt; $('#meterTip').textContent = '上下文用量：送出第一則訊息後才會有數字'; return; }
   if (!win) {
     // 模型沒填上下文窗口：只顯示用了多少
     const n = ctxUsed(u);
@@ -4303,7 +4309,7 @@ function renderCtxPanel() {
   const restoreMcp = p.dataset.mcpSid === S.sid ? mcpView(p) : null;
   p.dataset.mcpSid = S.sid;
   const d = CP.d, st = CP.stats || {}, u = st.usage || {};
-  const usage = S.usage[S.sid], m = selectedModel();
+  const usage = currentUsage(), m = selectedModel();
   const win = winOf(usage, m);
   const used = ctxUsed(usage);
   const pct = win ? Math.min(100, used / win * 100) : 0;
@@ -4454,7 +4460,7 @@ $('#ctxPanel').addEventListener('click', async (e) => {
     const verb = on ? '打開' : '關閉';
     let when = k === 'toolUnadd' ? 'unadd' : 'keep';
     if (k === 'toolOff' || k === 'toolOn') {
-      const n = ctxUsed(S.usage[sid]) || 0;
+      const n = ctxUsed(currentUsage()) || 0;
       const cost = n ? `約 ${n.toLocaleString()} tokens` : '整段對話';
       const bridge = on && CP.d?.tools?.some(t => t.name === 'tool_call' && t.bridge && t.sent !== false);
       const choice = await modal({

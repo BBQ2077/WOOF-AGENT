@@ -432,7 +432,7 @@ def fork_session(sid: str, upto: int, title: str) -> dict | None:
         # 摘要只沿用到切點那一則；切在更早位置時改用分支保留的原文。
         mapped = idmap.get(through)
         if mapped:
-            s2 = {k: v for k, v in summ.items() if k != "inflight"}
+            s2 = {k: v for k, v in summ.items() if k not in ("inflight", "inflight_text")}
             s2["through"] = mapped
             if isinstance(s2.get("kept"), list):
                 s2["kept"] = [idmap[x] for x in s2["kept"] if isinstance(x, int) and x in idmap]
