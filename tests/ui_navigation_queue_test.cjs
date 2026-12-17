@@ -130,15 +130,63 @@ test('傳輸失敗時保留附件，下一次連線再送', () => {
   assert.equal(h.st.queue.a.length,1); h.wsOnline(); h.resume(); h.timers.shift()();
   assert.equal(h.sent[0].files[0].name,'n.txt'); assert.equal(h.st.queue.a.length,0);
 });
+const settingsBlock = block('function setDirty(', 'function renderSettings(') + block('async function saveSettings(', '// 自動儲存後只更新');
 test('第一筆設定尚未寫完時改金鑰標籤，第二筆沿用已存的名稱', async () => {
-  const row={pool:'pool',label:'甲',orig:'甲',key:''}, S={cfg:{models:[],vendors:[],keys:[row]}};
+  const row={pool:'pool',label:'甲',orig:'甲',key:'',slot:0};
+  const S={cfg:{models:[],vendors:[],keys:[row],keyVersions:new Map([['pool','v0']]),savedKeys:[row]}};
   const posts=[], ctx=vm.createContext({S,$:()=>null,setTimeout(){},clearTimeout(){},notify(){},refreshState:async()=>{},
     api:(_m,_u,body)=>{const d=pending();posts.push({d,body});return d.p;}});
-  vm.runInContext(block('function setDirty(', 'function renderSettings(')+block('async function saveSettings(', '// 自動儲存後只更新'),ctx);
-  ctx.setDirty(true);const first=ctx.saveSettings({auto:true});row.label='乙';ctx.setDirty(true);const last=ctx.flushSave();
-  posts[0].d.resolve({}); await first;await new Promise(setImmediate);
-  assert.equal(posts[1].body.keys[0].orig_label,'甲'); assert.equal(posts[1].body.keys[0].label,'乙');
-  posts[1].d.resolve({}); await last; assert.equal(row.orig,'乙');assert.equal(S.dirty,false);
+  vm.runInContext(settingsBlock,ctx);
+  row.label='新甲';ctx.setDirty(true);const first=ctx.saveSettings({auto:true});row.label='乙';ctx.setDirty(true);const last=ctx.flushSave();
+  posts[0].d.resolve({ok:true,key_versions:{pool:'v1'}}); await first;await new Promise(setImmediate);
+  assert.equal(posts[0].body.key_changes[0].rows[0].label,'新甲');
+  assert.equal(posts[0].body.key_changes[0].rows[0].slot,0);
+  assert.equal('keys' in posts[0].body,false);
+  assert.equal(posts[1].body.key_changes[0].rows[0].label,'乙');
+  assert.equal(posts[1].body.key_changes[0].version,'v1');
+  posts[1].d.resolve({ok:true,key_versions:{pool:'v2'}}); await last;
+  assert.equal(row.orig,'乙');assert.equal(S.dirty,false);assert.equal(S.cfg.keyVersions.get('pool'),'v2');
+});
+test('新增與刪除模型不帶入未改的同名金鑰，存檔後不復活', async () => {
+  const k1={pool:'agnes',label:'主要',orig:'主要',key:'',slot:0};
+  const k2={pool:'agnes',label:'主要',orig:'主要',key:'',slot:1};
+  const v={id:'openrouter',provider:'openai_compat'};
+  const old={id:'m-old',vendor:'openrouter',label:'舊模型',model:'old'};
+  const fresh={id:'m-new',vendor:'openrouter',label:'新模型',model:'new'};
+  const S={cfg:{models:[old],vendors:[v],keys:[k1,k2],keyVersions:new Map([['agnes','v0']]),savedKeys:[k1,k2],aux:{}},dirty:true,saveRev:0};
+  const slug=s=>String(s||'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''),uniqueId=(base,list)=>{let id=base||'item',n=2;while(list.some(x=>x.id===id))id=`${base}-${n++}`;return id;};
+  const posts=[], ctx=vm.createContext({S,slug,uniqueId,$:()=>null,setTimeout(){},clearTimeout(){},notify(){},refreshState:async()=>{},renderSettings(){},loadWorkdir(){},
+    api:(_m,_u,body)=>{const d=pending();posts.push({d,body});return d.p;}});
+  vm.runInContext(settingsBlock,ctx);
+  S.cfg.models.push(fresh);
+  let p=ctx.saveSettings({auto:true});
+  assert.deepEqual(posts[0].body.models.map(m=>m.id),['m-old','m-new']);
+  assert.equal('keys' in posts[0].body,false);assert.equal('key_changes' in posts[0].body,false);
+  posts[0].d.resolve({ok:true,key_versions:{}}); await p;
+  S.cfg.models=S.cfg.models.filter(m=>m!==old);
+  ctx.setDirty(true);p=ctx.saveSettings({auto:true});
+  assert.deepEqual(posts[1].body.models.map(m=>m.id),['m-new']);
+  assert.equal('keys' in posts[1].body,false);assert.equal('key_changes' in posts[1].body,false);
+  posts[1].d.resolve({ok:true,key_versions:{}}); await p;
+  assert.equal(S.cfg.models.some(m=>m.id==='m-old'),false);assert.equal(S.dirty,false);
+});
+test('新增模型商失敗不污染設定，修正後可重試', async () => {
+  const S={cfg:{models:[],vendors:[],keys:[],keyVersions:new Map(),savedKeys:[]},dirty:false,saveRev:0,openVendors:new Set()};
+  const slug=s=>String(s||'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''),uniqueId=(base,list)=>{let id=base||'item',n=2;while(list.some(x=>x.id===id))id=`${base}-${n++}`;return id;};
+  const posts=[], ctx=vm.createContext({S,slug,uniqueId,$:()=>null,setTimeout(){},clearTimeout(){},notify(){},refreshState:async()=>{},renderSettings(){},loadWorkdir(){},
+    api:(_m,_u,body)=>{const d=pending();posts.push({d,body});return d.p;}});
+  vm.runInContext(settingsBlock,ctx);
+  const v={id:'other',label:'Other',provider:'openai_compat'},k={pool:'other',label:'主要',key:'fake',hint:'',_new:true},m={id:'',vendor:'other',label:'X',model:'x',_new:true};
+  let p=ctx.saveSettings({vendors:[v],models:[m],keys:[k],open:'other'});
+  assert.equal(S.cfg.vendors.length,0);assert.equal(S.cfg.keys.length,0);
+  posts[0].d.reject(new Error('假失敗'));assert.equal(await p,false);
+  assert.equal(S.cfg.vendors.length,0);assert.equal(S.cfg.keys.length,0);assert.equal(S.cfg.models.length,0);
+  p=ctx.saveSettings({vendors:[v],models:[m],keys:[k],open:'other'});
+  assert.equal(posts[1].body.key_changes.length,1);assert.equal(posts[1].body.key_changes[0].rows[0].key,'fake');
+  posts[1].d.resolve({ok:true,key_versions:{other:'v1'}});assert.equal(await p,true);
+  assert.equal(S.cfg.vendors.length,1);assert.equal(S.cfg.keys.length,1);assert.equal(S.cfg.models.length,1);
+  assert.equal(k.key,'');assert.equal(S.openVendors.has('other'),true);
+  assert.equal(S.cfg.keyVersions.get('other'),'v1');
 });
 test('自動額度查詢失敗時使用相同帳號的快照，顯示正確來源',()=>{
   const store={},box={},S={chatgptStatus:{active:{client_id:'a'},quota:{logged_in:true,owner:'b',email:'B'}},

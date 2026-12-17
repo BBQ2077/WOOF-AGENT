@@ -1123,18 +1123,10 @@ def _flow_now() -> dict:
 
 @app.get("/api/settings")
 async def get_settings():
-    from . import config as _cfgmod, dpapi
+    from . import dpapi
 
     cfg = load_config()
-    keys = []
-    for pool, entries in load_keys().items():
-        for e in entries:
-            k = e["key"]
-            keys.append({"pool": pool, "label": e.get("label") or "",
-                         "hint": (k[:6] + "…" + k[-4:]) if len(k) > 12 else "…"})
-    for pk, why in _cfgmod.KEY_ERRORS.items():
-        pool, _, label = pk.partition("/")
-        keys.append({"pool": pool, "label": label, "hint": "", "error": why})
+    keys, versions = config.key_editor()
     return {
         "workdir": cfg.get("workdir") or "",
         "terminal_shell": cfg.get("terminal_shell") or "auto",
@@ -1149,7 +1141,7 @@ async def get_settings():
         "prompts": {"mode": ((cfg.get("prompts") or {}).get("mode") or "normal")},
         "flow": _flow_now(),
         "models": cfg.get("models") or [],
-        "keys": keys,
+        "keys": keys, "key_versions": versions,
         "backends": sorted(set(REG.providers) | set(REG.engines)),
         "aux": cfg.get("aux") or {},
         "default_model": cfg.get("default_model") or "",
@@ -1257,11 +1249,13 @@ async def put_settings(body: dict):
         cfg["prompts"] = {"mode": mode if mode in MODES else "normal"}
     if "aux" in body and isinstance(body["aux"], dict):
         cfg["aux"] = {k: str(v) for k, v in body["aux"].items() if k in AUX_TASKS and v}
+    dropped_default = None
     if "default_model" in body:
         dv = str(body.get("default_model") or "").strip()
-        if dv:
-            if dv not in {m.get("id") for m in cfg.get("models", [])}:
-                raise HTTPException(400, f"預設模型不存在：{dv}")
+        if dv and dv not in {m.get("id") for m in cfg.get("models", [])}:
+            cfg.pop("default_model", None)
+            dropped_default = dv
+        elif dv:
             cfg["default_model"] = dv
         else:
             cfg.pop("default_model", None)
@@ -1273,18 +1267,31 @@ async def put_settings(body: dict):
             del cfg["aux"][task]
     if "disabled_tools" in body:
         cfg["disabled_tools"] = sorted({str(x) for x in body["disabled_tools"] if x and x != "image_generate_gpt"})
-    from .config import settings_keys
+    from .loader import merge_models
+
+    current = {**cfg, "models": merge_models(cfg)}
     try:
-        pools = settings_keys(body["keys"]) if "keys" in body else None
+        if "keys" in body:
+            # 已開著的舊版設定頁送的是完整清單。
+            pools = config.settings_keys(body["keys"])
+            key_file = {pool: [{"label": e.get("label") or "主要", "key": config._enc(e["key"])}
+                               for e in entries if e.get("key")] for pool, entries in pools.items()}
+            versions = {}
+        else:
+            key_file, versions = config.plan_key_changes(body.get("key_changes", []))
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+    # 先把設定與金鑰都核對完才寫檔，避免半套生效。
     save_config(cfg)
-    if pools is not None:
-        save_keys(pools)
-
-    REG.load_all()
+    if key_file is not None:
+        config._write_key_file(key_file)
+    # 插件持有同一份設定；新增模型商只更新設定與金鑰，不卸載正在用的插件。
+    REG.config.clear()
+    REG.config.update(current)
+    if key_file is not None:
+        keypool.reload_pools()
     await broadcast({"type": "state_changed"})
-    return {"ok": True, "dropped_aux": dropped}
+    return {"ok": True, "dropped_aux": dropped, "dropped_default": dropped_default, "key_versions": versions}
 
 
 # ── ChatGPT 方案額度（Sign in with ChatGPT） ────────────────────────────────

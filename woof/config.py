@@ -6,6 +6,7 @@ data/profiles/<id>/，有自己的 config.toml、keys.toml 與 data（對話、�
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -98,8 +99,9 @@ def load_keys() -> dict[str, list[dict]]:
 
 def save_config(cfg: dict) -> None:
     """整份寫回目前這組的 config.toml。呼叫端負責保留未改的欄位。"""
-    path = CONFIG_PATH
-    path.write_text(tomli_w.dumps(cfg), encoding="utf-8")
+    tmp = CONFIG_PATH.with_suffix(".toml.tmp")
+    tmp.write_text(tomli_w.dumps(cfg), encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
 
 
 def _enc(key: str) -> str:
@@ -137,18 +139,94 @@ def settings_keys(rows: list[dict]) -> dict[str, list[dict]]:
     return pools
 
 
-def save_keys(pools: dict[str, list[dict]]) -> None:
-    lines = ["# WOOF 金鑰：用 Windows 帳號加密（DPAPI），只有這台電腦的這個帳號解得開。要改請到「設定 → API 金鑰」"]
-    for name, entries in pools.items():
-        for e in entries:
-            if not e.get("key"):
+# 每個池各自比對開啟設定時的版本。同名金鑰依當時的位置區分。
+_KEY_SALT = os.urandom(32)
+
+
+def _pool_version(pool: str, entries: list) -> str:
+    if not entries:
+        return ""
+    raw = json.dumps([pool, entries], sort_keys=True, default=str).encode()
+    return hmac.digest(_KEY_SALT, raw, "sha256").hex()
+
+
+def key_editor() -> tuple[list, dict]:
+    """照檔案順序列出遮罩，讓每一列都能對回自己的金鑰。"""
+    from . import dpapi
+
+    rows, versions = [], {}
+    for pool, entries in _read_toml(KEYS_PATH).items():
+        if not isinstance(entries, list):
+            continue
+        versions[pool] = _pool_version(pool, entries)
+        for slot, e in enumerate(entries):
+            if not isinstance(e, dict) or not e.get("key"):
                 continue
-            lines.append(f"[[{name}]]")
-            lines.append("label = " + json.dumps(e.get("label") or "主要", ensure_ascii=False))
-            lines.append("key = " + json.dumps(_enc(e["key"]), ensure_ascii=False))
-            lines.append("")
-    nl = chr(10)
-    text = nl.join(lines).rstrip() + nl
+            row = {"pool": pool, "slot": slot, "label": e.get("label") or "主要", "hint": ""}
+            k = str(e["key"])
+            try:
+                if k.startswith(dpapi.PREFIX):
+                    k = dpapi.decrypt(k)
+                row["hint"] = k[:6] + "…" + k[-4:] if len(k) > 12 else "…"
+            except Exception:
+                row["error"] = "請在這台電腦重新貼上金鑰"
+            rows.append(row)
+    return rows, versions
+
+
+def apply_key_changes(changes: list[dict]) -> dict:
+    """只更新畫面上動過的池。整批核對完成才寫入，回傳各池的新版本。"""
+    raw, versions = plan_key_changes(changes)
+    if raw is not None:
+        _write_key_file(raw)
+    return versions
+
+
+def plan_key_changes(changes: list[dict]) -> tuple[dict | None, dict]:
+    """先核對要改的池並產生新檔內容；全部通過才由呼叫端一起寫入。"""
+    if not changes:
+        return None, {}
+    raw = _read_toml(KEYS_PATH)
+    versions = {}
+    for change in changes:
+        pool = change.get("pool")
+        rows = change.get("rows")
+        if not isinstance(pool, str) or not pool.strip() or pool in versions or not isinstance(rows, list):
+            raise ValueError("請確認金鑰池名稱和清單")
+        before = raw.get(pool, [])
+        if change.get("version") != _pool_version(pool, before):
+            raise ValueError(f"「{pool}」的金鑰已在其他地方改過，請重新載入後再編輯這一池")
+        updated, used = [], set()
+        for row in rows:
+            slot = row.get("slot")
+            item = {}
+            if slot is not None:
+                if type(slot) is not int or not 0 <= slot < len(before) or slot in used:
+                    raise ValueError(f"請確認「{pool}」的金鑰順序")
+                used.add(slot)
+                item = dict(before[slot])
+            if row.get("key"):
+                item["key"] = _enc(row["key"])
+            if not item.get("key"):
+                raise ValueError(f"請填寫「{pool}」的新金鑰")
+            item["label"] = row.get("label") or "主要"
+            updated.append(item)
+        if updated:
+            raw[pool] = updated
+        else:
+            raw.pop(pool, None)
+        versions[pool] = _pool_version(pool, updated)
+    return raw, versions
+
+
+def save_keys(pools: dict[str, list[dict]]) -> None:
+    _write_key_file({pool: [{**e, "key": _enc(e["key"])} for e in entries if e.get("key")]
+                     for pool, entries in pools.items()})
+
+
+def _write_key_file(raw: dict) -> None:
+    header = "# WOOF 金鑰：用 Windows 帳號加密（DPAPI），只有這台電腦的這個帳號解得開。要改請到「設定 → API 金鑰」"
+    text = header + chr(10) + tomli_w.dumps(raw)
     tmp = KEYS_PATH.with_suffix(".toml.tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(KEYS_PATH)  # 先寫暫存檔再換掉，寫到一半當掉也不會弄壞原檔

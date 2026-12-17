@@ -704,6 +704,7 @@ function modal({ title, desc = '', body = '', ok = '確定', cancel = '取消', 
     const finish = (v) => { if (done) return; done = true; document.removeEventListener('keydown', key, true); bg.remove(); resolve(v); };
     const doOk = async () => {
       const okBtn = $('[data-m="ok"]', bg);
+      if (done || okBtn.classList.contains('busy')) return;
       if (!onOk) return finish(true);
       okBtn.classList.add('busy');
       try { const v = await onOk(m); if (v !== false) finish(v === undefined ? true : v); }
@@ -6610,12 +6611,13 @@ async function setFocus(id, tries) {
 async function loadCfg() {
   const rev = S.saveRev || 0;
   const c = await api('GET', '/api/settings');
-  if (S.cfg && (S.dirty || (S.saveRev || 0) !== rev)) return;
+  if (S.cfg && (S.savingP || S.dirty || (S.saveRev || 0) !== rev)) return;
   S.cfg = {
     workdir: c.workdir || '', allowed_dirs: c.allowed_dirs || [], terminal_shell: c.terminal_shell || 'auto',
     api_retries: c.api_retries, cmd_timeout: c.cmd_timeout, first_timeout: c.first_timeout, idle_timeout: c.idle_timeout, retry_extra: c.retry_extra,
     vendors: (c.vendors || []).map((v) => ({ ...v })), models: (c.models || []).map((m) => ({ ...m })),
     keys: (c.keys || []).map((k) => ({ ...k, key: '', orig: k.label })),
+    keyVersions: new Map(Object.entries(c.key_versions || {})),
     aux: { ...(c.aux || {}) },
     default_model: c.default_model || '',
     discovery: c.discovery || {},
@@ -6625,6 +6627,7 @@ async function loadCfg() {
     cost_on: !!c.cost_on,
     vision_route: c.vision_route === 'aux' ? 'aux' : 'native',
   };
+  S.cfg.savedKeys = S.cfg.keys.slice();
   S.cfgBackends = c.backends || S.backends;
   setDirty(false);
 }
@@ -7673,6 +7676,11 @@ const VENDOR_TEMPLATES = {
 };
 // 範本和已加入的模型商用什麼來比對「已加入」：ChatGPT 方案登入用固定代號，其餘看網址主機
 function vendorKey(v) { return v.auth === 'chatgpt_plan' ? 'chatgpt' : vendorHost(v.base_url); }
+function dropModelRefs(ids) {
+  if (!ids.size) return;
+  if (ids.has(S.cfg.default_model)) S.cfg.default_model = '';
+  for (const [task, model] of Object.entries(S.cfg.aux || {})) if (ids.has(model)) delete S.cfg.aux[task];
+}
 function renderVendors(box) {
   const pools = [...new Set(S.cfg.keys.map((k) => k.pool).concat(S.cfg.vendors.map((v) => v.key_pool).filter(Boolean)))];
   const backends = [...new Set((S.cfgBackends || []).concat(S.cfg.vendors.map((v) => v.provider).filter(Boolean)))];
@@ -7865,20 +7873,22 @@ function openVendorDialog(tpl) {
       const key = vt.key ? $('[data-f="key"]', m).value.trim() : '';
       if (vt.url && !base) { notify('warn', '請填 API 位址'); return false; }
       if (!S.cfg) await loadCfg();
-      const id = uniqueId(slug(label) || slug(hostOf(base)) || 'vendor', S.cfg.vendors);
+      const reuse = vt.key ? $('[data-f="pool"]', m).value : '';
+      const taken = [...S.cfg.vendors];
+      if (key || (!reuse && vt.key)) {
+        for (const k of S.cfg.keys) taken.push({ id: k.pool });
+        for (const v of S.cfg.vendors) if (v.key_pool) taken.push({ id: v.key_pool });
+      }
+      const id = uniqueId(slug(label) || slug(hostOf(base)) || 'vendor', taken);
       const v = { id, label, provider: vt.provider };
       if (vt.auth) v.auth = vt.auth;
       if (base) v.base_url = base;  // 思考參數送法留空＝自動（後端 woof/caps.py 依位址判斷，撞到不支援就記住不送）
       if (vt.auth === 'chatgpt_plan') Object.assign(v, { base_url: 'https://api.openai.com/v1', api_style: 'responses', effort_style: 'openai' });
-      const reuse = vt.key ? $('[data-f="pool"]', m).value : '';
-      if (key) { v.key_pool = id; S.cfg.keys.push({ pool: id, label: '主要', key, hint: '', _new: true }); }
-      else if (reuse) v.key_pool = reuse;
-      else if (vt.provider === 'openai_compat' && !vt.auth) v.key_pool = id;
-      S.cfg.vendors.push(v);
+      const keys = key ? [{ pool: id, label: '主要', key, hint: '', _new: true }] : [];
+      if (key || reuse || (vt.provider === 'openai_compat' && !vt.auth)) v.key_pool = key ? id : (reuse || id);
       const picked = $$('[data-pick] input:checked', m).map((c) => st.models.find((x) => x.id === c.value)).filter(Boolean);
-      for (const pm of picked) S.cfg.models.push(modelFromProbe(id, pm));
-      S.openVendors.add(id);
-      await saveSettings();
+      const models = picked.map(pm => modelFromProbe(id, pm));
+      if (!await saveSettings({ vendors: [v], models, keys, open: id })) return false;
       notify('ok', `已新增 ${label}`, picked.length ? `加入 ${picked.length} 個模型` : '還沒有模型，展開後可以從 API 取得或手動加');
     },
   });
@@ -7898,9 +7908,7 @@ async function vendorProbe(v, fetchModels) {
     onOk: async (m) => {
       const picked = $$('.picker input:checked', m).map((c) => r.models.find((x) => x.id === c.value)).filter(Boolean);
       if (!picked.length) { notify('warn', '還沒有勾選模型'); return false; }
-      for (const pm of picked) S.cfg.models.push(modelFromProbe(v.id, pm));
-      S.openVendors.add(v.id);
-      await saveSettings();
+      if (!await saveSettings({ models: picked.map(pm => modelFromProbe(v.id, pm)), open: v.id })) return false;
       notify('ok', `已加入 ${picked.length} 個模型`);
     },
   });
@@ -7949,7 +7957,9 @@ $('#setList').addEventListener('click', (e) => {
       const n = S.cfg.models.filter((m) => m.vendor === v.id).length;
       confirmBox(`刪除模型商「${v.label || v.id}」`, `${n ? `底下 ${n} 個模型會一起刪除。` : '模型商設定會一起刪除。'}`, { ok: '刪除', danger: true }).then((ok) => {
         if (!ok) return;
+        const gone = new Set(S.cfg.models.filter((m) => m.vendor === v.id && m.id).map((m) => m.id));
         S.cfg.models = S.cfg.models.filter((m) => m.vendor !== v.id);
+        dropModelRefs(gone);
         S.cfg.vendors.splice(+vr.dataset.vi, 1);
         setDirty(true); renderSettings();
       });
@@ -7960,7 +7970,11 @@ $('#setList').addEventListener('click', (e) => {
     const tr = e.target.closest('.mtr');
     if (tr) {
       const m = S.cfg.models[+tr.dataset.mi];
-      if (e.target.closest('[data-mdel]')) { S.cfg.models.splice(+tr.dataset.mi, 1); setDirty(true); renderSettings(); }
+      if (e.target.closest('[data-mdel]') && m) {
+        S.cfg.models.splice(+tr.dataset.mi, 1);
+        dropModelRefs(new Set(m.id ? [m.id] : []));
+        setDirty(true); renderSettings();
+      }
     }
   }
   if (S.setSec === 'keys') {
@@ -8418,53 +8432,81 @@ $('#sbVer').onclick = () => openSettings('about');
 // ---- 儲存
 // auto：打字途中的自動儲存，不重畫畫面（不搶游標）、沒填完的模型先不送；不帶 auto＝新增模型商等動作後的完整儲存
 async function saveSettings(opt = {}) {
-  if (S.savingP) {
-    await S.savingP.catch(() => {});
-    if (S.savingP) return saveSettings(opt);
-  }
-  if (opt.auto && !S.dirty) return;
+  while (S.savingP) await S.savingP.catch(() => {});
+  if (opt.auto && !S.dirty) return true;
+  const cfg = S.cfg;
+  // 新增視窗的內容等寫入成功才放進設定，失敗後可直接改好再按一次。
+  const models = cfg.models.concat(opt.models || []);
+  const vendors = cfg.vendors.concat(opt.vendors || []);
   const clean = (o) => { const r = {}; for (const [k, v] of Object.entries(o)) if (!k.startsWith('_') && v !== '' && v != null && !(Array.isArray(v) && !v.length)) r[k] = v; return r; };
-  for (const m of S.cfg.models) {
+  for (const m of models) {
     if (!m.label && !m.model) continue;   // 還沒填名稱：先不存，填了再存
-    if (!m.id) m.id = uniqueId(slug(`${m.vendor}-${m.model || m.label}`) || 'model', S.cfg.models.filter((x) => x !== m));
+    if (!m.id) m.id = uniqueId(slug(`${m.vendor}-${m.model || m.label}`) || 'model', models.filter((x) => x !== m));
     if (m.default_effort && (m.efforts || []).length && !m.efforts.includes(m.default_effort)) delete m.default_effort;
   }
-  const ready = S.cfg.models.filter((m) => m.label || m.model).map((m) => clean({ ...m, label: m.label || m.model }));
-  const sentRev = S.saveRev || 0;
-  const sentKeys = S.cfg.keys.filter(k => k.key || k.orig || !k._new).map(row => ({
-    row, item: {pool: row.pool, label: row.label || '主要', orig_label: row.orig || '', key: row.key || '', new: !!row._new},
-  }));
+  const ready = models.filter((m) => m.label || m.model).map((m) => clean({ ...m, label: m.label || m.model }));
+  const sentRev = S.saveRev = (S.saveRev || 0) + 1;
+  const saved = cfg.savedKeys || [];
+  const rows = cfg.keys.concat(opt.keys || []).filter(k => k.key || !k._new);
+  const present = new Set(rows);
+  const changed = new Set(saved.filter(k => !present.has(k)).map(k => k.pool));
+  for (const k of rows) if (k.key || k.label !== k.orig) changed.add(k.pool);
+  // 只送改動的池。刪掉最後一把時也要送出該池的空清單。
+  const batches = [...changed].map(pool => {
+    const refs = rows.filter(k => k.pool === pool);
+    const items = refs.map(k => ({ slot: k.slot, label: k.label || '主要', key: k.key || '' }));
+    return { refs, change: { pool, version: cfg.keyVersions?.get(pool) || '', rows: items } };
+  });
   clearTimeout(S.saveTimer);
   setSaveState('busy');
   const run = (async () => {
     const r = await api('POST', '/api/settings', {
-      workdir: S.cfg.workdir, allowed_dirs: S.cfg.allowed_dirs, terminal_shell: S.cfg.terminal_shell || 'auto', default_model: S.cfg.default_model || '',
-      api_retries: S.cfg.api_retries, cmd_timeout: S.cfg.cmd_timeout, first_timeout: S.cfg.first_timeout, idle_timeout: S.cfg.idle_timeout, retry_extra: S.cfg.retry_extra,
-      vendors: S.cfg.vendors.map(clean), models: ready, aux: S.cfg.aux, prompts: S.cfg.prompts, flow: S.cfg.flow, redact_secrets: S.cfg.redact_secrets !== false,
-      vision_route: S.cfg.vision_route === 'aux' ? 'aux' : 'native',
-      keys: sentKeys.map(entry => entry.item),
+      workdir: cfg.workdir, allowed_dirs: cfg.allowed_dirs, terminal_shell: cfg.terminal_shell || 'auto', default_model: cfg.default_model || '',
+      api_retries: cfg.api_retries, cmd_timeout: cfg.cmd_timeout, first_timeout: cfg.first_timeout, idle_timeout: cfg.idle_timeout, retry_extra: cfg.retry_extra,
+      vendors: vendors.map(clean), models: ready, aux: cfg.aux, prompts: cfg.prompts, flow: cfg.flow, redact_secrets: cfg.redact_secrets !== false,
+      vision_route: cfg.vision_route === 'aux' ? 'aux' : 'native',
+      ...(batches.length ? { key_changes: batches.map(b => b.change) } : {}),
     });
-    for (const {row, item} of sentKeys) {
-      row.orig = item.label;
-      delete row._new;
+    for (const {refs, change} of batches) {
+      cfg.keyVersions.set(change.pool, r.key_versions[change.pool]);
+      refs.forEach((row, slot) => {
+        const item = change.rows[slot];
+        row.slot = slot;
+        row.orig = item.label;
+        if (!row.label && S.saveRev === sentRev) row.label = item.label;
+        if (item.key) {
+          row.hint = item.key.length > 12 ? item.key.slice(0, 6) + '…' + item.key.slice(-4) : '…';
+          delete row.error;
+          if (row.key === item.key) row.key = '';
+        }
+        delete row._new;
+      });
     }
-    for (const m of S.cfg.models) if (m.id) delete m._new;
+    cfg.savedKeys = rows;
+    cfg.keys.push(...(opt.keys || []));
+    cfg.vendors.push(...(opt.vendors || []));
+    cfg.models.push(...(opt.models || []));
+    if (opt.open) S.openVendors.add(opt.open);
+    for (const m of models) if (m.id) delete m._new;
     if (r && r.dropped_aux && r.dropped_aux.length) notify('warn', '已清除失效的輔助模型指派', r.dropped_aux.join('；'));
+    if (typeof r?.dropped_default === 'string') notify('warn', '已清除失效的預設模型', r.dropped_default);
     return r;
   })();
   S.savingP = run;
   try {
     await run;
-    if (S.savingP === run) S.savingP = null; // 重新整理畫面狀態前先放開存檔鎖，下一筆修改才能接著送
-    if ((S.saveRev || 0) === sentRev) S.dirty = false;
-    setSaveState(S.dirty ? 'wait' : 'ok');
-    await refreshState();
-    if (!opt.auto && !S.dirty) { await loadCfg(); loadWorkdir(); renderSettings(); }
-    else if (S.setSec === 'vendors' || S.setSec === 'aux') refreshVendorHints();
   } catch (e) {
     setSaveState('err', e.message);
     if (!opt.auto) notify('error', '儲存失敗', e.message);
+    return false;
   } finally { if (S.savingP === run) S.savingP = null; }
+  if (S.saveRev === sentRev) S.dirty = false;
+  setSaveState(S.dirty ? 'wait' : 'ok');
+  // 模型選單由後端狀態和 state_changed 同步；新增視窗只等這次寫入。
+  refreshState().catch(e => notify('warn', '更新模型清單失敗', e.message));
+  if (!opt.auto) renderSettings();
+  else if (S.setSec === 'vendors' || S.setSec === 'aux') refreshVendorHints();
+  return true;
 }
 // 自動儲存後只更新「自動偵測記住」這類衍生資訊，不重畫輸入框
 function refreshVendorHints() {}
