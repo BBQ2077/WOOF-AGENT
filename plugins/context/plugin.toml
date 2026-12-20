@@ -68,7 +68,7 @@ label = "每則原話前面附它回應的助手那則開頭幾字（0＝不附�
 in_settings = "compress"
 type = "number"
 default = 8
-label = "壓縮後工具附的圖保留最近幾張（0 到 50），更早的不再送給模型（檔案都還在，要看可以再開）"
+label = "工具圖保留上限（0 到 50 張）。先按 Token 預算保留最近對話，再從這段中保留最多指定張數的工具圖。"
 
 
 [settings.mid_turn]

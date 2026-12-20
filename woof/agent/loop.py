@@ -2673,12 +2673,10 @@ def visible_images(messages, es):
     return out
 
 
-def retire_images_on_compact(session_id: str, es: dict, keep: int | None = None) -> int:
-    """隨摘要一起提交圖片保留範圍。張數與實際傳輸容量取較小值。"""
+def retire_images_on_compact(tail: list[dict], es: dict, keep: int | None = None) -> int:
+    """只對這次切好的原樣保留區間計算工具圖上限。"""
     limit = IMG_KEEP_ON_COMPACT if keep is None else max(0, int(keep))
-    before = int(es.get('img_before') or 0)
-    rows = visible_images(store.get_messages(session_id, after=before), es)
-    carriers = [(m['id'], _pictures(m)) for m in rows if _pictures(m)]
+    carriers = [(m['id'], images) for m in tail if (images := _pictures(m))]
     left = image_fit((img for _, imgs in reversed(carriers) for img in reversed(imgs)), limit)
     moved = sum(len(imgs) for _, imgs in carriers) - left
     if not moved:

@@ -950,11 +950,10 @@ def register(woof):
         if not force and not redo and (not used or used / window < trigger):
             return
         through = int(summary.get("through") or 0)
-        from woof.agent.loop import visible_images, _pictures, image_overflow
+        from woof.agent.loop import visible_images, image_overflow
         pending = visible_images([m for m in msgs if m['id'] > through], es)
         rejected = force and getattr(ctx, 'compact_reason', '') == '請求太大（413）'
         pressure = rejected or image_overflow(pending)
-        keep_images = min(1, _keep_images()) if rejected else _keep_images()
         starts = [i for i, m in enumerate(pending)
                   if m["role"] == "user" and not (m.get("meta") or {}).get("internal")]
         req = starts[-1] if starts else None
@@ -983,24 +982,6 @@ def register(woof):
             cut = min(cut, last_step)
         if pressure and not cut and last_step:
             cut = last_step
-        # 優先讓最近的圖片與對應工具對話一起留在尾段，上限仍按模型視窗計算。
-        if cut and keep_images and window and any(_pictures(m) for m in pending[:cut]):
-            count = sum(len(_pictures(m)) for m in pending[cut:])
-            cost = sum(est(m) for m in pending[cut:])
-            candidate = cut
-            while count < keep_images and candidate > 1:
-                candidate -= 1
-                found = len(_pictures(pending[candidate]))
-                cost += est(pending[candidate])
-                while candidate > 0 and pending[candidate]['role'] == 'tool':
-                    candidate -= 1
-                    cost += est(pending[candidate])
-                    found += len(_pictures(pending[candidate]))
-                if candidate <= 0 or cost > window * TAIL_WIN / k:
-                    break
-                if found:
-                    count += found
-                    cut = candidate
         if fb:
             # 重寫至少要涵蓋程式整理那份涵蓋到的地方
             cut = max(cut, sum(1 for m in pending if m["id"] <= int(fb.get("through") or 0)))
@@ -1013,7 +994,10 @@ def register(woof):
             inflight = pending[req]["id"] if req is not None else int(summary.get("inflight") or 0)
         if fb:
             inflight = inflight or int(fb.get("inflight") or 0)
-        older, recent_ids = pending[:cut], {m["id"] for m in pending[cut:]}
+        older, tail = pending[:cut], pending[cut:]
+        recent_ids = {m['id'] for m in tail}
+        # 先固定原樣保留區間，再對這段中的工具圖套用張數上限。
+        keep_images = min(1, _keep_images()) if rejected else _keep_images()
 
         # 先試只清舊工具輸出：較早、已經用過的工具結果換成一行佔位，夠降到門檻以下就不花模型呼叫寫摘要。
         # 只在本來就要壓縮時做，平常不動，快取照舊。
@@ -1040,7 +1024,7 @@ def register(woof):
 
                 mark_rewrite(cur, pending[-1]["id"])
 
-                retire_images_on_compact(ctx.session_id, cur, keep_images)   # 前綴反正重算，舊圖一起收
+                retire_images_on_compact(tail, cur, keep_images)   # 前綴反正重算，舊圖一起收
                 s2 = store.update_session(ctx.session_id, engine_state=cur)
                 await ctx.emit({"type": "session_updated", "session": s2})
                 await ctx.emit({"type": "notice", "session_id": ctx.session_id,
@@ -1055,7 +1039,7 @@ def register(woof):
         # 防爆：摘要加原樣保留超過上下文一半，才把摘要上限壓低到放得下，並通知
         src_tok = tokens.estimate_messages(older) * k
         cap_tok = _sum_tok()
-        tail_tok = int(sum(est(m) for m in pending[cut:]) * k)
+        tail_tok = int(sum(est(m) for m in tail) * k)
         if window and cap_tok + tail_tok > window * SUM_GUARD:
             low = max(SUM_MIN_TOK, int(window * SUM_GUARD) - tail_tok)
             if low < cap_tok:
@@ -1080,7 +1064,7 @@ def register(woof):
             or bool(window and used / window >= _wait_at())
         fallback, box = False, {}
         try:
-            text, stat = await _write(ctx, model, prev, pending[cut:], target, src_tok, why, redo=redo, box=box,
+            text, stat = await _write(ctx, model, prev, tail, target, src_tok, why, redo=redo, box=box,
                                       tidy=bool(prev) and bool(getattr(ctx, "tidy", False)))
         except asyncio.CancelledError:
             raise
@@ -1151,7 +1135,7 @@ def register(woof):
         cur["tok_k"] = round(k, 3)
         from woof.agent.loop import mark_rewrite, retire_images_on_compact
 
-        retire_images_on_compact(ctx.session_id, cur, keep_images)   # 前綴反正重算，舊圖一起收，只留最新幾張
+        retire_images_on_compact(tail, cur, keep_images)   # 前綴反正重算，舊圖一起收，只留最新幾張
         mark_rewrite(cur, pending[-1]["id"])   # 原樣保留的那幾則，前面已經換成摘要：它們的思考（Claude）之後不送
         s2 = store.update_session(ctx.session_id, engine_state=cur)
         # 對話畫面據此在被摘要的訊息後面畫一條分隔線（可展開看摘要）

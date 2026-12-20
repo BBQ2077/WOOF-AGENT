@@ -251,7 +251,49 @@ class Flow(unittest.TestCase):
     def notices(self):
         return " / ".join(e.get("text") or "" for e in self.events if e.get("type") == "notice")
 
-    def test_工具圖達上限壓縮後保留最新八張(self):
+    def _check_picture_cap(self, available, expected, cap=None):
+        if cap is not None:
+            self.fake.settings['keep_images'] = cap
+        def pair(tag, n):
+            call = store.add_message(self.sid, 'assistant', [dict(type='tool_call', name='demo', id=tag, args={})])
+            result = store.add_message(self.sid, 'tool', [dict(type='tool_result', name='demo', id=tag,
+                output='畫面', images=[dict(index=i, source=tag) for i in range(n)])])
+            return [call['id'], result['id']]
+        pair('舊畫面', 12)
+        boundary = store.add_message(self.sid, 'user', [dict(type='text', text=big(1200))])
+        recent = pair('本段', available)
+        with unittest.mock.patch.object(tokens, 'image_tokens', return_value=200), \
+             unittest.mock.patch.multiple(loop, _img_side=lambda b:1200, _img_b64_len=lambda b:200):
+            self.assertTrue(self.run_with(['@@ 改 7\n- 已讀取畫面']))
+            self.assertEqual(self.summ()['through'], boundary['id'])
+            self.assertEqual(self.summ()['kept'], recent)
+            kept = self.hooks['before_request'](loop.history(self.sid), self.ctx)
+            after = loop.trim_images(self.sid, kept)
+            actual = [img for m in after for img in loop._pictures(m)]
+            self.assertEqual(actual, [dict(index=i, source='本段') for i in range(available-expected, available)])
+            self.assertEqual(after, loop.trim_images(self.sid, kept))
+
+    def test_保留段沒有圖就只留文字(self):
+        self._check_picture_cap(0, 0)
+
+    def test_保留段三張就留三張(self):
+        self._check_picture_cap(3, 3)
+
+    def test_保留段八張全留(self):
+        self._check_picture_cap(8, 8)
+
+    def test_保留段十張只留最新八張(self):
+        self._check_picture_cap(10, 8)
+
+    def test_自訂上限沿用同一段對話(self):
+        self._check_picture_cap(10, 2, cap=2)
+
+    def test_上限為零時只留工具文字(self):
+        self._check_picture_cap(3, 0, cap=0)
+
+    def test_圖片超限壓縮仍依一萬Token切分(self):
+        self.fake.settings['tail_tokens'] = 10000
+        self.enterContext(unittest.mock.patch.object(tokens, 'image_tokens', return_value=1500))
         for i in range(11):
             store.add_message(self.sid,'assistant',[dict(type='tool_call',name='demo',id=str(i),args={})])
             store.add_message(self.sid,'tool',[dict(type='tool_result',name='demo',id=str(i),output='畫面',images=[dict(index=i)])])
@@ -270,7 +312,7 @@ class Flow(unittest.TestCase):
             self.assertEqual(count(self.calls[0]['messages']),list(range(10)))
             kept = self.hooks['before_request'](loop.history(self.sid),self.ctx)
             after = loop.trim_images(self.sid,kept)
-            self.assertEqual(count(after),list(range(3,11)))
+            self.assertEqual(count(after),list(range(5,11)))
             self.assertEqual(after,loop.trim_images(self.sid,kept))
             self.assertEqual(count(original),list(range(11)))
             self.assertEqual(store.get_session(self.sid)['engine_state']['compress_count'],1)
@@ -299,10 +341,10 @@ class Flow(unittest.TestCase):
             with unittest.mock.patch.object(loop,'IMG_BUDGET',500):
                 self.assertEqual(loop.image_fit(images),5)
                 self.assertTrue(loop.image_overflow([row]))
-                self.assertEqual(loop.retire_images_on_compact(self.sid,es,16),17)
+                self.assertEqual(loop.retire_images_on_compact(loop.visible_images([row],es),es,16),17)
                 self.assertEqual(loop._pictures(loop.visible_images([row],es)[0]),images[-5:])
-            self.assertEqual(loop.retire_images_on_compact(self.sid,es,16),0)
-            self.assertEqual(loop.retire_images_on_compact(self.sid,es,0),5)
+            self.assertEqual(loop.retire_images_on_compact(loop.visible_images([row],es),es,16),0)
+            self.assertEqual(loop.retire_images_on_compact(loop.visible_images([row],es),es,0),5)
             self.assertEqual(loop._pictures(loop.visible_images([row],es)[0]),[])
             self.assertEqual(len(loop._pictures(row)),22)
 

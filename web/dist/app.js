@@ -6511,7 +6511,7 @@ const SET_Q = {
     ['c-quotehead', '附助手開頭幾字', '原話 助手 開頭 結論'],
     ['c-imgtok', '每張圖最多幾 token', '圖片 token 縮圖 上限 截圖'],
     ['c-imgpx', '圖最長邊', '圖片 像素 解析度 縮圖'],
-    ['c-imgkeep', '壓縮後保留幾張工具圖', '圖片 保留 張數'],
+    ['c-imgkeep', '工具圖保留上限', '圖片 保留 張數'],
     ['cSave', '儲存壓縮設定', '儲存 立即壓縮'],
   ],
   perms: [
@@ -7016,7 +7016,7 @@ async function renderCompressSec(box) {
     <div class="card cmp">
       ${vp ? row('c-imgtok', '每張圖最多幾 token', '你貼的圖、工具附的圖、截圖都先縮到這個量以內再送（200 到 4784）。Claude 每 28×28 像素算 1 個 token：1500 約等於 16:9 的 1416×797、正方形 1062×1062。改了以後新的圖照新設定；工具附過的圖維持當時大小，你貼過的圖下一次送出起改用新大小（快取重算一次）。', vnum('max_tokens', 200, 4784, 'token', 'wide'))
       + row('c-imgpx', '圖最長邊', '另一個上限：最長邊不超過幾像素（256 到 2576）。', vnum('max_px', 256, 2576, 'px', 'wide')) : ''}
-      ${row('c-imgkeep', '壓縮後保留幾張工具圖', '工具圖超過張數或容量時一起壓縮。預設保留最新 8 張，可設 0 到 50 張，依圖片大小與可用空間調整。', num('keep_images', 0, 50, '張'))}
+      ${row('c-imgkeep', '工具圖保留上限', '先按 Token 預算保留最近對話，再從這段裡最多留最新 8 張工具圖。有 3 張就留 3 張。上限可設 0 到 50 張，實際張數也受傳輸容量限制。', num('keep_images', 0, 50, '張'))}
       <div class="cmp-foot" data-f="cSave"><span class="btn primary" data-cmpsave>儲存壓縮設定</span><span class="btn" data-cmpnow${S.sid ? '' : ' style="opacity:.5"'}>立即壓縮目前對話</span></div>
     </div>`;
   // 數值夾在欄位的範圍內；空白＝預設值
