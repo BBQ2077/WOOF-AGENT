@@ -133,6 +133,28 @@ class Perms(unittest.TestCase):
                   "python -c \"import shutil; getattr(shutil, 'rmtree')('C:/')\"", "python -c \"x\" && format C:"):
             self.assertEqual(dec(c), "deny", c)
 
+    def test_python_input_text_and_actions(self):
+        """繪圖的文字、靠右對齊與實際執行的指令分開判斷。"""
+        drawing = "draw.text((5, 2), 'A   /   B', anchor='rm')\nlabel('12 / 34', \"rm\")"
+        for header in ("cat >src/cards.py <<'PY'", "cat <<'PY' >src/cards.py", 'cat >> "my file.py" <<"PY"',
+                       "python - <<'PY'", "python -I -B -X utf8 - <<'PY'",
+                       '"C:/Unit Test/python.exe" -B - <<"PY"'):
+            cmd = f"set -Ce\n{header}\n{drawing}\nPY\nls src | wc -l"
+            self.assertEqual(self.d('auto', 'terminal', {'command': cmd}), 'auto', header)
+            self.assertEqual(self.d('ask', 'terminal', {'command': cmd}), 'ask', header)
+            self.assertEqual(self.d('readonly', 'terminal', {'command': cmd}), 'deny', header)
+            self.assertEqual(perms.hard_block(cmd.replace('\n', '\r\n')), '')
+            for body in ("import shutil\nshutil.rmtree('/')", "import os\nos.system('rm -rf /')",
+                         "import shutil\np = 'D:/'\nshutil.rmtree(p)", "import subprocess\nsubprocess.run(['rm', '-rf', '/'])"):
+                self.assertTrue(perms.hard_block(cmd.replace(drawing, body)), header)
+            for extra in ('rm -rf /', "'rm' -rf /", "cat >a.py <<'PY'\nshutil.rmtree('/')\nPY"):
+                self.assertTrue(perms.hard_block(cmd + '\n' + extra), extra)
+                self.assertTrue(perms.hard_block(extra + '\n' + cmd), extra)
+        for command in ("cat >out.py <<PY\nprint('$(rm -rf /)')\nPY", "bash <<'PY'\nrm -rf /\nPY",
+                        "cat >out.py <<'PY'\nrm -rf /\nPY", "cat >out.py <<'PY'\nrm -rf /",
+                        "cat >out.py <<'PY'\nprint(1)\nPY\nrm -rf /\nPY"):
+            self.assertTrue(perms.hard_block(command), command)
+
     def test_inside_delete_with_other_segments(self):
         """刪工作資料夾裡的東西，同一行其他段有 $?、管線不影響；刪除那段或 cd 那段本身看不出目標才問（只判斷，不執行）"""
         wd = "D:/proj/myapp"

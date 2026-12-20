@@ -225,7 +225,7 @@ def _py_hard(src: str, depth: int = 0) -> bool | None:
 
     try:
         tree = ast.parse(src)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError):
         return None
     names: dict[str, list] = {}
     for n in ast.walk(tree):
@@ -290,6 +290,35 @@ def _py_hard(src: str, depth: int = 0) -> bool | None:
             if any(_py_hard(c, depth + 1) for c in vals(first)):
                 return True
     return False
+
+
+# 帶引號的 here-document 會原樣寫入檔案或交給 Python。只辨識單獨一行的寫法，
+# 讓外層指令、管線、會展開變數的內容繼續走原本的指令檢查。
+_PY_OUT = r"""(?:>>?|>\|)[ \t]*(?:[\w./-]+\.pyw?|"[\w ./-]+\.pyw?"|'[\w ./-]+\.pyw?')"""
+_PY_HEREDOC = re.compile(
+    r"^[ \t]*(?:cat[ \t]+" + _PY_OUT + r"|(?P<reverse>cat)"
+    r"""|(?i:"(?:[\w ./:-]*/)?python(?:[\d.]*|\.exe)"|(?:[\w./:-]*/)?python(?:[\d.]*|\.exe)|py)"""
+    r"(?:[ \t]+-[IBuESs]+|[ \t]+-X[ \t]+utf8)*(?:[ \t]+-)?)"
+    r"""[ \t]*<<[ \t]*(?P<quote>['"])(?P<end>[a-zA-Z_]\w*)(?P=quote)[ \t]*"""
+    r"(?(reverse)" + _PY_OUT + r"[ \t]*)\r?\n", re.M)
+
+
+def _python_inputs(cmd: str) -> tuple[str, bool]:
+    """把完整的 Python 輸入交給語法樹判斷，回傳外層指令與判斷結果。"""
+    if "<<" not in cmd:
+        return cmd, False
+    parts, start = [], 0
+    while m := _PY_HEREDOC.search(cmd, start):
+        end = re.compile(r'^' + re.escape(m["end"]) + r'\r?$', re.M).search(cmd, m.end())
+        if not end:
+            break
+        hit = _py_hard(cmd[m.end():end.start()])
+        if hit:
+            return cmd, True
+        # 無法解析就保留原文。結尾標記後的指令另行檢查。
+        parts.append(cmd[start:m.end()] if hit is False else cmd[start:end.start()])
+        start = end.start()
+    return "".join(parts) + cmd[start:], False
 
 
 # python -c "…"：程式碼照 Python 解析
@@ -467,8 +496,11 @@ def _inside_only(cmd: str, cwd: str) -> bool:
 
 def hard_block(cmd: str, cwd: str = "") -> str:
     """絕對禁止的原因；沒碰到回空字串。"""
-    scan = cmd
-    for m in _PY_C.finditer(cmd):   # python -c 的程式碼照 Python 看；解析得了就不再當指令文字比對
+    outer, hit = _python_inputs(cmd)
+    if hit:
+        return HARD_DEL
+    scan = outer
+    for m in _PY_C.finditer(outer):   # python -c 的程式碼照 Python 看；解析得了就不再當指令文字比對
         s = m.group(1)
         hit = _py_hard(re.sub(r'\\(["\\$`])', r"\1", s[1:-1]) if s[0] == '"' else s[1:-1])
         if hit:
@@ -480,7 +512,7 @@ def hard_block(cmd: str, cwd: str = "") -> str:
         return why
     if _hard_delete(scan, cwd):
         return HARD_DEL
-    for path, body in _script_of(cmd, cwd):
+    for path, body in _script_of(outer, cwd):
         hit = _py_hard(body) if path.lower().endswith((".py", ".pyw")) else None
         if hit is None:   # 其他腳本、解析不了的 Python：逐行看
             hit = bool(_match(HARDLINE, body)) or any(_hard_delete(line, "") for line in body.splitlines() if _DEL_VERB.search(line.lower()))

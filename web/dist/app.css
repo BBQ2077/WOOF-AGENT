@@ -1388,6 +1388,35 @@ body.side-off .side,body.side-off .resizer[data-rs=side]{display:none}
 .pm-chips{display:flex;flex-wrap:wrap;gap:6px;padding:0 18px 14px}
 .pm-chips span{font-size:11.5px;padding:3px 9px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--dim)}
 .pm-chips.bad span{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 30%,transparent);background:var(--err-bg)}
+
+/* 模式預設組 */
+.sec-presets .sty{padding:16px 18px;display:grid;grid-template-columns:minmax(0,1fr) 124px;gap:12px 22px;align-items:center}
+.sec-presets .sty+.sty,.sec-presets .sty-foot{border-top:1px solid var(--line)}
+.sec-presets .sty-main{display:grid;gap:7px;grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere}
+.sec-presets .sty-hd,.sec-presets .sty-acts{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.sec-presets .sty-hd b{font-size:14px;margin-right:3px}
+.sec-presets .sty-hd .tag:not(.t-off,.t-ok){color:var(--acc);background:var(--acc-soft)}
+.sec-presets .sty-main p{font-size:12.5px;color:var(--dim);line-height:1.55}
+.sec-presets .pm-chips{padding:0;gap:4px 5px}
+.sec-presets .pm-chips span{padding:2px 8px;background:var(--panel);max-width:100%}
+.sec-presets .sty-acts .btn{flex:1 1 40%}
+.sec-presets .sty-acts [data-puse],.sec-presets .sty-acts [data-pdef]{flex-basis:100%}
+.sec-presets .sty-acts [data-pdel]{color:var(--bad)}
+.sec-presets .sty-list .btn{height:auto;min-height:29px;padding-block:5px;justify-content:center;text-align:center;white-space:normal;overflow-wrap:anywhere;max-width:100%}
+.sec-presets .sty-foot{display:flex;align-items:center;padding:16px 18px;flex-wrap:wrap;gap:10px;background:var(--panel);border-radius:0 0 var(--r-lg) var(--r-lg)}
+.sec-presets .sty-foot .muted{flex:1 1 330px;line-height:1.65;font-size:12px;color:var(--dim)}
+.sec-presets .sty-foot .grow{display:none}
+@container (max-width:620px){
+  .sec-presets .sty,.sec-presets .sty-foot{padding:14px}
+  .sec-presets .sty{grid-template-columns:minmax(0,1fr)}
+  .sec-presets .sty-acts .btn{flex:0 1 auto}
+  .sec-presets .sty-foot .muted{flex-basis:100%}
+}
+@container (max-width:360px){
+  .sec-presets .sty-acts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .sec-presets .sty-acts .btn{align-self:stretch}
+}
+
 .card .frow textarea{width:100%;min-width:0;resize:vertical;font-size:12.5px}
 .pm-try{display:flex;gap:8px;padding:6px 18px 10px}
 .pm-try input{flex:1;min-width:0}
