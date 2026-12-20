@@ -36,10 +36,78 @@ class RegistryCase(unittest.IsolatedAsyncioTestCase):
 
 
 class MCP(RegistryCase):
+    async def test_按需讀取與離線查詢(self):
+        from woof import mcp_catalog as cat
+        client = NS(list_tools=AsyncMock(return_value=NS(tools=[NS(name='draw', description='繪製物件',
+                    input_schema={'properties':{'radius':{'type':'number'}}})], next_cursor=None)),
+                    call_tool=AsyncMock(return_value=NS(content=[], structured_content=None, is_error=False)))
+        settings = dict(servers='art | http://localhost/fixture | Test: fixture-value')
+        t = ctx()
+        tc = NS(turn=t, call_id='x')
+        tool_search.register(api('tool_search'))
+        with patch.object(mcp._Conn, '_open', AsyncMock(return_value=client)) as opened, \
+             patch.object(loop, '_approved', AsyncMock(return_value=(True, ''))) as approved, \
+             patch.object(loop, 'complete', AsyncMock()) as model:
+            mcp.register(api('mcp_client', **settings))
+            await REG.events.emit('prepare_turn', t)
+            bridge = await REG.events.pipe('tool_specs', REG.tool_specs(), t)
+            boot = next(n for n in REG.tools if n.startswith('mcp_catalog_'))
+            self.assertIn(boot, (await REG.tools['tool_search'].handler({'queries':['@art']}, tc))['output'])
+            opened.assert_not_awaited()
+            call = REG.tools['tool_call'].handler
+            self.assertFalse((await call({'calls':[{'name':boot}]}, tc))['is_error'])
+            approved.assert_awaited_once()
+            spec = mcp._parse(settings['servers'])[0]
+            self.assertNotIn('fixture-value', cat._definitions(spec).read_text('utf8'))
+            self.assertFalse(cat.load_definitions(dict(spec, url='http://localhost/other')))
+            await REG.events.emit('plugin_unload', 'mcp_client')
+            await asyncio.sleep(.02)
+            REG.tools.pop('mcp_art_draw')
+            REG.events = EventBus()
+            tool_search.register(api('tool_search'))
+            mcp.register(api('mcp_client', **settings))
+            try:
+                await REG.events.emit('prepare_turn', t)
+                self.assertEqual(bridge, await REG.events.pipe('tool_specs', REG.tool_specs(), t))
+                self.assertIn('radius', (await REG.tools['tool_describe'].handler({'names':['mcp_art_draw']}, tc))['output'])
+                self.assertEqual(opened.await_count, 1)
+                f = REG.tools['mcp_art_draw'].handler
+                await asyncio.gather(f({}, t), f({}, t))
+                self.assertEqual((opened.await_count, client.call_tool.await_count), (2, 2))
+                model.assert_not_awaited()
+            finally:
+                await REG.events.emit('plugin_unload', 'mcp_client')
+                await asyncio.sleep(.02)
+
+    async def test_操作完成後才計時與重新喚醒(self):
+        from woof.mcp_catalog import signature
+        self.assertEqual(mcp.IDLE_SECONDS, 300)
+        tool = NS(name='add', description='加法', input_schema={})
+        client = NS(list_tools=AsyncMock(return_value=NS(tools=[tool], next_cursor=None)))
+        c = mcp._Conn({'name':'工作'}, 3)
+        async def slow(*args):
+            await asyncio.sleep(.06)
+            self.assertIs(c.client, client)
+            return NS(content=[], structured_content=None, is_error=False)
+        client.call_tool = AsyncMock(side_effect=slow)
+        with patch.object(mcp, 'IDLE_SECONDS', .025), patch.object(c, '_open', AsyncMock(return_value=client)) as start:
+            try:
+                await c.connect()
+                sig = signature(tool)
+                self.assertFalse((await c.call('add', {}, 'x', sig))['is_error'])
+                await asyncio.wait_for(asyncio.shield(c.task), 1)
+                self.assertIsNone(c.client)
+                tool.input_schema = {'required':['y']}
+                self.assertTrue((await c.call('add', {}, 'x', sig))['is_error'])
+                self.assertEqual((start.await_count, client.call_tool.await_count), (2, 1))
+            finally:
+                await c.close()
+            self.assertIsNone(c.timer)
+
     async def test_手動選模型分批整理與更新(self):
         from woof import mcp_catalog as cat
         t = ctx()
-        model = {'provider':'demo','id':'第三方DS'}
+        model = {'provider':'demo','id':'自選文字模型'}
         REG.config['models'] = [model]
         tools = [NS(name=f'node_{i:03}', description='node action', input_schema={'properties':{'angle':{}}}) for i in range(300)]
         client = NS(list_tools=AsyncMock(side_effect=lambda **kw: NS(tools=tools, next_cursor=None)))
@@ -139,7 +207,7 @@ class MCP(RegistryCase):
         second = NS(list_tools=AsyncMock(return_value=NS(tools=[tool('add')],next_cursor=None)))
         t = ctx()
         with patch.object(mcp._Conn, '_open', AsyncMock(side_effect=[first, second])) as start:
-            mcp.register(api('mcp_client', servers='demo | fake'))
+            mcp.register(api('mcp_client', servers='demo | fake', persistent=['demo']))
             try:
                 await asyncio.gather(*(REG.events.emit('prepare_turn', t) for _ in range(2)))
                 f = REG.tools['mcp_demo_echo'].handler

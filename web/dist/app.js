@@ -4099,21 +4099,25 @@ function mcpDirectory(tools, row, servers) {
       if (servers) continue;
       groups.set(key, { items:[] });
     }
-    groups.get(key).items.push(t);
+    if (groups.get(key).server?.enabled !== false) groups.get(key).items.push(t);
   }
   if (!groups.size) return '';
   const parts = [...groups].map(([key, {server:s, items}]) => {
-    const status = !s ? '' : !s.enabled ? '已停用' : s.connected ? '已連線' : s.error || '下次對話連線';
+    const status = !s ? '' : !s.enabled ? '已停用' : s.connected ? '已連線' : s.error || (s.mode === 'always' ? '下次對話連線' : '待命');
     const summary = `<summary><strong>${esc(key)}</strong>${s ? `<small>${esc(s.transport || '')}</small>` : ''}`
       + `<small class="mcp-count">${items.length ? `${items.filter(t => t.enabled).length} / ${items.length} 已啟用` : ''}</small>`
       + (s ? `<span class="tag${s.enabled && s.connected ? ' t-ok' : s.enabled && s.error ? ' t-ex' : ''}">${esc(status)}</span>` : '') + '</summary>';
-    const controls = s ? `<div class="mcp-actions"><button class="sw sm${s.enabled ? ' on' : ''}" role="switch" aria-checked="${!!s.enabled}" aria-label="啟用 ${esc(key)}" data-mcp="${esc(key)}"></button><button class="btn sm" data-mcp-rm="${esc(key)}">移除</button></div>` : '';
+    const mode = !s?.enabled ? 'off' : s.mode || 'lazy';
+    const controls = s ? `<div class="mcp-actions"><select aria-label="${esc(key)} 連線模式" data-mcp-mode="${esc(key)}">
+      ${[['lazy','按需連線'],['always','持續連線'],['off','停用']].map(([v,label])=>`<option value="${v}" ${mode===v?'selected':''}>${label}</option>`).join('')}
+      </select><button class="btn sm" data-mcp-rm="${esc(key)}">移除</button></div>` : '';
+    const sync = s?.enabled ? `<div class="mcp-sync"><button class="btn sm" data-mcp-sync="${esc(key)}">讀取工具清單</button><small>只連線更新本機清單，不使用模型。</small></div>` : '';
     const body = items.map(t => {
       const card = s?.catalog?.cards?.[t.name];
       const info = card ? `<div class="mcp-cardline"><b>${esc(card.group)}</b> · ${esc(card.summary)}<small>${esc(card.keywords)}</small></div>` : '';
       return `<div class="mcp-item">${row(t)}${info}</div>`;
     }).join('');
-    return `<div class="mcp-group" data-source="${esc(key)}"><details>${summary}${mcpCatalogPanel(s)}${body || '<div class="mcp-hint">連線後會在這裡列出工具。</div>'}</details>${controls}</div>`;
+    return `<div class="mcp-group" data-source="${esc(key)}"><details>${summary}${sync}${mcpCatalogPanel(s)}${body || (s?.enabled === false ? '' : '<div class="mcp-hint">讀取清單後就能離線查詢。</div>')}</details>${controls}</div>`;
   });
   return `<div class="mcp-dir${servers ? ' mcp-manage' : ''}"><div class="mcp-find"><input type="search" aria-label="搜尋 MCP 伺服器或工具" placeholder="搜尋伺服器、工具或功能"><small>${parts.length} 個伺服器</small></div>${parts.join('')}<div class="mcp-hint" hidden>找不到相符的伺服器或工具</div></div>`;
 }
@@ -8124,7 +8128,7 @@ function renderKeyEditor(box) {
 
 // ---- MCP / 進階
 function renderExternalMcpSec(box) {
-  box.innerHTML = `<div class="mcp-bar"><div><b>外部 MCP 伺服器</b><small>連接外部服務，展開後可管理個別工具。</small></div><button class="btn sm" id="mcpRefresh">重新整理</button></div><div id="mcpRows"><div class="blank">讀取中…</div></div>
+  box.innerHTML = `<div class="mcp-bar"><div><b>外部 MCP 伺服器</b><small>按需連線：查詢只讀本機，使用時才連線，閒置 5 分鐘自動斷開。</small></div><button class="btn sm" id="mcpRefresh">重新整理</button></div><div id="mcpRows"><div class="blank">讀取中…</div></div>
     <div class="card mcpadd" id="mcpAdd"><div class="mcpadd-h"><b>新增伺服器</b><small>stdio 填「指令 參數」；HTTP 填網址，標頭可省略</small></div>
       <div class="mcpform">
         <label>名稱</label><input id="mcpName" placeholder="例如 fs" maxlength="40">
@@ -8176,14 +8180,35 @@ async function loadMcp() {
     const [rows, tools] = await Promise.all([api('GET','/api/mcp'), api('GET','/api/tools')]);
     if (box._request !== request || !box.isConnected) return;
     S.toolsAll = tools;
-    box.innerHTML = mcpDirectory(tools.filter(t => t.mcp_server),toolSettingRow,rows)
-      || '<div class="list"><div class="blank sm">還沒有外部伺服器<small>在下方加入服務，下一次對話會自動連線。</small></div></div>';
+    box.innerHTML = mcpDirectory(tools.filter(t => t.mcp_server && !t.mcp_bootstrap),toolSettingRow,rows)
+      || '<div class="list"><div class="blank sm">還沒有外部伺服器<small>在下方加入服務，預設按需連線。</small></div></div>';
     restore();
   } catch (e) { box.innerHTML = `<div class="blank">${esc(e.message)}</div>`; return; }
-  box.onchange = e => {
+  box.onchange = async e => {
+    const sel = e.target;
+    if (sel.matches('[data-mcp-mode]')) {
+      sel.disabled = true;
+      try {
+        await api('POST','/api/mcp/'+encodeURIComponent(sel.dataset.mcpMode),{mode:sel.value});
+      } catch (err) { notify('error','連線模式未儲存',err.message); }
+      await loadMcp();
+      return;
+    }
     if (e.target.matches('.mcp-pick select')) e.target.parentElement.querySelector('button').disabled = !e.target.value;
   };
   box.onclick = async e => {
+    const sync = e.target.closest('[data-mcp-sync]');
+    if (sync && !sync.disabled) {
+      sync.disabled = true;
+      sync.textContent = '讀取中…';
+      try {
+        const r = await api('POST','/api/plugins/mcp_client/act/sync',{server:sync.dataset.mcpSync},false);
+        if (r.error) throw new Error(r.error);
+        notify('ok','工具清單已更新',`${r.count} 個工具`);
+      } catch (err) { notify('error','讀取未完成',err.message); }
+      await loadMcp();
+      return;
+    }
     const run = e.target.closest('[data-catalog]');
     if (run && !run.disabled) {
       const picker = run.parentElement.querySelector('select');
@@ -8203,13 +8228,12 @@ async function loadMcp() {
       }
       return;
     }
-    const b = e.target.closest('[data-mcp-rm],[data-mcp],[data-tsw]');
+    const b = e.target.closest('[data-mcp-rm],[data-tsw]');
     if (!b || b.disabled) return;
     if (b.dataset.mcpRm) return removeMcpServer(b.dataset.mcpRm);
     b.disabled = true;
     try {
       if (b.dataset.tsw) await toggleToolGlobal(b.dataset.tsw);
-      else await api('POST','/api/mcp/' + encodeURIComponent(b.dataset.mcp),{enabled:!b.classList.contains('on')});
       await loadMcp();
     } catch (err) { notify('error','切換失敗',err.message); }
     finally { b.disabled = false; }

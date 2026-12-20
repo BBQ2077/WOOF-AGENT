@@ -8,7 +8,9 @@ import io
 import json
 import re
 import shlex
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
+
+IDLE_SECONDS = 300
 
 
 def _parse(text: str) -> list[dict]:
@@ -96,6 +98,8 @@ class _Conn:
         self.tools = []
         self.lock = asyncio.Lock()
         self.closed = False
+        self.lazy = True
+        self.timer = self.expiry = self.publish = None
 
     async def _open(self, stack):
         from mcp import Client, StdioServerParameters
@@ -134,27 +138,90 @@ class _Conn:
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
 
-    async def connect(self):
-        async with self.lock:
-            if self.closed or self.client is not None:
-                return False
-            await self._stop()
-            self.stop, ready = asyncio.Event(), asyncio.Event()
-            self.task = asyncio.create_task(self._serve(ready))
-            try:
-                await asyncio.wait_for(ready.wait(), self.timeout)
-                if self.client is None:
-                    raise ConnectionError(self.error or '伺服器已中斷')
-            except BaseException:
-                await self._stop()
-                self.error = self.error or '連線未完成，下回合再連'
-                raise
-            return True
+    def _cancel_timer(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
 
-    async def call(self, tool, args, sid):
+    def _schedule(self):
+        self._cancel_timer()
+        if self.lazy and self.client is not None and not self.closed:
+            def fire():
+                if self.timer is ticket:
+                    self.expiry = asyncio.create_task(self._expire(ticket))
+            ticket = asyncio.get_running_loop().call_later(IDLE_SECONDS, fire)
+            self.timer = ticket
+
+    async def _expire(self, ticket):
         async with self.lock:
-            if self.closed or self.client is None or not any(t.name == tool for t in self.tools):
-                return {'output': '工具目前離線，下回合會重新連線。', 'is_error': True}
+            if self.timer is ticket and self.lazy:
+                self.timer = None
+                await self._stop()
+
+    @asynccontextmanager
+    async def use(self):
+        async with self.lock:
+            self._cancel_timer()
+            try:
+                yield
+            finally:
+                self._schedule()
+
+    async def _connect(self):
+        if self.closed:
+            raise ConnectionError('服務已關閉')
+        if self.client is not None:
+            return False
+        await self._stop()
+        self.stop, ready = asyncio.Event(), asyncio.Event()
+        self.task = asyncio.create_task(self._serve(ready))
+        try:
+            await asyncio.wait_for(ready.wait(), self.timeout)
+            if self.closed or self.client is None:
+                raise ConnectionError(self.error or '伺服器已中斷')
+            if self.publish:
+                self.publish(self)
+        except BaseException:
+            await self._stop()
+            self.error = self.error or '連線未完成'
+            raise
+        return True
+
+    async def connect(self):
+        async with self.use():
+            return await self._connect()
+
+    async def refresh(self):
+        async with self.use():
+            if not await self._connect():
+                try:
+                    tools = await asyncio.wait_for(_catalog(self.client), self.timeout)
+                    if self.closed or self.client is None:
+                        raise ConnectionError('服務已中斷')
+                    self.tools = tools
+                    if self.publish:
+                        self.publish(self)
+                except BaseException:
+                    self.error = '讀取工具清單未完成'
+                    await self._stop()
+                    raise
+            return list(self.tools)
+
+    async def call(self, tool, args, sid, expected=None):
+        from woof.mcp_catalog import signature
+        async with self.use():
+            if self.closed:
+                return {'output': '服務已停用或設定已變更。', 'is_error': True}
+            if self.lazy and self.client is None:
+                try:
+                    await self._connect()
+                except Exception:
+                    return {'output': self.error or '服務連線未完成', 'is_error': True}
+            if self.client is None or self.closed:
+                return {'output': '工具目前離線，請先確認連線。', 'is_error': True}
+            live = next((t for t in self.tools if t.name == tool), None)
+            if not live or (expected and signature(live) != expected):
+                return {'output': '服務的工具已變更，請重新搜尋並查看最新參數。這次尚未執行。', 'is_error': True}
             try:
                 result = await asyncio.wait_for(self.client.call_tool(tool, args or {}), self.timeout)
             except BaseException as exc:
@@ -167,6 +234,7 @@ class _Conn:
 
     async def close(self):
         self.closed = True
+        self._cancel_timer()
         async with self.lock:
             await self._stop()
 
@@ -175,35 +243,95 @@ def register(woof):
     from woof import mcp_catalog as catalog
     conns = {}
     timeout = max(5., float(woof.settings.get('timeout') or 120))
-    disabled = {s.strip() for s in str(woof.settings.get('disabled') or '').split(',')}
-    specs = _parse(woof.settings.get('servers') or '')
+    specs = {}
+    modes = {}
     published = {}
     unloaded = False
 
-    def publish(key, conn):
+    def publish(conn, save=True):
+        key = conn.spec['name']
+        if unloaded or conns.get(key) is not conn or conn.closed:
+            raise ConnectionError('服務已變更')
         fresh = {_name(key, t.name): t for t in conn.tools}
         if len(fresh) != len(conn.tools):
             raise ValueError('伺服器有重複的工具名稱')
-        for name in fresh:
+        boot = 'mcp_catalog_' + catalog.fingerprint(key)[:16]
+        names = set(fresh) or {boot}
+        for name in names:
             if name in woof._reg.tools and name not in published.get(key, set()):
                 raise ValueError('兩個 MCP 工具名稱相同，請調整伺服器名稱')
-        for name in published.get(key, set()) - fresh.keys():
+        if save:
+            catalog.save_definitions(conn.spec, conn.tools)
+        for name in published.get(key, set()) - names:
             woof._reg.tools.pop(name, None)
+        if not fresh:
+            async def fetch(args, ctx):
+                try:
+                    tools = await conn.refresh()
+                except Exception:
+                    return {'output': conn.error or '讀取工具清單未完成', 'is_error': True}
+                return {'output': f'已讀取 {len(tools)} 個工具。用 tool_search 查詢 @{key} 或功能名稱。', 'is_error': False}
+            woof.add_tool(boot, f'[MCP {key}] 需要使用這個服務時，連線讀取工具清單。',
+                          {'type': 'object', 'properties': {}}, fetch)
+            obj = woof._reg.tools[boot]
+            obj.mcp_server, obj.mcp_bootstrap = key, True
         for name, tool in fresh.items():
-            async def handler(args, ctx, _tool=tool.name):
-                return await conn.call(_tool, args, ctx.session_id)
+            async def handler(args, ctx, _tool=tool.name, _sig=catalog.signature(tool)):
+                return await conn.call(_tool, args, ctx.session_id, _sig)
             woof.add_tool(name, f'[MCP {key}] {tool.description or tool.name}',
                           tool.input_schema or {'type': 'object', 'properties': {}}, handler)
             woof._reg.tools[name].mcp_server = key
         catalog.attach(woof._reg, key, fresh, catalog.read(key))
-        published[key] = set(fresh)
+        published[key] = names
+
+    def configure(settings):
+        next_specs = {s['name']: s for s in _parse(settings.get('servers') or '')}
+        disabled = {s.strip() for s in str(settings.get('disabled') or '').split(',')}
+        persistent = set(settings.get('persistent') or [])
+        modes.clear()
+        for key in next_specs:
+            modes[key] = 'off' if key in disabled else 'always' if key in persistent else 'lazy'
+        closing = []
+        for key, conn in list(conns.items()):
+            if next_specs.get(key) != conn.spec or modes.get(key) == 'off':
+                conns.pop(key)
+                for name in published.pop(key, set()):
+                    woof._reg.tools.pop(name, None)
+                conn.closed = True
+                closing.append(conn)
+            elif conn.lazy != (modes[key] == 'lazy'):
+                conn.lazy = modes[key] == 'lazy'
+                conn._schedule()
+        specs.clear()
+        specs.update(next_specs)
+        for key, spec in specs.items():
+            if modes[key] == 'off' or key in conns:
+                continue
+            conn = conns[key] = _Conn(spec, timeout)
+            conn.lazy = modes[key] == 'lazy'
+            conn.publish = publish
+            conn.tools = catalog.load_definitions(spec)
+            try:
+                publish(conn, save=False)
+            except ValueError as exc:
+                conn.error = str(exc)
+        return closing
+
+    async def sync(body):
+        conn = conns.get(str(body.get('server') or ''))
+        if not conn or unloaded:
+            return {'error': '請選擇已啟用的服務。'}
+        try:
+            return {'count': len(await conn.refresh())}
+        except Exception:
+            return {'error': conn.error or '讀取工具清單未完成'}
 
     async def organize(body):
         from woof.agent import loop
         key = str(body.get('server') or '')
-        spec = next((s for s in specs if s['name'] == key), None)
+        conn = conns.get(key)
         model = loop.find_model(str(body.get('model') or ''))
-        if not spec or key in disabled or unloaded:
+        if not conn or unloaded:
             return {'error': '請選擇已啟用的服務。'}
         if (not model or model.get('provider') not in woof._reg.providers or model.get('enabled') is False
                 or model.get('kind') in ('image', 'video', 'audio')):
@@ -212,19 +340,11 @@ def register(woof):
             return {'error': '這個服務正在整理。'}
         catalog.BUSY.add(key)
         try:
-            conn = conns.setdefault(key, _Conn(spec, timeout))
-            opened = await conn.connect()
-            async with conn.lock:
-                if not opened:
-                    conn.tools = await asyncio.wait_for(_catalog(conn.client), timeout)
-                if unloaded or not conn.client:
-                    return {'error': '服務已中斷，請重新連線。'}
-                publish(key, conn)
-                tools = {_name(key, t.name): t for t in conn.tools}
-                client = conn.client
+            tools = {_name(key, t.name): t for t in await conn.refresh()}
 
             def valid():
-                return (not unloaded and conn.client is client and loop.find_model(model['id']) is model
+                return (not unloaded and conns.get(key) is conn and loop.find_model(model['id']) is model
+                        and set(tools) == published.get(key, set())
                         and all(getattr(woof._reg.tools.get(n), 'mcp_signature', '') == catalog.signature(t)
                                 for n, t in tools.items()))
 
@@ -240,46 +360,38 @@ def register(woof):
         state = ctx.session.get('engine_state') or {}
         if 'mcp_client' in (state.get('plugins_off') or []) or ctx.session.get('parent'):
             return
-        active = [s for s in specs if s['name'] not in disabled]
-        ctx.mcp_configured = bool(active)
-        for spec in active:
-            key = spec['name']
-            if unloaded:
-                return
-            if key not in conns:
-                conns[key] = _Conn(spec, timeout)
-            conn = conns[key]
+        ctx.mcp_configured = bool(conns)
+        for key, conn in list(conns.items()):
+            if unloaded or conn.lazy or conn.closed:
+                continue
             try:
-                if not await conn.connect() or unloaded:
-                    continue
-                publish(key, conn)
-                msg = f'已連線，{len(conn.tools)} 個工具'
+                await conn.connect()
             except Exception as exc:
-                if conn.client is not None:
-                    await conn.close()
-                    conns[key] = _Conn(spec, timeout)
-                msg = conn.error or (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
-                conns[key].error = msg
-            await ctx.emit({'type': 'notice', 'session_id': ctx.session_id, 'text': f'MCP「{key}」{msg}'})
+                conn.error = conn.error or f'連線未完成（{type(exc).__name__}）'
 
     def on_unload(name):
         nonlocal unloaded
         if name == woof.name:
             unloaded = True
             for conn in conns.values():
+                conn.closed = True
                 if conn.task and not conn.task.get_loop().is_closed():
                     conn.task.get_loop().call_soon_threadsafe(lambda c=conn: asyncio.create_task(c.close()))
 
     def mcp_status(_ctx=None):
         rows = []
-        for spec in specs:
-            key = spec['name']
+        for key, spec in specs.items():
             conn = conns.get(key)
-            current = {_name(key, t.name): t for t in conn.tools} if conn and conn.client else None
-            rows.append(dict(name=key, catalog=catalog.status(key, current), transport='HTTP' if 'url' in spec else 'stdio', enabled=key not in disabled, connected=bool(conn and conn.client),
-                             error=conn.error if conn else None, tools=len(conn.tools) if conn and conn.client else 0))
+            current = {_name(key, t.name): t for t in conn.tools} if conn else None
+            rows.append(dict(name=key, mode=modes[key], catalog=catalog.status(key, current),
+                             transport='HTTP' if 'url' in spec else 'stdio', enabled=bool(conn),
+                             connected=bool(conn and conn.client), error=conn.error if conn else None,
+                             tools=len(conn.tools) if conn else 0))
         return rows
 
+    configure(woof.settings)
+    woof._info.mcp_configure = configure
+    woof.add_action('sync', sync)
     woof.add_action('organize', organize)
     woof.on('mcp_status', mcp_status, order=10)
     woof.on('prepare_turn', prepare_turn, order=40)

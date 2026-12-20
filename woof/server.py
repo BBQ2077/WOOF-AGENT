@@ -1082,7 +1082,7 @@ async def list_tools():
         sp = specs.get(t.name) or {}
         chars, tok = tool_cost(t.name, tool_desc(t), sp.get("schema"))
         out.append({"name": t.name, "plugin": t.plugin, "description": tool_desc(t),
-                    **({"mcp_server": t.mcp_server} if getattr(t, "mcp_server", None) else {}),
+                    **({"mcp_server": t.mcp_server, "mcp_bootstrap": getattr(t, "mcp_bootstrap", False)} if getattr(t, "mcp_server", None) else {}),
                     "enabled": t.name not in off, "chars": chars, "tokens_est": tok})
     return out
 
@@ -2853,27 +2853,38 @@ async def mcp_servers_put(body: dict):
             raise HTTPException(400, f"名稱重複：{parts[0]}")
         names.add(parts[0])
     settings = {**info.settings, "servers": "\n".join(lines)}
-    store.set_plugin_state("mcp_client", settings=settings)
-    REG.load_all()
-    await broadcast({"type": "state_changed"})
+    settings['persistent'] = sorted(names.intersection(settings.get('persistent') or []))
+    settings['disabled'] = ','.join(sorted(names.intersection(x.strip() for x in str(settings.get('disabled') or '').split(','))))
+    await _save_mcp(info, settings)
     return {"ok": True, "count": len(lines)}
 
 
-@app.post("/api/mcp/{name}")
+async def _save_mcp(info, settings):
+    store.set_plugin_state('mcp_client', settings=settings)
+    info.settings.update(settings)
+    configure = getattr(info, 'mcp_configure', None)
+    if configure:
+        closing = configure(settings)
+        if closing:
+            await asyncio.gather(*(c.close() for c in closing))
+    await broadcast({'type': 'state_changed'})
+
+
+@app.post('/api/mcp/{name:path}')
 async def mcp_toggle(name: str, body: dict):
-    info = REG.plugins.get("mcp_client")
-    if info is None:
-        raise HTTPException(404)
-    disabled = {x.strip() for x in str(info.settings.get("disabled") or "").split(",") if x.strip()}
-    if body.get("enabled"):
-        disabled.discard(name)
-    else:
-        disabled.add(name)
-    settings = {**info.settings, "disabled": ",".join(sorted(disabled))}
-    store.set_plugin_state("mcp_client", settings=settings)
-    REG.load_all()
-    await broadcast({"type": "state_changed"})
-    return {"ok": True, "disabled": settings["disabled"]}
+    info = REG.plugins.get('mcp_client')
+    if info is None or name not in {line.partition('|')[0].strip() for line in str(info.settings.get('servers') or '').splitlines()}:
+        raise HTTPException(404, '找不到這個 MCP 服務')
+    disabled = {x.strip() for x in str(info.settings.get('disabled') or '').split(',') if x.strip()}
+    persistent = set(info.settings.get('persistent') or [])
+    mode = body.get('mode', 'lazy' if body.get('enabled') else 'off')
+    if mode not in ('lazy', 'always', 'off'):
+        raise HTTPException(400, '請選擇連線模式')
+    (disabled.add if mode == 'off' else disabled.discard)(name)
+    (persistent.add if mode == 'always' else persistent.discard)(name)
+    settings = {**info.settings, 'disabled': ','.join(sorted(disabled)), 'persistent': sorted(persistent)}
+    await _save_mcp(info, settings)
+    return {'ok': True, 'mode': mode, 'disabled': settings['disabled']}
 
 
 @app.post("/api/asks/{aid}")

@@ -137,6 +137,7 @@ def register(woof):
             qs = [qs]
         limit = max(1, min(int(args.get("limit") or 5), 25))
         services = mcp_catalog.directory(loop.REG, pool)
+        pending = {loop.REG.tools[n].mcp_server: n for n in pool if getattr(loop.REG.tools[n], 'mcp_bootstrap', False)}
         results, tools = [], {}
         for q in qs[:10]:
             query, _, page = str(q).strip().rpartition(' #')
@@ -149,6 +150,9 @@ def register(woof):
                         else dict(services[key].most_common()))
                 results.append({'query': q, 'total': len(rows), 'page': page_no,
                                 'servers' if query == '@servers' else 'groups': dict(list(rows.items())[start:start+limit])})
+                load = {k: v for k, v in pending.items() if k == key or (query == '@servers' and k in results[-1]['servers'])}
+                if load:
+                    results[-1]['讀取清單（用 tool_call，空參數）'] = load
                 continue
             terms = _terms(query)
             scored = []

@@ -18,6 +18,36 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def _definitions(spec):
+    return Path(DATA) / 'mcp_tools' / (fingerprint(spec['name']) + '.json')
+
+
+def save_definitions(spec, tools):
+    """工具原始規格和模型分類分開存。連線設定只用來比對來源。"""
+    rows = [dict(name=t.name, description=t.description or '', input_schema=t.input_schema or {}) for t in tools]
+    data = json.dumps(dict(source=fingerprint(spec), tools=rows), ensure_ascii=False)
+    path = _definitions(spec)
+    path.parent.mkdir(exist_ok=True, parents=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(data, encoding='utf8')
+    tmp.replace(path)
+
+
+def load_definitions(spec):
+    from types import SimpleNamespace
+    try:
+        data = json.loads(_definitions(spec).read_text('utf8'))
+        if data['source'] != fingerprint(spec):
+            return []
+        rows = data['tools']
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r['name'], str)
+                and isinstance(r['description'], str) and isinstance(r['input_schema'], dict) for r in rows):
+            return []
+        return [SimpleNamespace(name=r['name'], description=r['description'], input_schema=r['input_schema']) for r in rows]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
 def _file(key):
     return Path(DATA) / 'mcp_catalog' / (fingerprint(key) + '.json')
 
@@ -139,7 +169,9 @@ def directory(reg, names):
     for n in sorted(names):
         t = reg.tools.get(n)
         server = getattr(t, 'mcp_server', None)
-        if server:
+        if getattr(t, 'mcp_bootstrap', False):
+            services[server]
+        elif server:
             services[server][getattr(t, 'mcp_card', {}).get('group', '未分類')] += 1
     return services
 
@@ -149,6 +181,7 @@ def notice(reg, session, allowed, told, legacy=False):
     if session.get('parent') or 'mcp_client' in (es.get('plugins_off') or []):
         return ''
     services = directory(reg, allowed)
+    pending = {t.mcp_server: n for n, t in reg.tools.items() if getattr(t, 'mcp_bootstrap', False) and n in allowed}
     info = reg.plugins.get('mcp_client')
     if info and info.loaded:
         disabled = {k.strip() for k in str(info.settings.get('disabled') or '').split(',')}
@@ -162,7 +195,7 @@ def notice(reg, session, allowed, told, legacy=False):
                     services[key] = Counter(card['group'] for name, card in saved.items() if name not in excluded)
     if not services and not told.get('mcp'):
         return ''
-    stamp = fingerprint([services, es.get('compress_count', 0), legacy]) if services else ''
+    stamp = fingerprint([services, pending, es.get('compress_count', 0), legacy]) if services else ''
     if told.get('mcp') == stamp:
         return ''
     told['mcp'] = stamp
@@ -176,6 +209,8 @@ def notice(reg, session, allowed, told, legacy=False):
         label = _clean(key, 48)
         groups = '、'.join(f'{g}({v})' for g,v in counts.most_common(8) if g != '未分類')
         row = f'{label}：{sum(counts.values())} 個工具 {groups}'.strip() if counts else f'{label}：連線後可查詢'
+        if key in pending:
+            row = f'{label}：首次使用時用 tool_call 執行 {pending[key]}（空參數）讀取清單。'
         if estimate_text('\n'.join(lines + [row])) > 360:
             lines.append(f'另有 {len(services)-len(lines)} 個服務')
             break
