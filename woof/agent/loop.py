@@ -486,6 +486,16 @@ def settings_note(session: dict) -> tuple[str, dict]:
     # 還沒凍結的（新對話）這一則會照目前設定重組清單，不用另外說
     from woof import media
     has_call = frozen_has_call(session.get("id") or "")
+    search = REG.plugins.get('tool_search')
+    if 'tool_search' in REG.tools and (has_call or (has_call is None and (not search or search.settings.get('mode') != '關閉'))):
+        from woof import mcp_catalog
+        pair = _snapshot(session.get('id') or '') if has_call else None
+        legacy = bool(pair and not any(t['name'] == 'tool_search' for t in json.loads(pair[1])))
+        off = set(es.get('tools_off') or []) | (disabled_tools() - set(es.get('tools_on') or []))
+        available = (set(REG.tools) - off) | set(es.get('tools_add') or [])
+        text = mcp_catalog.notice(REG, session, available, told, legacy)
+        if text:
+            lines.append(text)
     gen = media.gen_labels()
     if has_call is not None and "gen" in told:
         for k, lab in gen.items():
@@ -498,6 +508,8 @@ def settings_note(session: dict) -> tuple[str, dict]:
         was = set(told["dis"] or [])
         g_on = sorted(n for n in was - set(dis) if n in REG.tools and n not in mine_off)
         g_off = sorted(n for n in set(dis) - was if n in REG.tools and n not in mine_on)
+        g_on = [n for n in g_on if REG.tools[n].plugin != "mcp_client"]
+        g_off = [n for n in g_off if n not in REG.tools or REG.tools[n].plugin != "mcp_client"]
         if g_on:
             lines.append(_P("tools_add_note", names="、".join(g_on), defs=tool_defs(g_on)))
         if g_off:
@@ -505,7 +517,7 @@ def settings_note(session: dict) -> tuple[str, dict]:
     if has_call is not None:
         told["dis"] = dis
     add = [n for n in (es.get("tools_add") or []) if n in REG.tools]
-    new_add = [n for n in add if n not in (told.get("tools_add") or [])]
+    new_add = [n for n in add if n not in (told.get("tools_add") or []) and REG.tools[n].plugin != "mcp_client"]
     if new_add and has_call:
         lines.append(_P("tools_add_note", names="、".join(new_add), defs=tool_defs(new_add)))
     if add or told.get("tools_add"):
@@ -1421,7 +1433,7 @@ def _short_err(e: Exception) -> str:
 
 
 def _has_tool_images(messages: list[dict]) -> bool:
-    return any(m.get("role") == "tool" and any(b.get("images") for b in m.get("content") or []) for m in messages)
+    return any(_pictures(m) for m in messages)
 
 
 def is_overflow_error(e: Exception) -> bool:
@@ -1513,8 +1525,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
     provider = REG.providers[ctx.model_cfg["provider"]]
     nudged = False  # 工具結果後模型給空內容，只請它文字總結一次
     overflow_retry = 0
-    big_retry = 0        # 413（請求太大）：收起舊圖再送
-    too_large = False
+    big_retry = 0        # 413（請求太大）：壓縮後再送
     api_retry = 0        # 連線／伺服器暫時性錯誤：等一下重送同一步（每一步成功就歸零）
     retry_log: list[dict] = []   # 這一步重試過的原因，存進訊息 meta，訊息下方顯示「重試 N 次」
     ctx.fell_back = getattr(ctx, "fell_back", False)
@@ -1541,12 +1552,18 @@ async def run_model_loop(ctx: TurnContext) -> None:
         hist = history(ctx.session_id)
         through = hist[-1]["id"] if hist else 0
         messages = await REG.events.pipe("before_request", hist, ctx)
-        messages, moved = trim_images(ctx.session_id, messages, force=too_large)
+        messages = trim_images(ctx.session_id, messages)
+        if image_overflow(messages):
+            if not await _compact_now(ctx, True, '工具圖片超過張數或容量上限'):
+                raise RuntimeError('工具圖片已達上限，請在上下文面板完成壓縮後繼續。')
+            system = await system_for(ctx)
+            sig0 = req_sig(ctx.session_id)
+            hist = history(ctx.session_id)
+            through = hist[-1]['id'] if hist else 0
+            messages = trim_images(ctx.session_id, await REG.events.pipe('before_request', hist, ctx))
+            if image_overflow(messages):
+                raise RuntimeError('圖片仍超出傳輸上限，請減少一次回傳的圖片量。')
         messages = strip_stale_thinking(ctx.session_id, messages, ctx.model_cfg)
-        too_large = False
-        if moved:
-            await ctx.emit({"type": "notice", "session_id": ctx.session_id,
-                            "text": f"工具附的圖太多，較早的 {moved} 張這次起不再送給模型（檔案都還在，要看可以再開）"})
         if vision_route() == "aux" and has_images(messages):
             # 設成一律用看圖模型：貼的圖、工具附的圖都先轉成文字，主模型只收文字（同一張圖的描述有快取，每一步不重看）
             messages = await describe_images(messages)
@@ -1649,16 +1666,11 @@ async def run_model_loop(ctx: TurnContext) -> None:
                 name = ctx.model_cfg.get("label", ctx.model_cfg["id"])
                 if isinstance(e, TimeoutError) and tmo is not None and tmo.expired():
                     e = StallTimeout(f"回應中途 {idle_s} 秒沒有動靜" if got else f"開始回應前 {first_s} 秒沒有動靜")
-                # 413 請求太大：多半是累積的工具圖。先只留最新一張圖重送；沒圖可收就當上下文太長去壓縮
-                if is_too_large_error(e) and not text_buf["text"] and big_retry < 2:
+                if is_too_large_error(e) and not text_buf['text'] and big_retry < 1:
                     big_retry += 1
-                    if _has_tool_images(messages):
-                        too_large = True
-                        await ctx.emit({"type": "notice", "session_id": ctx.session_id,
-                                        "text": f"{name} 回 413（請求太大），先把較早的工具圖收起來再重送這一步…"})
-                        continue
-                    await ctx.emit({"type": "notice", "session_id": ctx.session_id, "text": f"{name} 回 413（請求太大），先壓縮再重送這一步…"})
-                    if await _compact_now(ctx, True, "請求太大（413）"):
+                    await ctx.emit({'type': 'notice', 'session_id': ctx.session_id,
+                                    'text': f'{name} 回 413，將圖片和上下文一起壓縮後重送。'})
+                    if await _compact_now(ctx, True, '請求太大（413）'):
                         continue
                 # 連線中斷、逾時、伺服器 5xx、限流：還沒輸出正文就等一下重送同一步，次數在「設定 → 一般」
                 if is_transient_error(e) and not text_buf["text"] and api_retry < api_retries():
@@ -2369,7 +2381,7 @@ async def rebuild_request(session_id: str, model_cfg: dict, turn: "TurnContext |
         snap = store.get_prompt_snapshot(session_id)
         system = snap["text"] if snap and snap.get("text") else await system_for(ctx)
     messages = await REG.events.pipe("before_request", hist, ctx)
-    messages, _ = trim_images(session_id, messages)
+    messages = trim_images(session_id, messages)
     messages = strip_stale_thinking(session_id, messages, model_cfg)
     return {"system": system, "messages": messages, "specs": await tool_specs_for(ctx), "effort": ctx.effort}
 
@@ -2378,7 +2390,7 @@ def req_sig(session_id: str) -> list:
     """會改到送出內容的對話狀態：壓縮次數、摘要到哪、清舊工具輸出到哪、舊圖收起線。跟記下時不同＝那份請求已經過時。"""
     es = (store.get_session(session_id) or {}).get("engine_state") or {}
     return [int(es.get("compress_count") or 0), int((es.get("summary") or {}).get("through") or 0),
-            int((es.get("prune") or {}).get("through") or 0), int(es.get("img_before") or 0)]
+            int((es.get("prune") or {}).get("through") or 0), int(es.get("img_before") or 0), es.get("img_partial")]
 
 IMG_SIDE = 1568            # 送給模型的圖最長邊預設值（看圖插件的設定 max_px 可改，256～2576）
 IMG_SIDE_MAX = 2576        # Claude 高解析度等級的最長邊上限，再大服務商也會縮
@@ -2543,11 +2555,10 @@ def snapshot_image(block: dict, session_id: str | None) -> dict:
 
 # ---- 每次請求帶多少張工具圖：
 # 服務商的快取只認「完全相同的前綴」，改到哪一則，那一則之後全部重算。所以舊圖平常一張都不動，
-# 快超過服務商的硬上限才把「最舊的 8 則」一起收起；收起線只往後移，不會又放回來。
+# 圖片超限時先完成摘要，再一起套用新的圖片保留範圍。
 IMG_MAX_STRICT = 20          # 有圖最長邊超過 2000 px 時 Anthropic 的張數門檻（我們送出前都縮到 1568，正常碰不到）
 IMG_MAX = 100                # 圖都在 2000 px 內時的張數上限
 IMG_BUDGET = 24_000_000      # 工具圖 base64 合計上限（請求上限多是 32 MB，留空間給文字）
-IMG_BATCH = 8                # 一次收最舊的幾則
 
 
 def _img_b64_len(block: dict) -> int:
@@ -2584,29 +2595,105 @@ def _strip_tool_images(msg: dict) -> dict:
     return {**msg, "content": content}
 
 
-IMG_KEEP_ON_COMPACT = 1     # 壓縮／清舊工具輸出時，工具附的圖只留最新幾張（「設定 → 上下文壓縮」可改）
+IMG_KEEP_ON_COMPACT = 8
+
+
+def _pictures(m):
+    if m.get('role') != 'tool':
+        return []
+    return [i for b in m.get('content') or [] if b.get('type') == 'tool_result' for i in b.get('images') or []]
+
+
+def image_fit(images, limit=None):
+    """依傳入順序計算可以保留的連續圖片數。"""
+    limit = IMG_MAX if limit is None else min(limit, IMG_MAX)
+    size = count = 0
+    for img in images:
+        if count >= limit:
+            break
+        size += _img_b64_len(img)
+        if _img_side(img) > 2000:
+            limit = min(limit, IMG_MAX_STRICT)
+        if size > IMG_BUDGET or count >= limit:
+            break
+        count += 1
+    return count
+
+
+def image_overflow(messages):
+    pictures = [img for m in messages for img in _pictures(m)]
+    return image_fit(pictures) < len(pictures)
+
+
+def summary_images(messages, rejected=False):
+    """只調整摘要用的副本。優先沿用上一步已送過的圖片，超出部分保留工具文字。"""
+    remaining = image_fit((i for m in messages for i in _pictures(m)), 0 if rejected else IMG_MAX)
+    result = []
+    for m in messages:
+        n = len(_pictures(m))
+        if n > remaining:
+            m = _strip_tool_images(m)
+            remaining = 0
+        else:
+            remaining -= n
+        result.append(m)
+    return result
+
+
+def _tail_pictures(m, count):
+    """同一則有多張圖時只留最後幾張，呼叫與結果仍是一整對。"""
+    if count <= 0:
+        return _strip_tool_images(m)
+    blocks = []
+    for b in reversed(m['content']):
+        imgs = b.get('images') or []
+        if len(imgs) > count:
+            hidden = imgs[:len(imgs)-count]
+            old = _strip_tool_images({'content': [dict(b, images=hidden)]})['content'][0]
+            b = dict(old, images=imgs[-count:]) if count else old
+        count = max(0, count-len(imgs))
+        blocks.append(b)
+    return dict(m, content=blocks[::-1])
+
+
+def visible_images(messages, es):
+    before = int(es.get('img_before') or 0)
+    partial = es.get('img_partial') or {}
+    if not before and not partial:
+        return messages
+    out = []
+    for m in messages:
+        mid = int(m.get('id') or 0)
+        if _pictures(m):
+            if mid <= before:
+                m = _strip_tool_images(m)
+            elif partial.get('id') == mid:
+                m = _tail_pictures(m, partial['keep'])
+        out.append(m)
+    return out
 
 
 def retire_images_on_compact(session_id: str, es: dict, keep: int | None = None) -> int:
-    """壓縮時順便收掉舊圖：壓縮本來就整段前綴重算，這時收圖不會多斷一次快取。
-    從最新的往回留，留滿 keep 張為止（一則工具結果的圖不拆開；最新那則超過 keep 張也整則留）。
-    改 es（由呼叫端存），回收起幾張。"""
-    keep = IMG_KEEP_ON_COMPACT if keep is None else max(0, int(keep))
-    before = int(es.get("img_before") or 0)
-    carriers = []
-    for m in store.get_messages(session_id, after=before):
-        if m.get("role") == "tool":
-            n = sum(len(b.get("images") or []) for b in m["content"] if b.get("type") == "tool_result")
-            if n:
-                carriers.append((int(m["id"]), n))
-    kept, k = 0, len(carriers)
-    while k > 0 and (kept + carriers[k - 1][1] <= keep or (kept == 0 and keep > 0)):
-        kept += carriers[k - 1][1]
-        k -= 1
-    if k == 0:
+    """隨摘要一起提交圖片保留範圍。張數與實際傳輸容量取較小值。"""
+    limit = IMG_KEEP_ON_COMPACT if keep is None else max(0, int(keep))
+    before = int(es.get('img_before') or 0)
+    rows = visible_images(store.get_messages(session_id, after=before), es)
+    carriers = [(m['id'], _pictures(m)) for m in rows if _pictures(m)]
+    left = image_fit((img for _, imgs in reversed(carriers) for img in reversed(imgs)), limit)
+    moved = sum(len(imgs) for _, imgs in carriers) - left
+    if not moved:
         return 0
-    es["img_before"] = carriers[k - 1][0]
-    return sum(n for _, n in carriers[:k])
+    es.pop('img_partial', None)
+    for mid, imgs in reversed(carriers):
+        if left >= len(imgs):
+            left -= len(imgs)
+        elif left:
+            es['img_partial'] = {'id': mid, 'keep': left}
+            left = 0
+        else:
+            es['img_before'] = mid
+            break
+    return moved
 
 
 def _drop_missing_images(messages: list[dict]) -> list[dict]:
@@ -2675,45 +2762,11 @@ def _drop_hollow_replies(messages: list[dict]) -> list[dict]:
     return [m for m in messages if not hollow(m)]
 
 
-def trim_images(session_id: str, messages: list[dict], force: bool = False) -> tuple[list[dict], int]:
-    """依「收起線」拿掉舊工具圖。收起線存在 engine_state.img_before（訊息 id），只往後移，同一段前綴每次送出都一樣。
-    超過張數或大小上限時，從最舊的開始一次收 IMG_BATCH 則，直到放得下；
-    force（服務商回 413）時只留最新一則。回傳 (訊息, 這次新收起幾張)。"""
+def trim_images(session_id: str, messages: list[dict]) -> list[dict]:
+    """組裝請求只讀取已提交的保留範圍。"""
     messages = _drop_hollow_replies(_drop_missing_images(messages))
-    st = store.get_session(session_id) or {}
-    es = st.get("engine_state") or {}
-    before = int(es.get("img_before") or 0)
-    carriers = []   # (訊息 id, 張數, 位元組, 最長邊)，舊的在前
-    for m in messages:
-        if m.get("role") != "tool" or int(m.get("id") or 0) <= before:
-            continue
-        imgs = [i for b in m["content"] if b.get("type") == "tool_result" for i in (b.get("images") or [])]
-        if imgs:
-            carriers.append((int(m["id"]), len(imgs), sum(_img_b64_len(i) for i in imgs), max(_img_side(i) for i in imgs)))
-
-    def fits(rest):
-        lim = IMG_MAX if all(c[3] <= 2000 for c in rest) else IMG_MAX_STRICT
-        return sum(c[1] for c in rest) <= lim and sum(c[2] for c in rest) <= IMG_BUDGET
-
-    retire = 0
-    if carriers and force:
-        retire = max(1, len(carriers) - 1)
-    elif carriers and not fits(carriers):
-        while retire < len(carriers):
-            retire = min(retire + IMG_BATCH, len(carriers))
-            if fits(carriers[retire:]):
-                break
-    moved = 0
-    if retire:
-        moved = sum(c[1] for c in carriers[:retire])
-        before = carriers[retire - 1][0]
-        es["img_before"] = before
-        mark_rewrite(es, max((int(m.get("id") or 0) for m in messages), default=0))
-        store.update_session(session_id, engine_state=es)
-    if not before:
-        return messages, moved
-    return [_strip_tool_images(m) if m.get("role") == "tool" and int(m.get("id") or 0) <= before
-            and any(b.get("images") for b in m["content"]) else m for m in messages], moved
+    es = (store.get_session(session_id) or {}).get('engine_state') or {}
+    return visible_images(messages, es)
 
 
 __all__: list[Any] = ["run_turn", "TurnContext", "ToolContext", "new_call_id", "load_image_b64", "history"]

@@ -113,7 +113,7 @@ def summary_of(es: dict) -> dict:
 def _estimate_all(session_id: str, es: dict, upto: int = 0) -> int:
     """整段估計：系統提示詞快照＋工具＋實際會送出的訊息（摘要、附的原話、到 upto 為止的歷史；之後不送的思考不算）。"""
     from woof import store
-    from woof.agent.loop import active_tool_specs, history
+    from woof.agent.loop import active_tool_specs, history, visible_images, _snapshot
 
     hist = history(session_id)
     if upto:
@@ -128,10 +128,12 @@ def _estimate_all(session_id: str, es: dict, upto: int = 0) -> int:
     cut = int(es.get("think_cut") or 0)
     hist = [{**m, "content": [b for b in m.get("content") or [] if b.get("type") not in ("thinking", "redacted_thinking")]}
             if m.get("role") == "assistant" and int(m.get("id") or 0) <= cut else m for m in hist]
-    n += estimate_messages(apply_prune(hist, es))
+    n += estimate_messages(apply_prune(visible_images(hist, es), es))
     snap = store.get_prompt_snapshot(session_id)
     n += estimate_text(snap["text"]) if snap else 0
-    n += estimate_tools([t for t in active_tool_specs() if not getattr(store_tools().get(t["name"]), "bridge", False)])
+    frozen = _snapshot(session_id)
+    n += estimate_tools(json.loads(frozen[1]) if frozen else [t for t in active_tool_specs()
+                        if not getattr(store_tools().get(t['name']), 'bridge', False)])
     return n
 
 

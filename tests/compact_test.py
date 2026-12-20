@@ -251,6 +251,61 @@ class Flow(unittest.TestCase):
     def notices(self):
         return " / ".join(e.get("text") or "" for e in self.events if e.get("type") == "notice")
 
+    def test_工具圖達上限壓縮後保留最新八張(self):
+        for i in range(11):
+            store.add_message(self.sid,'assistant',[dict(type='tool_call',name='demo',id=str(i),args={})])
+            store.add_message(self.sid,'tool',[dict(type='tool_result',name='demo',id=str(i),output='畫面',images=[dict(index=i)])])
+        def count(rows):
+            return [i['index'] for m in rows for i in loop._pictures(m)]
+        with unittest.mock.patch.multiple(loop, IMG_MAX=10, _img_side=lambda b:1200, _img_b64_len=lambda b:200):
+            original = loop.trim_images(self.sid,loop.history(self.sid))
+            self.assertTrue(loop.image_overflow(original))
+            self.assertNotIn('img_before',store.get_session(self.sid)['engine_state'])
+            self.ctx.manual = False
+            self.ctx.force_compact = True
+            self.ctx.mid_turn = True
+            self.ctx.compact_reason = '工具圖片超過張數或容量上限'
+            self.assertTrue(self.run_with(['@@ 改 7\n- 已完成繪圖'],'mid_turn'))
+            self.assertEqual(len(self.calls),1)
+            self.assertEqual(count(self.calls[0]['messages']),list(range(10)))
+            kept = self.hooks['before_request'](loop.history(self.sid),self.ctx)
+            after = loop.trim_images(self.sid,kept)
+            self.assertEqual(count(after),list(range(3,11)))
+            self.assertEqual(after,loop.trim_images(self.sid,kept))
+            self.assertEqual(count(original),list(range(11)))
+            self.assertEqual(store.get_session(self.sid)['engine_state']['compress_count'],1)
+
+    def test_服務商回413先用文字摘要再保留最新圖(self):
+        for i in range(3):
+            store.add_message(self.sid,'assistant',[dict(type='tool_call',name='demo',id=str(i),args={})])
+            store.add_message(self.sid,'tool',[dict(type='tool_result',name='demo',id=str(i),output='畫面',images=[dict(index=i)])])
+        self.ctx.manual = False
+        self.ctx.force_compact = True
+        self.ctx.mid_turn = True
+        self.ctx.compact_reason = '請求太大（413）'
+        with unittest.mock.patch.multiple(loop, _img_side=lambda b:1200, _img_b64_len=lambda b:200):
+            self.assertTrue(self.run_with(['@@ 改 7\n- 畫面完成'],'mid_turn'))
+            self.assertFalse(loop._has_tool_images(self.calls[0]['messages']))
+            kept = self.hooks['before_request'](loop.history(self.sid),self.ctx)
+            self.assertEqual([i['index'] for m in loop.trim_images(self.sid,kept) for i in loop._pictures(m)],[2])
+
+    def test_圖片容量和同一批工具圖(self):
+        images = [dict(index=i) for i in range(22)]
+        row = store.add_message(self.sid,'tool',[dict(type='tool_result',output='圖',images=images)])
+        es = {}
+        with unittest.mock.patch.multiple(loop, _img_side=lambda b:2100, _img_b64_len=lambda b:100):
+            self.assertEqual(loop.image_fit(images),20)
+            self.assertEqual(loop.summary_images([row],True)[0]['content'][0].get('images'),None)
+            with unittest.mock.patch.object(loop,'IMG_BUDGET',500):
+                self.assertEqual(loop.image_fit(images),5)
+                self.assertTrue(loop.image_overflow([row]))
+                self.assertEqual(loop.retire_images_on_compact(self.sid,es,16),17)
+                self.assertEqual(loop._pictures(loop.visible_images([row],es)[0]),images[-5:])
+            self.assertEqual(loop.retire_images_on_compact(self.sid,es,16),0)
+            self.assertEqual(loop.retire_images_on_compact(self.sid,es,0),5)
+            self.assertEqual(loop._pictures(loop.visible_images([row],es)[0]),[])
+            self.assertEqual(len(loop._pictures(row)),22)
+
     def test_appended_to_last_request(self):
         self.run_with(["@@ 插 5\n3. 讀完 f0 到 f2\n@@ 改 7\n- 在讀 f3"])
         self.assertEqual(len(self.calls), 1)

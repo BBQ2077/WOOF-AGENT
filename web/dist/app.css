@@ -2102,3 +2102,12 @@ body.pane2 #paneA{padding:0}
 .mcp-tok code{font-family:var(--mono);font-size:12px}
 .mcpform select{min-width:0;max-width:100%}
 @media(max-width:720px){.mcp-service .frow{grid-template-columns:1fr;gap:7px}.mcp-service>summary small{display:none}.mcp-item .trow{grid-template-columns:30px minmax(0,1fr)}.mcp-item .d{grid-column:2}.mcp-manage summary{gap:6px}.mcp-manage .mcp-count{margin-left:0}.mcpform{grid-template-columns:72px minmax(0,1fr)}}
+
+.mcp-catalog{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;padding:14px 16px;background:var(--panel2);border-block:1px solid var(--line)}
+.mcp-catalog small{color:var(--dim);line-height:1.6;overflow-wrap:anywhere;white-space:normal}
+.mcp-groups,.mcp-pick{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+.mcp-groups:empty{display:none}
+.mcp-pick select{flex:1 1 210px;min-width:0;max-width:100%;padding:7px;background:var(--panel);border:1px solid var(--line2);color:inherit;border-radius:var(--r-sm)}
+.mcp-pick button:disabled{opacity:.55;cursor:default}
+.mcp-cardline{padding:0 14px 10px 52px;line-height:1.6;overflow-wrap:anywhere}
+.mcp-cardline small{display:block;color:var(--dim)}

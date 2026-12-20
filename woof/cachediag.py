@@ -74,7 +74,7 @@ def _state(sid: str) -> dict:
         from . import store
 
         es = (store.get_session(sid) or {}).get("engine_state") or {}
-        return {"compress": int(es.get("compress_count") or 0), "img_before": int(es.get("img_before") or 0),
+        return {"compress": int(es.get("compress_count") or 0), "img_before": int(es.get("img_before") or 0), "img_partial": es.get("img_partial"),
                 "prune": int((es.get("prune") or {}).get("through") or 0),
                 "summary": int((es.get("summary") or {}).get("through") or 0)}
     except Exception:
@@ -85,7 +85,7 @@ def _why_state(a: dict, b: dict) -> list[str]:
     out = []
     if a.get("compress") != b.get("compress") or a.get("summary") != b.get("summary"):
         out.append("壓縮")
-    if a.get("img_before") != b.get("img_before"):
+    if a.get("img_before") != b.get("img_before") or a.get("img_partial") != b.get("img_partial"):
         out.append("收起舊圖")
     if a.get("prune") != b.get("prune"):
         out.append("清舊工具輸出")

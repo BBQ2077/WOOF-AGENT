@@ -384,10 +384,8 @@ def register(woof):
         return "常規"  # 摘要固定用結構化版本；提示詞模式只屬於「提示詞與記憶」
 
     def _keep_images() -> int:
-        try:
-            return max(0, min(int(woof.settings.get("keep_images") if woof.settings.get("keep_images") not in (None, "") else 1), 50))
-        except (TypeError, ValueError):
-            return 1
+        from woof.agent.loop import IMG_KEEP_ON_COMPACT
+        return _int('keep_images', IMG_KEEP_ON_COMPACT, 0, 50)
 
     def _int(key: str, default: int, lo: int, hi: int) -> int:
         v = woof.settings.get(key)
@@ -480,6 +478,8 @@ def register(woof):
                 raise RuntimeError("這個對話還沒有可以送出的內容")
             system, msgs, specs, effort = r["system"], list(r["messages"]), r["specs"], r["effort"]
             note = "上一步的請求不在記憶體裡（WOOF 重開過或對話狀態變了），照現在的狀態重組；快取不一定還在"
+        rejected = getattr(ctx, 'force_compact', False) and getattr(ctx, 'compact_reason', '') == '請求太大（413）'
+        msgs = loop.summary_images(msgs, rejected)
         if use.get("id") != model.get("id"):
             effort = use.get("default_effort")
             note = f"「設定 → 輔助模型 → 壓縮」指定了 {use.get('label', use['id'])}，跟主對話不同模型，吃不到主對話的快取"
@@ -950,7 +950,11 @@ def register(woof):
         if not force and not redo and (not used or used / window < trigger):
             return
         through = int(summary.get("through") or 0)
-        pending = [m for m in msgs if m["id"] > through]
+        from woof.agent.loop import visible_images, _pictures, image_overflow
+        pending = visible_images([m for m in msgs if m['id'] > through], es)
+        rejected = force and getattr(ctx, 'compact_reason', '') == '請求太大（413）'
+        pressure = rejected or image_overflow(pending)
+        keep_images = min(1, _keep_images()) if rejected else _keep_images()
         starts = [i for i, m in enumerate(pending)
                   if m["role"] == "user" and not (m.get("meta") or {}).get("internal")]
         req = starts[-1] if starts else None
@@ -977,6 +981,26 @@ def register(woof):
         last_step = max((i for i, m in enumerate(pending) if m["role"] != "tool"), default=None)
         if last_step is not None:
             cut = min(cut, last_step)
+        if pressure and not cut and last_step:
+            cut = last_step
+        # 優先讓最近的圖片與對應工具對話一起留在尾段，上限仍按模型視窗計算。
+        if cut and keep_images and window and any(_pictures(m) for m in pending[:cut]):
+            count = sum(len(_pictures(m)) for m in pending[cut:])
+            cost = sum(est(m) for m in pending[cut:])
+            candidate = cut
+            while count < keep_images and candidate > 1:
+                candidate -= 1
+                found = len(_pictures(pending[candidate]))
+                cost += est(pending[candidate])
+                while candidate > 0 and pending[candidate]['role'] == 'tool':
+                    candidate -= 1
+                    cost += est(pending[candidate])
+                    found += len(_pictures(pending[candidate]))
+                if candidate <= 0 or cost > window * TAIL_WIN / k:
+                    break
+                if found:
+                    count += found
+                    cut = candidate
         if fb:
             # 重寫至少要涵蓋程式整理那份涵蓋到的地方
             cut = max(cut, sum(1 for m in pending if m["id"] <= int(fb.get("through") or 0)))
@@ -995,7 +1019,7 @@ def register(woof):
         # 只在本來就要壓縮時做，平常不動，快取照舊。
         # Claude 不做：它的每段思考都綁著前面的內容，改了較早的工具輸出，後面所有思考就失效（照收費、模型讀到過期的推理）
         # Astra 直接沿用本回合請求寫摘要，保留清單及歷史到摘要完成，換摘要時才重建一次。
-        if not force and not redo and not manual and not _astra(model) and model.get("provider") != "anthropic":
+        if not pressure and not force and not redo and not manual and not _astra(model) and model.get("provider") != "anthropic":
             done_through = int((es.get("prune") or {}).get("through") or 0)
             saved, last_id, n_res = 0, 0, 0
             for m in older:
@@ -1016,7 +1040,7 @@ def register(woof):
 
                 mark_rewrite(cur, pending[-1]["id"])
 
-                retire_images_on_compact(ctx.session_id, cur, _keep_images())   # 前綴反正重算，舊圖一起收
+                retire_images_on_compact(ctx.session_id, cur, keep_images)   # 前綴反正重算，舊圖一起收
                 s2 = store.update_session(ctx.session_id, engine_state=cur)
                 await ctx.emit({"type": "session_updated", "session": s2})
                 await ctx.emit({"type": "notice", "session_id": ctx.session_id,
@@ -1127,7 +1151,7 @@ def register(woof):
         cur["tok_k"] = round(k, 3)
         from woof.agent.loop import mark_rewrite, retire_images_on_compact
 
-        retire_images_on_compact(ctx.session_id, cur, _keep_images())   # 前綴反正重算，舊圖一起收，只留最新幾張
+        retire_images_on_compact(ctx.session_id, cur, keep_images)   # 前綴反正重算，舊圖一起收，只留最新幾張
         mark_rewrite(cur, pending[-1]["id"])   # 原樣保留的那幾則，前面已經換成摘要：它們的思考（Claude）之後不送
         s2 = store.update_session(ctx.session_id, engine_state=cur)
         # 對話畫面據此在被摘要的訊息後面畫一條分隔線（可展開看摘要）

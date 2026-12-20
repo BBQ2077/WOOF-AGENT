@@ -36,6 +36,66 @@ class RegistryCase(unittest.IsolatedAsyncioTestCase):
 
 
 class MCP(RegistryCase):
+    async def test_手動選模型分批整理與更新(self):
+        from woof import mcp_catalog as cat
+        t = ctx()
+        model = {'provider':'demo','id':'第三方DS'}
+        REG.config['models'] = [model]
+        tools = [NS(name=f'node_{i:03}', description='node action', input_schema={'properties':{'angle':{}}}) for i in range(300)]
+        client = NS(list_tools=AsyncMock(side_effect=lambda **kw: NS(tools=tools, next_cursor=None)))
+        batches = []
+        async def answer(m, system, messages, **kw):
+            self.assertIs(m, model)
+            self.assertEqual(len(messages),1)
+            self.assertNotIn('fake.exe',str(messages))
+            self.assertNotIn('tools',kw)
+            batch = json.loads(messages[0]['content'][0]['text'])['tools']
+            batches.append(len(batch))
+            return json.dumps([dict(id=x['id'], group='材質',summary='調整粗糙度',keywords='玻璃 glass') for x in batch])
+        with patch.object(mcp._Conn, '_open', AsyncMock(return_value=client)), patch.object(loop, 'complete', answer), \
+             patch.dict(REG.providers, {'demo':object()}), patch.dict(REG.actions, {}):
+            tool_search.register(api('tool_search'))
+            first = await REG.events.pipe('tool_specs', REG.tool_specs(), t)
+            mcp.register(api('mcp_client', servers='Blender | fake.exe'))
+            key = 'Blender'
+            action = REG.actions['mcp_client','organize']
+            body = dict(server=key,model=model['id'])
+            try:
+                await REG.events.emit('prepare_turn', t)
+                self.assertEqual(batches,[])
+                self.assertIn('error',await action(dict(body,model='未知')))
+                self.assertEqual(batches,[])
+                self.assertEqual(await action(body),{'count':300})
+                self.assertEqual(sum(batches),300)
+                self.assertLessEqual(max(batches),24)
+                self.assertEqual(first,await REG.events.pipe('tool_specs',REG.tool_specs(),t))
+                old = cat.read(key)
+                self.assertEqual(len(old['items']),300)
+                t.tool_off.add('mcp_Blender_node_000')
+                args = {'queries':['@servers','@Blender','@Blender/材質 #2','玻璃']}
+                out = json.loads((await REG.tools['tool_search'].handler(args,NS(turn=t)))['output'])
+                self.assertEqual(out['results'][0]['servers'],{'Blender':299})
+                self.assertEqual(out['results'][1]['groups'],{'材質':299})
+                self.assertEqual(out['results'][2]['matches'][0],'mcp_Blender_node_006')
+                self.assertEqual(len(out['results'][3]['matches']),5)
+                told = {}
+                self.assertIn('材質(300)',cat.notice(REG,t.session,REG.tools,told))
+                self.assertFalse(cat.notice(REG,t.session,REG.tools,told))
+                with patch.object(loop,'_snapshot',return_value=('x','[{"name":"tool_call"}]')):
+                    out = await REG.tools['tool_call'].handler({'calls':[dict(name='tool_search',arguments=args)]},NS(turn=t,call_id='x'))
+                    self.assertIn('材質',out['output'])
+                tools[1].description = 'changed'
+                await REG.events.emit('prepare_turn', t)
+                self.assertEqual(sum(batches),300)
+                with patch.object(loop,'complete',AsyncMock(return_value='[]')):
+                    self.assertIn('error',await action(body))
+                self.assertEqual(old,cat.read(key))
+                self.assertFalse(REG.tools['mcp_Blender_node_001'].mcp_card)
+                self.assertTrue((await REG.events.collect('mcp_status'))[0][0]['catalog']['changed'])
+            finally:
+                await REG.events.emit('plugin_unload','mcp_client')
+                await asyncio.sleep(.02)
+
     async def test_本機子程序連線與釋放(self):
         spec = mcp._parse(f'本機 | "{sys.executable}" -I -B "{Path("tests/fake_mcp.py").resolve()}"')[0]
         c = mcp._Conn(spec, 12)

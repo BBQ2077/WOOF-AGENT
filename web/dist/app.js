@@ -4079,6 +4079,18 @@ function renderScopePill() {
 const GPT_IMAGE_TOOL = 'image_generate_gpt';
 const toolSwitchLabel = (name) => name === GPT_IMAGE_TOOL ? 'image_generate2-GPT' : name;
 // 同一份工具目錄用在設定、外部 MCP 和上下文；分組只改顯示。
+function mcpCatalogPanel(s) {
+  if (!s || !s.enabled) return '';
+  const c = s.catalog || {};
+  const opts = visibleModels().filter(m => m.provider !== 'claude_cli' && !m.hidden && m.available !== false)
+    .map(m => `<option value="${esc(m.id)}">${esc(m.vendor_label || m.vendor || '')} · ${esc(m.label || m.id)}</option>`).join('');
+  const state = c.at ? `${c.changed ? '工具已變更，請重新整理' : '上次整理'} · ${esc(c.model)} · ${new Date(c.at*1000).toLocaleString()} · ${c.count} 個工具` : '尚未整理';
+  const groups = Object.entries(c.groups || {}).map(([g,n]) => `<span class="tag">${esc(g)} ${esc(n)}</span>`).join('');
+  return `<div class="mcp-catalog"><b>手動整理工具目錄</b><small>${state}</small>
+    <div class="mcp-groups">${groups}</div><div class="mcp-pick"><select aria-label="選擇整理模型" ${c.busy?'disabled':''}><option value="">選擇整理模型</option>${opts}</select>
+    <button class="btn sm" data-catalog="${esc(s.name)}" disabled>${c.busy?'整理中…':c.at?'重新整理目錄':'開始整理'}</button></div>
+    <small>按下才會讀取這個服務的工具，分批把名稱、說明與參數名稱交給所選模型。只在本機儲存目錄，更新後也由你手動整理。</small></div>`;
+}
 function mcpDirectory(tools, row, servers) {
   const groups = new Map((servers || []).map(s => [s.name, { server:s, items:[] }]));
   for (const t of tools) {
@@ -4096,8 +4108,12 @@ function mcpDirectory(tools, row, servers) {
       + `<small class="mcp-count">${items.length ? `${items.filter(t => t.enabled).length} / ${items.length} 已啟用` : ''}</small>`
       + (s ? `<span class="tag${s.enabled && s.connected ? ' t-ok' : s.enabled && s.error ? ' t-ex' : ''}">${esc(status)}</span>` : '') + '</summary>';
     const controls = s ? `<div class="mcp-actions"><button class="sw sm${s.enabled ? ' on' : ''}" role="switch" aria-checked="${!!s.enabled}" aria-label="啟用 ${esc(key)}" data-mcp="${esc(key)}"></button><button class="btn sm" data-mcp-rm="${esc(key)}">移除</button></div>` : '';
-    const body = items.map(t => `<div class="mcp-item">${row(t)}</div>`).join('');
-    return `<div class="mcp-group" data-source="${esc(key)}"><details>${summary}${body || '<div class="mcp-hint">連線後會在這裡列出工具。</div>'}</details>${controls}</div>`;
+    const body = items.map(t => {
+      const card = s?.catalog?.cards?.[t.name];
+      const info = card ? `<div class="mcp-cardline"><b>${esc(card.group)}</b> · ${esc(card.summary)}<small>${esc(card.keywords)}</small></div>` : '';
+      return `<div class="mcp-item">${row(t)}${info}</div>`;
+    }).join('');
+    return `<div class="mcp-group" data-source="${esc(key)}"><details>${summary}${mcpCatalogPanel(s)}${body || '<div class="mcp-hint">連線後會在這裡列出工具。</div>'}</details>${controls}</div>`;
   });
   return `<div class="mcp-dir${servers ? ' mcp-manage' : ''}"><div class="mcp-find"><input type="search" aria-label="搜尋 MCP 伺服器或工具" placeholder="搜尋伺服器、工具或功能"><small>${parts.length} 個伺服器</small></div>${parts.join('')}<div class="mcp-hint" hidden>找不到相符的伺服器或工具</div></div>`;
 }
@@ -7000,7 +7016,7 @@ async function renderCompressSec(box) {
     <div class="card cmp">
       ${vp ? row('c-imgtok', '每張圖最多幾 token', '你貼的圖、工具附的圖、截圖都先縮到這個量以內再送（200 到 4784）。Claude 每 28×28 像素算 1 個 token：1500 約等於 16:9 的 1416×797、正方形 1062×1062。改了以後新的圖照新設定；工具附過的圖維持當時大小，你貼過的圖下一次送出起改用新大小（快取重算一次）。', vnum('max_tokens', 200, 4784, 'token', 'wide'))
       + row('c-imgpx', '圖最長邊', '另一個上限：最長邊不超過幾像素（256 到 2576）。', vnum('max_px', 256, 2576, 'px', 'wide')) : ''}
-      ${row('c-imgkeep', '壓縮後保留幾張工具圖', '壓縮後工具附的圖保留最近幾張（0 到 50），更早的不再送給模型（檔案都還在，要看可以再開）。', num('keep_images', 0, 50, '張'))}
+      ${row('c-imgkeep', '壓縮後保留幾張工具圖', '工具圖超過張數或容量時一起壓縮。預設保留最新 8 張，可設 0 到 50 張，依圖片大小與可用空間調整。', num('keep_images', 0, 50, '張'))}
       <div class="cmp-foot" data-f="cSave"><span class="btn primary" data-cmpsave>儲存壓縮設定</span><span class="btn" data-cmpnow${S.sid ? '' : ' style="opacity:.5"'}>立即壓縮目前對話</span></div>
     </div>`;
   // 數值夾在欄位的範圍內；空白＝預設值
@@ -8164,7 +8180,29 @@ async function loadMcp() {
       || '<div class="list"><div class="blank sm">還沒有外部伺服器<small>在下方加入服務，下一次對話會自動連線。</small></div></div>';
     restore();
   } catch (e) { box.innerHTML = `<div class="blank">${esc(e.message)}</div>`; return; }
+  box.onchange = e => {
+    if (e.target.matches('.mcp-pick select')) e.target.parentElement.querySelector('button').disabled = !e.target.value;
+  };
   box.onclick = async e => {
+    const run = e.target.closest('[data-catalog]');
+    if (run && !run.disabled) {
+      const picker = run.parentElement.querySelector('select');
+      if (!picker.value) return;
+      const label = run.textContent;
+      run.disabled = picker.disabled = true;
+      run.textContent = '整理中…';
+      try {
+        const r = await api('POST','/api/plugins/mcp_client/act/organize',{server:run.dataset.catalog, model:picker.value},false);
+        if (r.error) throw new Error(r.error);
+        notify('ok', '工具目錄已儲存', `${run.dataset.catalog} · ${r.count} 個工具`);
+        await loadMcp();
+      } catch (err) {
+        notify('error','整理未完成',err.message);
+        run.disabled = picker.disabled = false;
+        run.textContent = label;
+      }
+      return;
+    }
     const b = e.target.closest('[data-mcp-rm],[data-mcp],[data-tsw]');
     if (!b || b.disabled) return;
     if (b.dataset.mcpRm) return removeMcpServer(b.dataset.mcpRm);

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 
+from woof import mcp_catalog
 from woof.tokens import estimate_text, estimate_tools
 
 BRIDGE = ("tool_search", "tool_describe", "tool_call")
@@ -30,6 +31,8 @@ def _source(tool) -> str:
     if tool is None:
         return "其他"
     if tool.plugin == "mcp_client":
+        if getattr(tool, 'mcp_server', None):
+            return 'MCP ' + tool.mcp_server
         m = re.match(r"mcp_([^_]+)_", tool.name)
         return f"MCP {m.group(1)}" if m else "MCP"
     return tool.plugin
@@ -83,7 +86,7 @@ def register(woof):
         listing = _listing(deferred)
         return [
             {"name": "tool_search",
-             "description": ("搜尋 MCP 與延遲載入的工具，可用服務名、工具名或功能關鍵字。用 tool_describe 取得參數，再用 tool_call 執行。"
+             "description": ("搜尋 MCP 與延遲載入工具。@servers 列服務、@服務名 看分類、@服務名/分類 列工具；也可用功能或名稱搜尋。翻頁在查詢末尾加 #2、#3。用 tool_describe 取得參數，再用 tool_call 執行。"
                              + ("\n內建工具：\n" + listing if listing else "")),
              "schema": {"type": "object", "properties": {
                  "queries": {"type": "array", "items": {"type": "string"}, "description": "一個或多個查詢，每個是一種能力的關鍵字"},
@@ -102,13 +105,6 @@ def register(woof):
                  "required": ["calls"]}},
         ]
 
-    def _light_bridge() -> list[dict]:
-        """沒有延遲的工具時也留 tool_call（約 90 token，走快取）：對話中途打開的工具不用換工具清單
-        （換了整段快取重算），完整參數說明寫在設定變更裡，透過它就能用，壓縮時才正式放進清單。"""
-        c = _bridge_specs([])[2]
-        return [{**c, "description": "執行還不在工具清單裡的工具（對話中途打開的，設定變更裡附了參數說明）。"
-                                    "calls 每一筆是 {name, arguments}；互不相關的呼叫可以一次放多筆（最多 10 筆）。"}]
-
     def tool_specs(specs, ctx):
         mode = str(woof.settings.get("mode") or "自動")
         plain = [t for t in specs if t["name"] not in BRIDGE]
@@ -119,8 +115,6 @@ def register(woof):
         builtin = [t for t in deferred if t["name"] not in mcp]
         if mode == "自動" and estimate_tools(builtin) < float(woof.settings.get("threshold") or 1500):
             builtin = []
-        if not (mcp or builtin or getattr(ctx, "mcp_configured", False)):
-            return plain + _light_bridge()
         hidden = mcp | {t["name"] for t in builtin}
         return [t for t in plain if t["name"] not in hidden] + _bridge_specs(builtin)
 
@@ -131,7 +125,10 @@ def register(woof):
         # 「先用 tool_call、壓縮時正式加入」的工具：不在清單裡，但這裡找得到、叫得到
         add = set(getattr(ctx, "tool_add", None) or ()) - ex
         allowed += [t for t in loop.REG.tool_specs() if t["name"] in add and t["name"] not in {a["name"] for a in allowed}]
-        return {t["name"]: t for t in allowed if t["name"] not in BRIDGE}
+        session = getattr(ctx, 'session', {}) or {}
+        hide_mcp = session.get('parent') or 'mcp_client' in ((session.get('engine_state') or {}).get('plugins_off') or [])
+        return {t['name']: t for t in allowed if t['name'] not in BRIDGE
+                and not (hide_mcp and loop.REG.tools[t['name']].plugin == 'mcp_client')}
 
     async def h_search(args, tctx):
         pool = _pool(tctx.turn)
@@ -139,24 +136,46 @@ def register(woof):
         if isinstance(qs, str):
             qs = [qs]
         limit = max(1, min(int(args.get("limit") or 5), 25))
+        services = mcp_catalog.directory(loop.REG, pool)
         results, tools = [], {}
         for q in qs[:10]:
-            terms = _terms(str(q))
+            query, _, page = str(q).strip().rpartition(' #')
+            page_no = max(1, int(page)) if query and page.isdecimal() and len(page) < 7 else 1
+            query = query if query and page.isdecimal() else str(q).strip()
+            start = (page_no - 1) * limit
+            key, _, group = query[1:].partition('/') if query.startswith('@') else ('', '', '')
+            if query == '@servers' or (key in services and not group):
+                rows = ({k: sum(v.values()) for k, v in sorted(services.items())} if query == '@servers'
+                        else dict(services[key].most_common()))
+                results.append({'query': q, 'total': len(rows), 'page': page_no,
+                                'servers' if query == '@servers' else 'groups': dict(list(rows.items())[start:start+limit])})
+                continue
+            terms = _terms(query)
             scored = []
             for n, t in pool.items():
-                hay = (n.replace("_", " ") + " " + (t["description"] or "")).lower()
-                s = sum((3 if term in n.lower() else 0) + (1 if term in hay else 0) for term in terms)
-                if s:
-                    scored.append((s, n))
+                obj = loop.REG.tools[n]
+                card = getattr(obj, 'mcp_card', {})
+                if key:
+                    if key != getattr(obj, 'mcp_server', '') or (group not in ('*', card.get('group', '未分類'))):
+                        continue
+                    score = 1
+                else:
+                    hay = (n.replace('_', ' ') + ' ' + (t['description'] or '') + ' ' +
+                           ' '.join((t.get('schema') or {}).get('properties') or {}) + ' ' +
+                           ' '.join(card.get(k, '') for k in ('summary', 'keywords', 'group'))).lower()
+                    score = sum((3 if term in n.lower() else 0) + (1 if term in hay else 0) for term in terms)
+                if score:
+                    scored.append((score, n))
             scored.sort(key=lambda x: (-x[0], x[1]))
-            hits = [n for _, n in scored[:limit]]
-            row = {"query": q, "matches": hits}
-            if not hits:
-                row["available_sources"] = sorted({_source(loop.REG.tools.get(n)) for n in pool})
+            hits = [n for _, n in scored[start:start + limit]]
+            row = {'query': q, 'matches': hits, 'total': len(scored), 'page': page_no}
+            if not scored:
+                row['available_sources'] = sorted({_source(loop.REG.tools.get(n)) for n in pool})[:15]
             results.append(row)
             for n in hits:
-                req = (pool[n].get("schema") or {}).get("required") or []
-                tools[n] = {"description": _first_sentence(pool[n]["description"], 160), "required": req}
+                req = (pool[n].get('schema') or {}).get('required') or []
+                card = getattr(loop.REG.tools[n], 'mcp_card', {})
+                tools[n] = {'description': card.get('summary') or _first_sentence(pool[n]['description'], 160), 'required': req[:16]}
         return {"output": json.dumps({"results": results, "tools": tools}, ensure_ascii=False, indent=1)}
 
     async def h_describe(args, tctx):
@@ -187,7 +206,13 @@ def register(woof):
             if name in BRIDGE:
                 outs.extend(await loop.run_tool_batch(batch, ctx))
                 batch.clear()
-                outs.append({"type": "tool_result", "name": name, "output": "不能用 tool_call 呼叫橋接工具", "is_error": True})
+                pair = loop._snapshot(ctx.session_id)
+                if name != 'tool_call' and pair and name not in {t['name'] for t in json.loads(pair[1])}:
+                    handler = h_search if name == 'tool_search' else h_describe
+                    result = await handler(c.get('arguments') or {}, tctx)
+                    outs.append(dict(result, name=name, is_error=False))
+                else:
+                    outs.append({"type": "tool_result", "name": name, "output": "不能用 tool_call 呼叫橋接工具", "is_error": True})
                 continue
             batch.append({"id": f"{tctx.call_id}-{i + 1}", "name": name, "args": (c or {}).get("arguments") or {}})
         outs.extend(await loop.run_tool_batch(batch, ctx))

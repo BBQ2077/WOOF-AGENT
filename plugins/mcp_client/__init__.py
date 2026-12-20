@@ -172,6 +172,7 @@ class _Conn:
 
 
 def register(woof):
+    from woof import mcp_catalog as catalog
     conns = {}
     timeout = max(5., float(woof.settings.get('timeout') or 120))
     disabled = {s.strip() for s in str(woof.settings.get('disabled') or '').split(',')}
@@ -194,7 +195,46 @@ def register(woof):
             woof.add_tool(name, f'[MCP {key}] {tool.description or tool.name}',
                           tool.input_schema or {'type': 'object', 'properties': {}}, handler)
             woof._reg.tools[name].mcp_server = key
+        catalog.attach(woof._reg, key, fresh, catalog.read(key))
         published[key] = set(fresh)
+
+    async def organize(body):
+        from woof.agent import loop
+        key = str(body.get('server') or '')
+        spec = next((s for s in specs if s['name'] == key), None)
+        model = loop.find_model(str(body.get('model') or ''))
+        if not spec or key in disabled or unloaded:
+            return {'error': '請選擇已啟用的服務。'}
+        if (not model or model.get('provider') not in woof._reg.providers or model.get('enabled') is False
+                or model.get('kind') in ('image', 'video', 'audio')):
+            return {'error': '請選擇可用的文字模型。'}
+        if key in catalog.BUSY:
+            return {'error': '這個服務正在整理。'}
+        catalog.BUSY.add(key)
+        try:
+            conn = conns.setdefault(key, _Conn(spec, timeout))
+            opened = await conn.connect()
+            async with conn.lock:
+                if not opened:
+                    conn.tools = await asyncio.wait_for(_catalog(conn.client), timeout)
+                if unloaded or not conn.client:
+                    return {'error': '服務已中斷，請重新連線。'}
+                publish(key, conn)
+                tools = {_name(key, t.name): t for t in conn.tools}
+                client = conn.client
+
+            def valid():
+                return (not unloaded and conn.client is client and loop.find_model(model['id']) is model
+                        and all(getattr(woof._reg.tools.get(n), 'mcp_signature', '') == catalog.signature(t)
+                                for n, t in tools.items()))
+
+            record = await catalog.organize(key, tools, model, valid)
+            catalog.attach(woof._reg, key, tools, record)
+            return {'count': len(tools)}
+        except Exception as exc:
+            return {'error': f'未完成整理（{type(exc).__name__}），請確認連線和模型回覆格式，再手動重試。'}
+        finally:
+            catalog.BUSY.discard(key)
 
     async def prepare_turn(ctx):
         state = ctx.session.get('engine_state') or {}
@@ -235,10 +275,12 @@ def register(woof):
         for spec in specs:
             key = spec['name']
             conn = conns.get(key)
-            rows.append(dict(name=key, transport='HTTP' if 'url' in spec else 'stdio', enabled=key not in disabled, connected=bool(conn and conn.client),
+            current = {_name(key, t.name): t for t in conn.tools} if conn and conn.client else None
+            rows.append(dict(name=key, catalog=catalog.status(key, current), transport='HTTP' if 'url' in spec else 'stdio', enabled=key not in disabled, connected=bool(conn and conn.client),
                              error=conn.error if conn else None, tools=len(conn.tools) if conn and conn.client else 0))
         return rows
 
+    woof.add_action('organize', organize)
     woof.on('mcp_status', mcp_status, order=10)
     woof.on('prepare_turn', prepare_turn, order=40)
     woof.on('plugin_unload', on_unload, order=10)
