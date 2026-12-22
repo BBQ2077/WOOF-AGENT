@@ -413,7 +413,7 @@ async def get_session_prompt(sid: str):
         "web_order": web_order,
         "focus": (s.get("engine_state") or {}).get("focus_last"),
         "told": (s.get("engine_state") or {}).get("told"),
-        "gpt_image": codex_image.quota_info(sid),
+        "gpt_image": {**codex_image.quota_info(sid), "refs": codex_image.ref_limit(sid)},
     }
 
 
@@ -3014,6 +3014,26 @@ async def set_gpt_image_limit(sid: str, body: dict):
     store.update_session(sid, engine_state=st)
     from woof import codex_image
     return {"ok": True, **codex_image.quota_info(sid)}
+
+
+@app.post("/api/sessions/{sid}/gpt_image_refs")
+async def set_gpt_image_refs(sid: str, body: dict):
+    """這個對話每張 GPT 圖最多附幾張參考圖；limit 給 null＝回到預設，0＝不附。"""
+    from woof import codex_image
+
+    s = store.get_session(sid)
+    if not s:
+        raise HTTPException(404)
+    n = body.get("limit")
+    if n is not None and (type(n) is not int or not 0 <= n <= codex_image.MAX_REFS):
+        raise HTTPException(400, f"參考圖張數要是 0～{codex_image.MAX_REFS} 的整數")
+    st = dict(s.get("engine_state") or {})
+    if n is None:
+        st.pop("gpt_image_refs", None)
+    else:
+        st["gpt_image_refs"] = n
+    store.update_session(sid, engine_state=st)
+    return {"ok": True, "refs": codex_image.ref_limit(sid)}
 
 
 @app.post("/api/sessions/{sid}/goal")

@@ -207,6 +207,45 @@ class GPTImageGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x["type"] for x in self.events if x["type"].startswith("approval")], [])
         loop._auto_review.assert_not_awaited()
 
+    async def test_參考圖改走編輯端點且讀不到時不送出(self):
+        await self.switch(True)
+        Path(TMP.name, "角色.jpg").write_bytes(PIC.getvalue())    # 內容是 PNG，格式以內容為準
+        other = Path(TMP.name, "場景.webp")
+        Image.new("RGB", (8, 8), "#13c").save(other, format="WEBP")
+        result = await self.ask(images=["角色.jpg", str(other)])
+        self.assertFalse(result["is_error"], result)
+        [req] = self.calls
+        self.assertEqual(str(req.url), codex_image.EDIT_URL)
+        body = json.loads(req.content)
+        self.assertEqual(body["images"], [
+            {"image_url": "data:image/png;base64," + B64},
+            {"image_url": "data:image/webp;base64," + base64.b64encode(other.read_bytes()).decode()}])
+        self.assertEqual((body["prompt"], body["n"]), ("雨中的貓", 1))
+        used = codex_image.quota_info("test-chat")["used"]
+        Path(TMP.name, "壞.png").write_bytes(b"not an image")
+        for bad in (["沒有.png"], ["壞.png"], ["角色.jpg"] * 17):
+            result = await self.ask(images=bad)
+            self.assertTrue(result["is_error"])
+            self.assertIn("參考圖", result["output"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(codex_image.quota_info("test-chat")["used"], used)
+
+    async def test_參考圖上限可單對話調整且工具說明不變(self):
+        from fastapi import HTTPException
+        await self.switch(True)
+        Path(TMP.name, "參考.png").write_bytes(PIC.getvalue())
+        spec = (json.dumps(loop.active_tool_specs(include={N}), ensure_ascii=False), loop._tool_signature("m", self.state["engine_state"]))
+        for limit, count, ok in (("預設", 2, True), ("預設", 3, False), (3, 3, True), (0, 1, False), (0, 0, True), (None, 3, False)):
+            if limit != "預設":
+                await server.set_gpt_image_refs("test-chat", {"limit": limit})
+            sent = len(self.calls)
+            result = await self.ask(images=["參考.png"] * count)
+            self.assertEqual((not result["is_error"], len(self.calls) - sent), (ok, int(ok)), result)
+        self.assertEqual((json.dumps(loop.active_tool_specs(include={N}), ensure_ascii=False), loop._tool_signature("m", self.state["engine_state"])), spec)
+        for bad in (-1, 17, "3", True):
+            with self.assertRaises(HTTPException):
+                await server.set_gpt_image_refs("test-chat", {"limit": bad})
+
     async def test_permission_policy_matches_original_tool(self):
         for mode in perms.MODES:
             for extra in ({}, {"headless": True}):

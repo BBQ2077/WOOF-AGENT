@@ -434,6 +434,8 @@ def fork_session(sid: str, upto: int, title: str) -> dict | None:
         if mapped:
             s2 = {k: v for k, v in summ.items() if k not in ("inflight", "inflight_text")}
             s2["through"] = mapped
+            if s2.get("wrap"):
+                s2["wrap"] = [t.replace(sid, new["id"]) for t in s2["wrap"]]     # 查原文的提示指向新分支
             if isinstance(s2.get("kept"), list):
                 s2["kept"] = [idmap[x] for x in s2["kept"] if isinstance(x, int) and x in idmap]
             es["summary"] = s2

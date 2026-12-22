@@ -16,7 +16,7 @@ from woof.lazy import lazy_module
 anthropic = lazy_module("anthropic")
 
 from woof.agent.loop import load_image_b64, sdk_retries
-from woof import cachediag
+from woof import cachediag, refusal
 
 
 def _to_anthropic(messages: list[dict]) -> list[dict]:
@@ -170,7 +170,11 @@ class AnthropicProvider:
         total_in = (u.input_tokens or 0) + (u.cache_read_input_tokens or 0) + (u.cache_creation_input_tokens or 0)
         yield {"type": "usage", "input_tokens": total_in, "output_tokens": u.output_tokens,
                "cache_read": u.cache_read_input_tokens, "cache_write": u.cache_creation_input_tokens}
-        yield {"type": "message", "content": content, "meta": {"stop_reason": final.stop_reason}}
+        meta = {"stop_reason": final.stop_reason}
+        if final.stop_reason == "refusal":   # 被安全過濾器擋下：類別、說明都可能沒給
+            sd = getattr(final, "stop_details", None)
+            meta = refusal.meta(getattr(sd, "category", None), getattr(sd, "explanation", None))
+        yield {"type": "message", "content": content, "meta": meta}
 
 
 def register(woof):

@@ -23,10 +23,17 @@ KIND: contextvars.ContextVar[str] = contextvars.ContextVar("woof_cache_kind", de
 
 LOG = DATA / "logs" / "cache_diag.jsonl"
 _LAST: dict[str, dict] = {}      # 對話 → 上一次主回合請求的指紋
-_PENDING: dict[str, dict] = {}   # 對話 → 這次請求的比對結果，等用量回來一起寫
+_PENDING: dict[tuple, dict] = {}   # （對話, 種類）→ 這次請求的比對結果，等用量回來一起寫；背景壓縮和主對話會同時在送，分開記
 MISS_MIN_TOK = 8000              # 太短的請求不記（服務商有最低快取長度）
 _OBS_KEYS = ("response_id", "response_model", "service_tier", "prompt_cache_diagnostics",
              "input_transformations", "cache_write_reported")
+
+
+def _bare(x):
+    """拿掉快取斷點標記：它每步都往後移，不影響前綴比對"""
+    if isinstance(x, dict):
+        return {k: _bare(v) for k, v in x.items() if k != "cache_control"}
+    return [_bare(v) for v in x] if isinstance(x, list) else x
 
 
 def _h(x) -> str:
@@ -130,7 +137,7 @@ def _plain(v, depth: int = 0):
 def observe(**fields) -> None:
     """供應商收到最終回應時附上原始診斷欄位；不改變快取判定。"""
     sid = SESSION.get()
-    res = _PENDING.get(sid) if sid else None
+    res = _PENDING.get((sid, KIND.get())) if sid else None
     if res is None:
         return
     for k in _OBS_KEYS:
@@ -146,6 +153,7 @@ def record(model_id: str, system, tools, messages: list, params: dict | None = N
         return None
     try:
         kind = KIND.get()
+        messages = [_bare(m) for m in messages]
         fp = {"model": model_id, "params": _h(params or {}), "tools": _h(tools or []), "tool_names": _tool_names(tools),
               "system": _h(system), "msgs": [_h(m) for m in messages], "shapes": [_shape(m) for m in messages],
               "state": _state(sid), "at": time.time()}
@@ -177,7 +185,7 @@ def record(model_id: str, system, tools, messages: list, params: dict | None = N
                 i = len(cm)
             if i is None:
                 res["where"] = "ok"
-            elif i >= len(pm) - 1 and i < len(cm):
+            elif (i >= len(pm) - 1 and i < len(cm)) or (kind == "compact" and i >= len(cm) - 1):
                 # 只改到上一次請求的最後一則（例如便條拿掉、插話併進同一則）：快取找得到前一個斷點，影響很小
                 res["where"], res["idx"] = "tail", i
             else:
@@ -192,7 +200,7 @@ def record(model_id: str, system, tools, messages: list, params: dict | None = N
             res["gap_s"] = round(fp["at"] - prev["at"], 1)
         if kind == "turn":
             _LAST[sid] = fp
-        _PENDING[sid] = res
+        _PENDING[(sid, kind)] = res
         return res
     except Exception:
         return None
@@ -200,7 +208,7 @@ def record(model_id: str, system, tools, messages: list, params: dict | None = N
 
 def finish(sid: str, input_tokens, cache_read, cache_write=None) -> None:
     """收到用量後呼叫：前綴有變、低命中，或帶有官方診斷欄位時寫一筆紀錄。"""
-    res = _PENDING.pop(sid, None)
+    res = _PENDING.pop((sid, KIND.get()), None)
     if not res:
         return
     try:
@@ -230,4 +238,5 @@ def finish(sid: str, input_tokens, cache_read, cache_write=None) -> None:
 
 def forget(sid: str) -> None:
     _LAST.pop(sid, None)
-    _PENDING.pop(sid, None)
+    for k in [k for k in _PENDING if k[0] == sid]:
+        _PENDING.pop(k, None)

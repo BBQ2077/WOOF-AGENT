@@ -168,6 +168,22 @@ class Perms(unittest.TestCase):
                   "rm -rf src/build | tee log", "echo $(rm -rf build)", "rm -rf `pwd`/build; echo", "rm -rf /e/other/build; echo $?"):
             self.assertEqual(dec(c), "ask", c)
 
+    def test_寫好馬上執行的腳本照實際參數判斷(self):
+        """腳本裡的 $1 換成呼叫時的參數再看刪哪裡；算不出來或刪到外面照樣問（只判斷，不執行）"""
+        def dec(body, call):
+            c = "cd /d/proj/myapp && sed -i 's|a;|b;|' src/film.js\ncat > work/st.sh <<'E'\n" + body + "\nE\n" + call
+            return perms.decide("auto_ask", "terminal", {"command": c}, cwd="D:/proj/myapp")["decision"]
+        body = ('# 用法\nset -e; rm -rf "work/st_$1"; node src/render.mjs still "work/st_$1" "$3" | grep -v ANGLE || true\n'
+                "python.exe - \"$1\" \"$2\" <<'P'\nimport sys;from PIL import Image\nn,c=sys.argv[1],int(sys.argv[2])\nP")
+        for call in ("bash work/st.sh a 3 1.7,3.3,6.1", "bash work/st.sh a 3 1.7 2>&1 | tail -3", "bash work/st.sh a 3 1 && bash work/st.sh b 3 2"):
+            self.assertEqual(dec(body, call), "auto", call)
+        for b, call in ((body, "bash work/st.sh ../../x 3 1"), (body, "bash work/st.sh a/../../../x 3 1"), (body, "bash work/st.sh $X 3 1"),
+                        (body, "bash work/st.sh"), (body, "ls"), (body, "bash work/st.sh a 3 1; bash work/st.sh $X 3 1"),
+                        (body, "cd ..; bash work/st.sh a 3 1"), ('rm -rf "../$1"', "bash work/st.sh a"), ('rm -rf "$1"', "bash work/st.sh -x"),
+                        ('shift; rm -rf "work/$1"', "bash work/st.sh a ../../x"), ('rm -rf "work/$4"', "bash work/st.sh a 2>&1"),
+                        ('f() {\nrm -rf "work/$1"\n}\nf ../../x', "bash work/st.sh a"), ('rm -rf "work/$1"; git push --force', "bash work/st.sh a")):
+            self.assertEqual(dec(b, call), "ask", (b, call))
+
     def test_script_followed_through_cd(self):
         """腳本裡的刪除也算：cd 專案 && node 相對路徑、bash 風格 /c/、~、含空格的路徑都要找得到腳本（只判斷，不執行）"""
         proj = Path(tempfile.mkdtemp(prefix="woof_scr_")) / "my proj"
@@ -373,6 +389,22 @@ class FrozenTools(unittest.TestCase):
         after = self.specs()
         self.assertIn("tb", after)
         self.assertNotIn("ta", after)
+
+    def test_MCP目錄不算設定變更(self):
+        from unittest.mock import patch
+        from woof import mcp_catalog
+        self.specs()
+        with patch.dict(self.REG.tools, {"tool_search": self.REG.tools["ta"]}), \
+             patch.object(mcp_catalog, "notice", return_value="MCP 目錄（測試）"):
+            note, told = self.loop.settings_note(store.get_session(self.sid))
+            self.assertEqual(note, "【MCP 目錄・WOOF 自動附上】\nMCP 目錄（測試）")
+            self.assertNotIn("seq", told)
+            store.update_session(self.sid, perm="readonly")
+            note, told = self.loop.settings_note(store.get_session(self.sid))
+        head, tail = note.split("\n\n【MCP 目錄", 1)
+        self.assertIn("設定變更 #1", head)
+        self.assertNotIn("MCP 目錄", head)
+        self.assertEqual(told["seq"], 1)
 
     def test_沒有橋接工具也保留清單直到壓縮(self):
         del self.REG.tools["tool_call"]

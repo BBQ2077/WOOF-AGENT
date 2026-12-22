@@ -419,6 +419,30 @@ def _clear_outside(base: str, root: str) -> bool:
     return True
 
 
+_SH_HEREDOC = re.compile(r"""^[ \t]*cat[ \t]*>[ \t]*(?P<path>[\w./-]+\.sh)[ \t]*<<[ \t]*(?P<q>['"])(?P<end>[a-zA-Z_]\w*)(?P=q)[ \t]*\r?\n""", re.M)
+# 腳本裡換資料夾、改參數、定義函式時，$1 不一定是呼叫時給的值
+_SH_REBIND = re.compile(r"\b(?:cd|pushd|popd|shift|function|eval|source)\b|\bset\s+--(?=\s)|[\w-]\s*\(\s*\)\s*(?:[{(]|\r?\n)")
+
+
+def _fill_script_args(cmd: str) -> str:
+    """同一串指令寫好 .sh 又馬上執行：把腳本裡的 $1、$2 換成呼叫時寫明的參數，才看得出要刪哪裡。
+    參數不是單純的文字、腳本沒在這裡執行、或 $1 可能被改掉，就保留原文。"""
+    m = _SH_HEREDOC.search(cmd)
+    end = m and re.compile(r"^" + re.escape(m["end"]) + r"\r?$", re.M).search(cmd, m.end())
+    if not end:
+        return cmd
+    body, rest, path = cmd[m.end():end.start()], cmd[end.end():], re.escape(m["path"])
+    calls = re.findall(r"(?:^|&&|;)[ \t]*(?:bash|sh)[ \t]+" + path + r"((?:[ \t]+\w[\w.,-]*(?=[\s;&|]|$))*)(?=[ \t]*(?:\r?$|[;&|]|\d?>))", rest, re.M)
+    if not calls or len(calls) != len(re.findall(path, rest)) or any(".." in c for c in calls) \
+            or _CD_ARG.search(rest) or _SH_REBIND.search(body):
+        return cmd
+    filled = []
+    for c in calls:
+        args = c.split()
+        filled.append(re.sub(r"\$(?:([1-9])|\{([1-9])\})", lambda x: args[int(x[1] or x[2]) - 1] if int(x[1] or x[2]) <= len(args) else x[0], body))
+    return cmd[:m.end()] + "\n".join(filled) + cmd[end.start():]
+
+
 def _inside_only(cmd: str, cwd: str) -> bool:
     """這串指令要刪的每個目標，都確定在工作資料夾裡面（不含整個工作資料夾本身），
     或是外面路徑寫清楚又夠深的資料夾（_clear_outside）才回 True；看不出來就 False。"""
@@ -448,7 +472,7 @@ def _inside_only(cmd: str, cwd: str) -> bool:
     if root.startswith("?"):
         return False
     here = root
-    for seg in _SEG.split(cmd):
+    for seg in _SEG.split(_fill_script_args(cmd)):
         if not seg.strip():
             continue
         mcd = _CD_ARG.search(seg)

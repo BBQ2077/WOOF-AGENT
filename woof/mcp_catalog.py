@@ -195,7 +195,8 @@ def notice(reg, session, allowed, told, legacy=False):
                     services[key] = Counter(card['group'] for name, card in saved.items() if name not in excluded)
     if not services and not told.get('mcp'):
         return ''
-    stamp = fingerprint([services, pending, es.get('compress_count', 0), legacy]) if services else ''
+    # 只看有哪些服務：連線、重新整理、分類數量變動都不用再說一次；壓縮後舊的那則不在了，補一次。
+    stamp = fingerprint([sorted(services), es.get('compress_count', 0)]) if services else ''
     if told.get('mcp') == stamp:
         return ''
     told['mcp'] = stamp

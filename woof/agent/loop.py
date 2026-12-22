@@ -31,7 +31,7 @@ from ..config import DATA
 from ..loader import REG
 from ..prompts import get as _P
 from .. import redact as _redact
-from .. import cachediag
+from .. import cachediag, refusal
 
 log = logging.getLogger("woof.agent")
 
@@ -486,6 +486,7 @@ def settings_note(session: dict) -> tuple[str, dict]:
     # 還沒凍結的（新對話）這一則會照目前設定重組清單，不用另外說
     from woof import media
     has_call = frozen_has_call(session.get("id") or "")
+    catalog = ""
     search = REG.plugins.get('tool_search')
     if 'tool_search' in REG.tools and (has_call or (has_call is None and (not search or search.settings.get('mode') != '關閉'))):
         from woof import mcp_catalog
@@ -494,8 +495,8 @@ def settings_note(session: dict) -> tuple[str, dict]:
         off = set(es.get('tools_off') or []) | (disabled_tools() - set(es.get('tools_on') or []))
         available = (set(REG.tools) - off) | set(es.get('tools_add') or [])
         text = mcp_catalog.notice(REG, session, available, told, legacy)
-        if text:
-            lines.append(text)
+        if text:   # 只是目錄，不是設定變更：分開附，不編號、不蓋掉前面的設定
+            catalog = "【MCP 目錄・WOOF 自動附上】\n" + text
     gen = media.gen_labels()
     if has_call is not None and "gen" in told:
         for k, lab in gen.items():
@@ -523,12 +524,13 @@ def settings_note(session: dict) -> tuple[str, dict]:
     if add or told.get("tools_add"):
         told["tools_add"] = add
     if not lines:
-        return "", told
+        return catalog, told
     # 編號＋時間：之後再改，模型看得出哪一則比較新，不會被舊的那則綁住
     told["seq"] = int(told.get("seq") or 0) + 1
     told["at"] = time.time()
     when = datetime.now(TPE).strftime("%m/%d %H:%M")
-    return _P("settings_note", n=told["seq"], when=when, lines="\n".join("- " + x for x in lines)), told
+    note = _P("settings_note", n=told["seq"], when=when, lines="\n".join("- " + x for x in lines))
+    return "\n\n".join(x for x in (note, catalog) if x), told
 
 
 # ---------------------------------------------------------------- 模型與工具挑選
@@ -739,6 +741,9 @@ async def _complete(model_cfg: dict, system: str, messages: list[dict], tools, e
                            + (f"回應中途 {idle_s} 秒沒有動靜" if got else f"開始回應前 {first_s} 秒沒有動靜")) from None
     if final is None:
         raise RuntimeError("模型沒有回傳完整訊息")
+    blocked = refusal.of_meta(final.get("meta"))
+    if blocked:
+        raise refusal.RefusedError(blocked)
     if tools and any(b.get("type") == "tool_call" for b in final["content"]):
         raise ToolCallInstead("模型去呼叫工具，沒有直接寫摘要")
     return "".join(b.get("text", "") for b in final["content"] if b.get("type") == "text").strip()
@@ -1349,7 +1354,7 @@ _TRANSIENT_PAT = ("timed out", "timeout", "connection", "overloaded", "temporari
 
 def is_transient_error(e: Exception) -> bool:
     """暫時性錯誤：等一下重送可能就好。金鑰、格式、額度、內容政策這類重送也一樣的不算。"""
-    if is_too_large_error(e) or is_overflow_error(e):
+    if is_too_large_error(e) or is_overflow_error(e) or refusal.of_error(e):
         return False
     if isinstance(e, TimeoutError):
         return True
@@ -1521,6 +1526,15 @@ def _speed(t_req: float, t_first: float | None, out_tok, text_buf: dict, in_tok=
     return d
 
 
+async def _stop_refused(ctx: TurnContext, info: dict) -> None:
+    """被安全過濾器擋下：把封禁原因存成這一步的回覆，這一回合到此為止。"""
+    ctx.refused = refusal.reason(info)
+    text = _redact.redact(refusal.notice(info, ctx.model_cfg.get("label") or ctx.model_cfg["id"]))
+    m = store.add_message(ctx.session_id, "assistant", [{"type": "text", "text": text}],
+                          {"model": ctx.model_cfg["id"], "stop_reason": "refusal", "refusal": info})
+    await ctx.emit({"type": "message", "session_id": ctx.session_id, "message": m})
+
+
 async def run_model_loop(ctx: TurnContext) -> None:
     provider = REG.providers[ctx.model_cfg["provider"]]
     nudged = False  # 工具結果後模型給空內容，只請它文字總結一次
@@ -1529,6 +1543,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
     api_retry = 0        # 連線／伺服器暫時性錯誤：等一下重送同一步（每一步成功就歸零）
     retry_log: list[dict] = []   # 這一步重試過的原因，存進訊息 meta，訊息下方顯示「重試 N 次」
     ctx.fell_back = getattr(ctx, "fell_back", False)
+    ctx.refused = None   # 這次被安全過濾器擋下的原因；方案流程看到就整個停下
     ctx.cont_counts = getattr(ctx, "cont_counts", None) or {}
     if not ctx.session.get("parent"):
         # 一回合＝最近一則使用者訊息起算（方案模式每做一項 TODO 是一回合）；子代理每回合上限、改檔快照都靠它
@@ -1666,6 +1681,10 @@ async def run_model_loop(ctx: TurnContext) -> None:
                 name = ctx.model_cfg.get("label", ctx.model_cfg["id"])
                 if isinstance(e, TimeoutError) and tmo is not None and tmo.expired():
                     e = StallTimeout(f"回應中途 {idle_s} 秒沒有動靜" if got else f"開始回應前 {first_s} 秒沒有動靜")
+                blocked = refusal.of_error(e)
+                if blocked:   # 內容被擋：不重試、不壓縮、不換備用模型
+                    await _stop_refused(ctx, blocked)
+                    return
                 if is_too_large_error(e) and not text_buf['text'] and big_retry < 1:
                     big_retry += 1
                     await ctx.emit({'type': 'notice', 'session_id': ctx.session_id,
@@ -1734,6 +1753,10 @@ async def run_model_loop(ctx: TurnContext) -> None:
             raise RuntimeError("模型沒有回傳完整訊息")
         content = final["content"]
         fmeta = final.get("meta") or {}
+        blocked = refusal.of_meta(fmeta)
+        if blocked:   # 被擋下：半截文字和工具呼叫都不採用，不補問、不換模型
+            await _stop_refused(ctx, blocked)
+            return
         _unique_call_ids(ctx, content)
         calls = [b for b in content if b.get("type") == "tool_call"]
         has_text = any(b.get("type") == "text" and str(b.get("text", "")).strip() for b in content)

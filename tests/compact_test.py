@@ -24,15 +24,15 @@ C = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(C)
 
 PREV = "\n".join([
-    "## 使用者的目標與要求",
+    "## 使用者的要求",
     "- 做 A",
-    "## 已完成",
+    "## 回顧",
     "1. 改了 a.py",
     "2. 跑測試全過",
-    "## 壓縮當時進行中",
+    "## 各件事",
     "- 在改 b.py",
 ])
-GOOD = "## 已完成\n" + "1. 讀完 f0 到 f3，內容是資料。\n" * 20
+GOOD = "## 回顧\n" + "1. 讀完 f0 到 f3，內容是資料。\n" * 20
 FAKE = "<tool_call>\n[呼叫 terminal] cd C:/x && ls\n</tool_call>"
 
 
@@ -46,13 +46,13 @@ class Edits(unittest.TestCase):
     def test_replace_delete_insert(self):
         out = "@@ 插 5\n3. 改好 b.py\n@@ 改 7\n- 在寫 README\n@@ 刪 2\n@@ 完"
         self.assertEqual(edit(PREV, out), "\n".join([
-            "## 使用者的目標與要求", "## 已完成", "1. 改了 a.py", "2. 跑測試全過", "3. 改好 b.py",
-            "## 壓縮當時進行中", "- 在寫 README"]))
+            "## 使用者的要求", "## 回顧", "1. 改了 a.py", "2. 跑測試全過", "3. 改好 b.py",
+            "## 各件事", "- 在寫 README"]))
 
     def test_unchanged_prefix_and_chatter_ignored(self):
         self.assertEqual(edit(PREV, "@@ 不變"), PREV)
         out = edit(PREV, "好的，以下是修改：\n```\n@@ 插 0\n1| # 交接\n```\n以上。")
-        self.assertTrue(out.startswith("# 交接\n## 使用者的目標與要求"))   # 前面的說明、``` 、行號前綴都略過
+        self.assertTrue(out.startswith("# 交接\n## 使用者的要求"))   # 前面的說明、``` 、行號前綴都略過
         self.assertNotIn("以上", out)
         self.assertNotIn("好的", out)
         out = edit(PREV, "@@ 插 5\n3. 改好 b.py\n@@ 完\n以上是這次的修改。")
@@ -67,8 +67,8 @@ class Edits(unittest.TestCase):
         self.assertEqual(C._apply_edits(PREV, "@@ 插 5\n3. 改好 b.py\n- 在寫 c.py")[1], [])   # 條列結尾不算說明
 
     def test_insert_after_replaced_range(self):
-        out = edit(PREV, "@@ 改 6-7\n## 壓縮當時進行中\n- 沒有\n@@ 插 7\n## 當時還沒做完的\n- 發版\n@@ 完")
-        self.assertTrue(out.endswith("## 壓縮當時進行中\n- 沒有\n## 當時還沒做完的\n- 發版"))
+        out = edit(PREV, "@@ 改 6-7\n## 各件事\n- 沒有\n@@ 插 7\n## 當時還沒做完的\n- 發版\n@@ 完")
+        self.assertTrue(out.endswith("## 各件事\n- 沒有\n## 當時還沒做完的\n- 發版"))
 
     def test_new_section_appended_past_end(self):
         out = edit(PREV, "@@ 插 99\n## 重要的檔案、指令與數據\n- plugins/context/__init__.py\n- 測試 317 個\n@@ 完")
@@ -82,7 +82,7 @@ class Edits(unittest.TestCase):
             ("@@ 刪 2\n- 新的\n@@ 完", "當成改", PREV.replace("- 做 A", "- 新的")),
             ("@@ 改 2\n@@ 完", "先留著", PREV),
             ("@@ 改 2-3\n- 甲\n@@ 改 3\n- 乙\n@@ 完", "重疊",
-             PREV.replace("- 做 A\n## 已完成", "- 甲\n- 乙")),
+             PREV.replace("- 做 A\n## 回顧", "- 甲\n- 乙")),
             ("@@ 改 7-12\n- 在寫 c.py\n@@ 完", "超出", PREV.replace("- 在改 b.py", "- 在寫 c.py")),
         ]
         for out, hint, want in cases:
@@ -112,7 +112,7 @@ class Edits(unittest.TestCase):
     def test_full_summary_instead_of_edits_accepted(self):
         full = PREV.replace("- 在改 b.py", "- 在寫 README") + "\n## 當時還沒做完的\n- 發版"
         self.assertEqual(edit(PREV, full), full)                       # 直接寫了整份（段落齊、長度夠）：照用
-        self.assertIsNone(C._apply_edits(PREV, "## 已完成\n- 只有新的")[0])   # 只寫新的那一點：不採用（會丟掉舊的）
+        self.assertIsNone(C._apply_edits(PREV, "## 回顧\n- 只有新的")[0])   # 只寫新的那一點：不採用（會丟掉舊的）
 
 
 class Quotes(unittest.TestCase):
@@ -309,7 +309,7 @@ class Flow(unittest.TestCase):
             self.ctx.compact_reason = '工具圖片超過張數或容量上限'
             self.assertTrue(self.run_with(['@@ 改 7\n- 已完成繪圖'],'mid_turn'))
             self.assertEqual(len(self.calls),1)
-            self.assertEqual(count(self.calls[0]['messages']),list(range(10)))
+            self.assertEqual(count(self.calls[0]['messages']),list(range(5)))   # 後面幾張還沒送過、會原樣保留，不附
             kept = self.hooks['before_request'](loop.history(self.sid),self.ctx)
             after = loop.trim_images(self.sid,kept)
             self.assertEqual(count(after),list(range(5,11)))
@@ -357,7 +357,7 @@ class Flow(unittest.TestCase):
         self.assertEqual(c["effort"], "high")
         self.assertEqual(c["messages"][:-1], self.sent)                # 歷史原封不動，前面整段吃快取
         self.assertEqual(c["messages"][-1]["meta"], {"internal": "compact_ask"})
-        self.assertIn("1| ## 使用者的目標與要求", c["ask"])            # 舊摘要附行號
+        self.assertIn("1| ## 使用者的要求", c["ask"])            # 舊摘要附行號
         self.assertIn("@@ 插 n", c["ask"])
         self.assertIn("7＝接在最後面", c["ask"])
         s = self.summ()
@@ -378,7 +378,7 @@ class Flow(unittest.TestCase):
         self.run_with(["@@ 刪 2\n@@ 插 5\n3. 讀完 f0 到 f2\n4. 查到 X 可以用\n@@ 改 7\n- 在讀 f3\n@@ 完"])
         c = self.calls[0]
         self.assertEqual(c["messages"][:-1], self.sent)                  # 接在原本的請求後面，前面吃快取
-        self.assertIn("1| ## 使用者的目標與要求", c["ask"])              # 舊摘要附行號，只寫要改的行
+        self.assertIn("1| ## 使用者的要求", c["ask"])              # 舊摘要附行號，只寫要改的行
         self.assertIn("逐段檢查整份", c["ask"])
         text = self.summ()["text"]
         self.assertNotIn("- 做 A", text)
@@ -390,25 +390,130 @@ class Flow(unittest.TestCase):
         self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
         self.assertNotIn("逐段檢查整份", self.calls[0]["ask"])
 
-    def test_rules_keep_state_not_history(self):
+    def test_rules_by_matter_without_quota(self):
         from woof import prompts
         for mode in ("lean", "normal"):
             r = prompts.get_in("compact", mode, recap=1000)
-            self.assertIn("寫的是現在的狀態", r)
+            at = [r.index(f"## {t}") for t in (C.TASK, C.RECAP, C.WANTS, C.WORK, C.SHARED)]
+            self.assertEqual(at, sorted(at))
+            self.assertIn("少了這行", r)
+            self.assertIn("各段不設字數", r)
             self.assertIn("系統提示裡已經有的", r)
-            self.assertIn("只寫正確的", r)
-            self.assertIn("## 回顧", r)
-            self.assertIn("上限 1000 字", r)
             e = prompts.get_in("compact_edit", mode, n=1, cap=1, last=1)
-            self.assertIn("刪掉", e)
-            self.assertIn("做完的事不要刪", e)                            # 做完的縮進回顧，不刪
+            self.assertIn("沒有新東西的段落不要碰", e)
+        with unittest.mock.patch.object(prompts, "overrides", lambda: {"compact": "自訂 {recap}", "compact_edit": "{n} {cap} {last}"}):
+            self.assertEqual(prompts.get_in("compact", "lean", recap=1000), "自訂 1000")   # 使用者以前自訂的照樣能用
+            self.assertEqual(prompts.get_in("compact_edit", "lean", n=1, cap=2, last=3), "1 2 3")
 
-    def test_recap_length_told(self):
-        self.prev_text = "## 回顧\n- 修字型 → 完成\n- 發 v0.4.25 → 完成\n## 已完成\n1. 改了 a.py"
-        self.assertEqual(C._section_len(self.prev_text, "回顧"), len("- 修字型 → 完成") + len("- 發 v0.4.25 → 完成"))
-        self.assertEqual(C._section_len("## 已完成\n1. x", "回顧"), 0)
+    def test_due_only_when_over(self):
+        recap = "## 回顧\n" + "\n".join(f"- 第 {i} 件" for i in range(10))
+        old = "### 舊事（完成）\n" + "- 很久沒動的細節\n" * 40
+        text = f"## 現在的任務\n做 A\n{recap}\n## 各件事\n{old}### 新事（進行中）\n- 剛開始"
+        self.assertEqual(C._due(text, {}, 5, 10 ** 6, 10), [])                # 都沒到：完全不提長度
+        due = C._due(text, {"舊事": 2, "新事": 5}, 5, 10 ** 6, 8)
+        self.assertEqual(len(due), 2)
+        self.assertIn("第 4-8 行", due[0])                                     # 10 條，最近 5 條不動
+        self.assertIn("「舊事」連續 3 次壓縮沒動", due[1])
+        self.assertIn("超過上限 100 字", C._due(text, {}, 5, 100, 10)[0])
+        after = C._touched(text, text.replace("剛開始", "做到一半").replace("新事（進行中）", "新事（完成）"), {"舊事": 2, "新事": 4}, 6)
+        self.assertEqual(after, {"舊事": 2, "新事": 6})
         self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
-        self.assertIn("「回顧」段落現在 0 字，上限 1000 字", self.calls[0]["ask"])   # 程式算好字數告訴模型
+        self.assertNotIn("該整理", self.calls[0]["ask"])
+
+    def test_old_format_moved_by_program(self):
+        old = ("## 目前目標\n- 做 A\n## 仍然有效的要求\n- 要省\n## 結論\n- X 可用\n## 回顧\n- 早的事\n## 已完成\n1. 改 a.py\n"
+               "## 決定與理由（目前有效）\n- 不做 B\n## 我自己加的\n- 留著\n## 已知的坑\n- 換行\n## 壓縮當時進行中\n- 在改 b.py")
+        self.assertEqual(C._regroup(old), "\n".join([
+            "## 現在的任務", "- 做 A", "做到哪：", "- 在改 b.py", "## 回顧", "- 早的事", "1. 改 a.py", "## 使用者的要求", "- 要省",
+            "## 各件事", "### 結論", "- X 可用", "### 決定與理由", "- 不做 B", "### 我自己加的", "- 留著", "## 共用的坑和指令", "- 換行"]))
+        self.assertEqual(C._regroup(PREV), PREV)
+
+    def head(self):
+        return self.hooks["before_request"](loop.history(self.sid), self.ctx)[0]
+
+    def test_摘要帶行號送出後下次不重附(self):
+        self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
+        self.assertIn("1| ## 使用者的要求", self.calls[0]["ask"])              # 以前的摘要沒行號：附一次
+        text, head = self.summ()["text"], self.head()
+        self.assertNotIn("1| ", text)                                          # 存的、畫面看的不帶行號
+        self.assertIn(C._numbered(text), head["content"][0]["text"])
+        for r in range(4, 7):
+            store.add_message(self.sid, "assistant", [{"type": "text", "text": big(1500)}])
+            last = store.add_message(self.sid, "user", [{"type": "text", "text": f"第 {r} 個追加要求"}])
+        sent = self.hooks["before_request"](loop.history(self.sid), self.ctx)
+        loop.LAST_REQ[self.sid] = dict(self.snap, messages=sent, through=last["id"])
+        self.calls.clear()
+        now = time.time() + 60
+        with unittest.mock.patch.object(C.time, "time", lambda: now):
+            self.run_with(["@@ 改 7\n- 在讀 f6\n@@ 完"])
+        self.assertEqual(self.calls[0]["messages"][0], head)
+        self.assertNotIn("1| ## 使用者的要求", self.calls[0]["ask"])
+        self.assertIn("各段在第幾行：使用者的要求 1-2、回顧 3-5、各件事 6-7", self.calls[0]["ask"])
+        self.assertTrue(self.summ()["text"].endswith("- 在讀 f6"))
+
+    def test_摘要開頭壓縮後不受設定和提示詞影響(self):
+        from woof import prompts
+        self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
+        head = self.head()
+        self.ctx.registry.tools["session_search"] = object()
+        with unittest.mock.patch.object(prompts, "overrides", lambda: {"compact_head": "換掉 {summary}", "compact_end": "換掉"}):
+            self.assertEqual(self.head(), head)
+
+    def test_以前的摘要開頭一字不變(self):
+        text = self.head()["content"][0]["text"]
+        self.assertIn(PREV, text)
+        self.assertNotIn("行號", text)
+        self.assertTrue(text.startswith("【上下文摘要，只供參考】"))
+        self.assertIn("「壓縮當時進行中」「當時還沒做完」", text)
+
+    def test_放不下先拿掉會原樣保留的(self):
+        full = tokens.estimate_messages(self.sent)
+        for window in range(full + 16000, full, -100):                         # 找到剛好放不下的窗口
+            self.setUp()
+            self.fake.settings["tail_tokens"] = 5000
+            self.ctx.model_cfg = dict(self.ctx.model_cfg, context_window=window)
+            self.ctx.force_compact = True
+            self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
+            got = self.calls[0]["messages"][:-1]
+            if len(got) < len(self.sent):
+                break
+        self.assertGreater(len(self.summ()["kept"]), 2)
+        self.assertEqual(got, self.sent[:len(got)])                            # 前面一字不動，快取照用
+        self.assertTrue(all(m["id"] in [x["id"] for x in got] for m in self.sent if m["id"] <= self.summ()["through"]))
+        self.assertNotIn("這次沒送", self.notices())
+
+    def test_還沒送過的大段結果不附(self):
+        a = store.add_message(self.sid, "assistant", [{"type": "tool_call", "id": "n", "name": "read_file", "args": {}}])
+        store.add_message(self.sid, "tool", [{"type": "tool_result", "id": "n", "name": "read_file", "output": big(8000)}])
+        self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
+        self.assertEqual(self.calls[0]["messages"][:-1], self.sent)
+        self.assertIn("會原樣保留，這裡沒有附上", self.calls[0]["ask"])
+        self.assertIn(a["id"], self.summ()["kept"])
+
+    def test_分支沿用摘要開頭(self):
+        self.ctx.registry.tools["session_search"] = object()
+        self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
+        new = store.fork_session(self.sid, 0, "分支")
+        text = "".join(new["engine_state"]["summary"]["wrap"])
+        self.assertIn(new["id"], text)
+        self.assertNotIn(self.sid, text)
+
+    def test_背景壓縮和主對話的快取紀錄分開(self):
+        from woof import cachediag as D
+        D.forget(self.sid)
+        a, b = D.SESSION.set(self.sid), D.KIND.set("turn")
+        try:
+            msg = lambda t: {"role": "user", "content": [{"type": "text", "text": t, "cache_control": {"type": "ephemeral"}}]}  # noqa: E731
+            D.record("m", "s", [], [msg("一")], {})
+            D.KIND.set("compact")
+            D.record("m", "s", [], [msg("一"), msg("壓縮")], {})
+            self.assertEqual({k[1] for k in D._PENDING if k[0] == self.sid}, {"turn", "compact"})
+            D.finish(self.sid, 10, 5)
+            self.assertEqual([k[1] for k in D._PENDING if k[0] == self.sid], ["turn"])
+        finally:
+            D.KIND.reset(b)
+            D.SESSION.reset(a)
+            D.forget(self.sid)
 
     def test_new_messages_after_last_request_appended(self):
         self.snap["messages"] = self.sent[:-2]
@@ -463,8 +568,8 @@ class Flow(unittest.TestCase):
         store.update_session(self.sid, engine_state=es)
         self.run_with([GOOD])
         self.assertNotIn("先前摘要", self.calls[0]["ask"])
-        self.assertIn("該留的都留，不用刻意寫滿", self.calls[0]["ask"])
-        self.assertIn("最多 12000 字", self.calls[0]["ask"])               # 只看摘要上限（8000 token），不看原文比例
+        self.assertIn("這是保險，不是目標", self.calls[0]["ask"])
+        self.assertIn("上限 12000 字", self.calls[0]["ask"])               # 只看摘要上限（8000 token），不看原文比例
         self.assertEqual(self.summ()["text"], GOOD.strip())
 
     def test_summary_cap_lowered_only_past_half(self):
@@ -497,7 +602,7 @@ class Flow(unittest.TestCase):
         self.assertNotIn("先前摘要】", c["ask"])                         # 不是整份重來
         text = self.summ()["text"]
         self.assertIn("3. 讀完 f0 到 f2", text)
-        self.assertTrue(text.endswith("## 壓縮當時進行中\n- 在讀 f3"))
+        self.assertTrue(text.endswith("## 各件事\n- 在讀 f3"))
         self.assertNotIn("- 在改 b.py", text)
 
     def test_bad_follow_up_keeps_first_result(self):
@@ -543,7 +648,7 @@ class Flow(unittest.TestCase):
         c = self.calls[2]                                                # 背景重寫：同一份請求，前面吃快取
         self.assertEqual(c["system"], "系統")
         self.assertEqual(c["messages"][:-1], self.sent)
-        self.assertIn("1| ## 使用者的目標與要求", c["ask"])              # 照程式整理之前的那份摘要編輯
+        self.assertIn("1| ## 使用者的要求", c["ask"])              # 照程式整理之前的那份摘要編輯
         self.assertNotIn("程式整理", c["ask"])
         s = self.summ()
         self.assertNotIn("fallback", s)
@@ -564,7 +669,7 @@ class Flow(unittest.TestCase):
         now = time.time() + 30
         with unittest.mock.patch.object(C.time, "time", lambda: now):
             self.run_with(["@@ 插 5\n3. 讀完\n@@ 完"])                 # 之後手動壓縮：再請模型重寫
-        self.assertIn("1| ## 使用者的目標與要求", self.calls[0]["ask"])
+        self.assertIn("1| ## 使用者的要求", self.calls[0]["ask"])
         self.assertNotIn("fallback", self.summ())
 
     def test_redo_after_restart_rebuilds_from_base(self):
@@ -619,16 +724,16 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.calls[0]["messages"][:-1], self.sent)
         self.assertIn("照現在的狀態重組", self.notices())
 
-    def test_overflow_drops_oldest_keeps_recent(self):
+    def test_overflow_drops_oldest_last(self):
         self.ctx.model_cfg = dict(self.ctx.model_cfg, context_window=13000)
         self.ctx.force_compact = True
         self.run_with(["@@ 改 7\n- 在讀 f3"])
         msgs = self.calls[0]["messages"][:-1]
         self.assertLess(len(msgs), len(self.sent))
         self.assertEqual(msgs[0]["role"], "user")                     # 不從呼叫和結果中間切
-        self.assertEqual(msgs[-1], self.sent[-1])                     # 最近的都在
         s = self.summ()
-        self.assertTrue(all(m in msgs for m in self.sent if m["id"] > s["through"]))
+        older = [m for m in self.sent if m["id"] <= s["through"]]
+        self.assertEqual(msgs[-1], older[-1])                         # 會原樣保留的先拿掉，要摘要的最近幾則都在
         self.assertIn("這次沒送", self.notices())
 
     def test_other_model_noted(self):
@@ -667,7 +772,7 @@ class Flow(unittest.TestCase):
         store.update_session(self.sid, engine_state=es)
         self.assertEqual(tokens.summary_of(es), {})
         self.assertTrue(tokens.fake_call("  [呼叫 read_file] a.py"))
-        self.assertFalse(tokens.fake_call("## 已完成\n1. [呼叫 x] 之後改好"))
+        self.assertFalse(tokens.fake_call("## 回顧\n1. [呼叫 x] 之後改好"))
         sent = self.hooks["before_request"]([{**m, "meta": {}} for m in store.get_messages(self.sid)], self.ctx)
         self.assertIsNone(sent)                           # 整段原文照送
         self.run_with([GOOD])

@@ -16,12 +16,16 @@ from PIL import Image
 from . import codex_quota, media, store
 
 URL = "https://chatgpt.com/backend-api/codex/images/generations"
+EDIT_URL = "https://chatgpt.com/backend-api/codex/images/edits"   # 有參考圖時走這條
 MODEL = "gpt-image-2"
 SIZES = ("auto", "1024x1024", "1536x1024", "1024x1536")
 QUALITIES = ("auto", "low", "medium", "high")
 MAX_IMAGE = 32 * 1024 * 1024
 MAX_BODY = 4 * ((MAX_IMAGE + 2) // 3) + 1024 * 1024
 MAX_PROMPT = 12_000
+DEFAULT_REFS = 2       # 每張圖預設最多附幾張參考圖，各對話可自己調
+MAX_REFS = 16          # 端點一次能收的張數
+MAX_REF_BYTES = 25 * 1024 * 1024
 _FORMATS = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
 _QUOTA_LOCK = threading.Lock()
 
@@ -44,6 +48,12 @@ def quota_info(sid: str) -> dict:
     limit = _as_count(state.get("gpt_image_limit"))
     used = _as_count(state.get("gpt_image_used"))
     return {"limit": limit, "used": used, "remaining": max(0, limit - used) if limit else None}
+
+
+def ref_limit(sid: str) -> int:
+    """這個對話每張圖最多附幾張參考圖；0＝不附。執行時才查，工具說明不跟著變。"""
+    n = ((store.get_session(sid) or {}).get("engine_state") or {}).get("gpt_image_refs")
+    return DEFAULT_REFS if n is None else min(_as_count(n), MAX_REFS)
 
 
 def _reserve(sid: str) -> int | None:
@@ -82,6 +92,32 @@ def _request_body(prompt: str, size: str, quality: str) -> dict:
     return {"model": MODEL, "prompt": prompt.strip(), "size": size, "quality": quality, "n": 1}
 
 
+def _reference(path) -> dict:
+    """本機參考圖轉成端點要的內嵌資料；格式看檔案內容，不看副檔名。"""
+    p = Path(path)
+    try:
+        if p.stat().st_size > MAX_REF_BYTES:
+            raise ImageGenerationError(f"參考圖超過 25 MB：{p}")
+        raw = p.read_bytes()
+        with Image.open(io.BytesIO(raw)) as im:
+            fmt = im.format
+            im.verify()
+    except FileNotFoundError as exc:
+        raise ImageGenerationError(f"參考圖不存在：{p}") from exc
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ImageGenerationError(f"參考圖無法讀取：{p}") from exc
+    if fmt not in ("PNG", "JPEG", "WEBP", "GIF"):
+        raise ImageGenerationError(f"參考圖只收 PNG、JPEG、WebP、GIF：{p}")
+    return {"image_url": f"data:image/{fmt.lower()};base64,{base64.b64encode(raw).decode()}"}
+
+
+def _references(images, limit: int) -> list[dict]:
+    if len(images) > limit:
+        raise ImageGenerationError(f"這個對話每張圖最多附 {limit} 張參考圖，這次給了 {len(images)} 張，沒有送出。"
+                                   "請只留最需要的；真的不夠，請使用者到「上下文 → GPT 生圖上限」調整。")
+    return [_reference(p) for p in images]
+
+
 def _status_error(status: int) -> ImageGenerationError:
     messages = {
         400: "GPT 生圖無法處理這筆請求，請檢查提示詞或生圖參數。",
@@ -117,8 +153,10 @@ def _parse(data: bytearray) -> tuple[bytes, str]:
 
 async def generate(prompt: str, *, session_id: str, size: str = "auto",
                    quality: str = "auto", still_enabled=lambda: True,
-                   quota_session_id: str | None = None) -> Path:
+                   quota_session_id: str | None = None, images=()) -> Path:
     payload = _request_body(prompt, size, quality)
+    if images:
+        payload["images"] = await asyncio.to_thread(_references, images, ref_limit(quota_session_id or session_id))
     if not still_enabled():
         raise ImageGenerationError("這個對話的 image_generate2-GPT 已關閉，可在「上下文 → 本回合工具」開啟。")
     try:
@@ -142,7 +180,7 @@ async def generate(prompt: str, *, session_id: str, size: str = "auto",
             async with asyncio.timeout(240):
                 async with httpx.AsyncClient(timeout=httpx.Timeout(220, connect=15), follow_redirects=False,
                                              transport=httpx.AsyncHTTPTransport(retries=0)) as client:
-                    async with client.stream("POST", URL, headers=headers, json=payload) as response:
+                    async with client.stream("POST", EDIT_URL if images else URL, headers=headers, json=payload) as response:
                         if response.status_code != 200:
                             raise _status_error(response.status_code)
                         async for chunk in response.aiter_bytes(chunk_size=65_536):

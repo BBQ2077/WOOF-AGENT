@@ -149,6 +149,8 @@ class MCP(RegistryCase):
                 told = {}
                 self.assertIn('材質(300)',cat.notice(REG,t.session,REG.tools,told))
                 self.assertFalse(cat.notice(REG,t.session,REG.tools,told))
+                self.assertFalse(cat.notice(REG,t.session,set(REG.tools)-{'mcp_Blender_node_001'},told))   # 數量變了也不重說
+                self.assertTrue(cat.notice(REG,dict(t.session,engine_state={'compress_count':9}),REG.tools,told))
                 with patch.object(loop,'_snapshot',return_value=('x','[{"name":"tool_call"}]')):
                     out = await REG.tools['tool_call'].handler({'calls':[dict(name='tool_search',arguments=args)]},NS(turn=t,call_id='x'))
                     self.assertIn('材質',out['output'])

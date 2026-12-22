@@ -589,6 +589,7 @@ async def _settle(ctx, session_id: str, emit) -> None:
                 raise
             except Exception as e:
                 await emit({"type": "notice", "session_id": session_id, "text": f"處理子代理回報時出錯：{e}"})
+            _halt(ctx)
             continue
         n = len(bg_children(session_id))
         if not n:
@@ -609,6 +610,7 @@ async def _check(ctx, session_id: str, objective: str, steps: list[str], emit,
                     "text": "收到插話：驗收照樣跑，主模型先處理你這句"})
         await flush_steer(session_id, emit)
         await run_model_loop(ctx)
+        _halt(ctx)
 
     while True:
         await _settle(ctx, session_id, emit)
@@ -629,6 +631,15 @@ async def _flush_user_steer(session_id: str, emit) -> str:
         return ""
     return ("\n\n（使用者在方案進行中插話了，見上面那則：照他說的調整這一步和之後的做法；"
             "跟方案衝突時以使用者說的為準，他要停下或改方向就照做。）")
+
+
+class _Refused(Exception):
+    """主模型被安全過濾器擋下：整個方案停下，不接著做下一步。"""
+
+
+def _halt(ctx) -> None:
+    if getattr(ctx, "refused", None):
+        raise _Refused(ctx.refused)
 
 
 async def _run_step(ctx, session_id: str, objective: str, step: str, idx: int, total: int, emit,
@@ -840,6 +851,7 @@ async def run_goal(session_id: str, objective: str, emit, steps: list[str] | Non
 
             await emit({"type": "notice", "session_id": session_id, "text": "這個目標不需要拆步驟，我直接回你"})
             await run_model_loop(ctx)
+            _halt(ctx)
             _save(session_id, goal={"objective": objective, "status": "chat", "at": time.time()})
             return
         start = max(0, min(start, len(steps)))
@@ -879,6 +891,7 @@ async def run_goal(session_id: str, objective: str, emit, steps: list[str] | Non
             else:
                 ok = await _run_step(ctx, session_id, objective, step, live_steps.index(step) if step in live_steps else i,
                                      len(live_steps), emit, plan=live_steps, notes=notes, ref=ref)
+            _halt(ctx)
             first = False
             if not ok:
                 failed += 1
@@ -908,6 +921,7 @@ async def run_goal(session_id: str, objective: str, emit, steps: list[str] | Non
                         "text": f"接回方案：接著補第 {rnd0}/{fix_max} 輪（上次驗收列的缺口）"})
             _goal_set(session_id, phase="fix", gaps=gaps, rnd=rnd0)
             await _resume_step(ctx, session_id, resume_reason, emit)
+            _halt(ctx)
             ok, gaps = await _check(ctx, session_id, objective, steps, emit, prev=gaps)
         else:
             rnd0 = 0
@@ -920,6 +934,7 @@ async def run_goal(session_id: str, objective: str, emit, steps: list[str] | Non
                         "text": f"審核模型（子代理）看過，認為還缺（補第 {rnd}/{fix_max} 輪）：" + "；".join(gaps)})
             _goal_set(session_id, phase="fix", gaps=gaps, rnd=rnd)
             fixed = await _run_fix(ctx, session_id, gaps, emit)
+            _halt(ctx)
             if not fixed:
                 break
             live.progress(session_id)
@@ -936,7 +951,7 @@ async def run_goal(session_id: str, objective: str, emit, steps: list[str] | Non
         else:
             msg = "做完了。審核模型（子代理）沒回出可用的判斷，建議你自己看一眼結果。"
         await emit({"type": "notice", "session_id": session_id, "text": msg})
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, _Refused) as e:
         cur = _state(session_id)
         if cur.get("todos"):
             for t in cur["todos"]:
@@ -945,6 +960,10 @@ async def run_goal(session_id: str, objective: str, emit, steps: list[str] | Non
         g = dict(cur.get("goal") or {})
         g.update(objective=objective, status="stopped")   # 步驟與進度留著：按「繼續」從停下的那步接回
         _save(session_id, todos=cur.get("todos") or [], goal=g)
+        if isinstance(e, _Refused):
+            await _push_todos(emit, session_id, cur.get("todos") or [])
+            await emit({"type": "notice", "session_id": session_id, "text": f"方案已停下，模型被安全過濾器擋下：{e}"})
+            return
         raise
     except Exception as e:
         _save(session_id, goal={"objective": objective, "status": "error", "error": str(e)[:300]})
@@ -1070,7 +1089,7 @@ async def _keep_steer(session_id: str, coro, on_steer):
             done, _ = await asyncio.wait({task}, timeout=0.5)
             if done:
                 return task.result(), handled
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, _Refused):
         task.cancel()
         raise
 
@@ -1119,6 +1138,7 @@ async def _model_todo(ctx, session_id: str, said: str, emit, ref: dict | None = 
     m = store.add_message(session_id, "user", [{"type": "text", "text": text}], meta=internal.meta(kind))
     await emit({"type": "message", "session_id": session_id, "message": m})
     await run_model_loop(ctx)
+    _halt(ctx)
     items = _state(session_id).get("todos") or []
     return [t["text"] for t in items if t.get("status") in ("pending", "doing")][:flow_settings()["max_steps"]]
 
@@ -1263,13 +1283,16 @@ async def run_gated(session_id: str, objective: str, emit, gate: str, auto: bool
         # 照 TODO 做時只帶目標與前文；「繼續」當下的進度摘要只給列 TODO 用，不跟著每一步送（過時了會誤導主模型）
         await run_goal(session_id, _with_context(session_id, raw_objective), emit, steps=steps, notes=notes, ref=ref,
                        keep_todos=True)
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, _Refused) as e:
         g = dict(_state(session_id).get("goal") or {})   # 已存的段落、步驟與進度留著，接回時從這裡接
         if g.get("steps"):
             g.update(status="stopped", at=time.time())
         else:
             g.update(objective=raw_objective, status="planning", at=time.time())
         _save(session_id, goal=g)
+        if isinstance(e, _Refused):
+            await emit({"type": "notice", "session_id": session_id, "text": f"方案已停下，模型被安全過濾器擋下：{e}"})
+            return
         raise
     except Exception as e:
         _save(session_id, goal={"objective": raw_objective, "status": "error", "error": str(e)[:300]})

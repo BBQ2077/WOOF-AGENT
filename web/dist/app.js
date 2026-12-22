@@ -3002,7 +3002,8 @@ function renderChat(scrollBottom) {
       }
       const text = m.content.filter((b) => b.type === 'text').map((b) => b.text).join(NL);
       if (text) { const bb = document.createElement('div'); bb.className = 'bubble'; bb.textContent = text; div.appendChild(bb); }
-      if (m.meta && m.meta.note) div.insertAdjacentHTML('beforeend', `<div class="unote" title="${esc(m.meta.note)}">已附上設定變更${esc((m.meta.note.match(/#\d+/) || [''])[0])}給模型：${esc(m.meta.note.replace(/^[^\n]*\n/, '').replace(/(^|\n)-\s*/g, ' ').trim().slice(0, 90))}</div>`);
+      const unote = userNote(m.meta && m.meta.note);
+      if (unote) div.insertAdjacentHTML('beforeend', `<div class="unote" title="${esc(unote)}">已附上設定變更${esc((unote.match(/#\d+/) || [''])[0])}給模型：${esc(unote.replace(/^[^\n]*\n/, '').replace(/(^|\n)-\s*/g, ' ').trim().slice(0, 90))}</div>`);
       if (!m.pending && typeof m.id === 'number') {
         div.insertAdjacentHTML('beforeend', `<div class="acts"><span class="meta">${fmtTime(m.created)}</span>`
           + `<span class="ib" data-act="copy" title="複製">${ico('copy')}</span><span class="ib" data-act="edit" title="編輯後重送">${ico('edit')}</span><span class="ib" data-act="rewind" title="回溯到這則（之後的訊息刪掉，只回溯對話，不還原檔案）">${ico('refresh')}</span></div>`);
@@ -3245,6 +3246,11 @@ async function msgAction(act, el) {
       if (e.key === 'Escape') renderChat();
     };
   }
+}
+// 訊息下方只提示使用者改過的設定；附給模型的 MCP 目錄不顯示
+function userNote(note) {
+  const s = String(note || '').replace(/\n*(?:- |【)?MCP 目錄[\s\S]*$/, '').trim();
+  return s.includes('\n') ? s : '';
 }
 // 使用者往上看東西時，重畫後把「畫面最上面那一塊」放回原本的位置：
 // 只記 scrollTop 不夠，上面的內容高度一變（展開狀態、補上的內容），畫面就會跳到別處
@@ -4343,7 +4349,7 @@ function renderCtxPanel() {
   const nDefer = tools.filter((t) => t.deferred).length;
   const fz = d.frozen;
   const auxRows = d.aux || [];
-  const gi = d.gpt_image || { limit: 0, used: 0, remaining: 0 };
+  const gi = d.gpt_image || { limit: 0, used: 0, remaining: 0, refs: 2 };
   const AUX_NAMES = { fallback: '備用模型', vision: '看圖（VIS）', compact: '壓縮', subagent: '子代理', review: '自動審核' };
   const draft = CP.draft ?? base;
   const sm = ((cur() || {}).engine_state || {}).summary;
@@ -4407,6 +4413,9 @@ function renderCtxPanel() {
       <small class="cp-note">只算這個對話成功生出的 GPT 圖（image_generate2-GPT）。留空或 0＝不限制；改數字只改總上限，已生的張數照算：例如上限 30 已生完，改成 35 只能再生 5 張。</small>
       <div class="cp-win"><input id="cpGptImgLimit" type="number" min="0" step="1" placeholder="0＝不限制" value="${gi.limit || ''}"><span>張</span>
         <span class="btn" data-cp="gptImgReset">不限制</span><span class="btn primary" data-cp="gptImgSave">套用</span></div>
+      <small class="cp-note" style="display:block;margin-top:14px">每張圖最多附幾張參考圖。附越多越花額度，預設 2 張，0＝不附，最多 16 張。馬上生效，不影響快取。</small>
+      <div class="cp-win"><input id="cpGptImgRefs" type="number" min="0" max="16" step="1" placeholder="預設 2" value="${gi.refs ?? 2}"><span>張</span>
+        <span class="btn" data-cp="gptRefReset">恢復預設</span><span class="btn primary" data-cp="gptRefSave">套用</span></div>
     </div>
     <div class="cp-sec">
       <div class="cp-sh"><b>輔助模型與搜尋</b></div>
@@ -4466,10 +4475,20 @@ $('#ctxPanel').addEventListener('click', async (e) => {
     const sid = S.sid, v = k === 'gptImgReset' ? 0 : Math.max(0, Math.round(Number($('#cpGptImgLimit').value) || 0));
     try {
       const r = await api('POST', `/api/sessions/${sid}/gpt_image_limit`, { limit: v });
-      if (CP.d && CP.sid === sid) CP.d.gpt_image = { limit: r.limit, used: r.used, remaining: r.remaining };
+      if (CP.d && CP.sid === sid) CP.d.gpt_image = { ...CP.d.gpt_image, limit: r.limit, used: r.used, remaining: r.remaining };
       const s = S.sessions.find((x) => x.id === sid);
       if (s) { s.engine_state = { ...(s.engine_state || {}) }; if (r.limit) s.engine_state.gpt_image_limit = r.limit; else delete s.engine_state.gpt_image_limit; }
       notify('ok', r.limit ? `這個對話的 GPT 生圖上限：${r.limit} 張（已生 ${r.used} 張，剩 ${r.remaining} 張）` : `這個對話的 GPT 生圖不限制（已生 ${r.used} 張）`);
+      renderCtxPanel();
+    } catch (err) { notify('error', '設定失敗', err.message); }
+    return;
+  }
+  if (k === 'gptRefSave' || k === 'gptRefReset') {
+    const sid = S.sid, raw = $('#cpGptImgRefs').value.trim();
+    try {
+      const r = await api('POST', `/api/sessions/${sid}/gpt_image_refs`, { limit: k === 'gptRefReset' || raw === '' ? null : Number(raw) });
+      if (CP.d && CP.sid === sid) CP.d.gpt_image = { ...CP.d.gpt_image, refs: r.refs };
+      notify('ok', r.refs ? `這個對話每張圖最多附 ${r.refs} 張參考圖` : '這個對話的 GPT 生圖不附參考圖');
       renderCtxPanel();
     } catch (err) { notify('error', '設定失敗', err.message); }
     return;
@@ -6964,7 +6983,7 @@ async function pfSave(auto) {
   } catch (e) { const d = $('#pfDirty'); if (d) d.innerHTML = `<span class="qerr">沒存到：${esc(e.message)}</span>`; }
 }
 // ---- 壓縮（設定存在 context 插件，儲存後插件會重新載入）
-const CMP_KEYS = ['window', 'trigger', 'wait_at', 'tail_tokens', 'summary_tokens', 'recap_chars', 'quote_count', 'quote_tokens', 'quote_each_chars', 'quote_reply_chars'];
+const CMP_KEYS = ['window', 'trigger', 'wait_at', 'tail_tokens', 'summary_tokens', 'recap_items', 'quote_count', 'quote_tokens', 'quote_each_chars', 'quote_reply_chars'];
 // 壓縮用的上下文大小（設定頁填的）；0＝照模型。用量圈、上下文面板都用它算百分比
 async function loadCtxCap() {
   try { const p = (await api('GET', '/api/plugins')).find((r) => r.name === 'context'); S.ctxOn = !!(p && p.enabled); S.ctxCap = p && p.enabled ? Number((p.settings || {}).window) || 0 : 0; }
@@ -7009,8 +7028,8 @@ async function renderCompressSec(box) {
     <div class="cmp-h">怎麼壓縮</div>
     <div class="card cmp">
       ${row('c-tail', '原樣保留多少', '壓縮後最近的訊息原樣保留多少 token（1000 到 200000），照模型實際算法校正過，最多上下文的 25%。至少留最後一步，不拆開工具呼叫和結果。', num('tail_tokens', 1000, 200000, 'token', 'wide'))}
-      ${row('c-sum', '摘要上限', '摘要最多幾 token（1000 到 30000），第一次寫和之後更新都照這個。再壓縮時模型只改有變的行，沒變的程式原樣保留；超過上限才刪掉最舊、最不需要的細節。摘要加原樣保留超過上下文一半時，這次才自動壓低並通知。', num('summary_tokens', 1000, 30000, 'token', 'wide'))}
-      ${row('c-recap', '回顧上限', '摘要裡「回顧」段落最多幾字（200 到 10000）。較早做過的事一行一件：你要什麼 → 結果（完成、改成什麼、放棄和原因），相關的併成一行；超過時合併最舊的幾行，前面做過什麼不會整個忘掉。', num('recap_chars', 200, 10000, '字', 'wide'))}
+      ${row('c-sum', '摘要上限', '摘要最多幾 token（1000 到 30000）。這是保險，不是目標：各段不設字數，事情簡單就短。再壓縮時模型只改有變的行，沒變的程式原樣保留；超過上限才縮做完很久的事。摘要加原樣保留超過上下文一半時，這次才自動壓低並通知。', num('summary_tokens', 1000, 30000, 'token', 'wide'))}
+      ${row('c-recap', '回顧條數', '摘要裡「回顧」最多幾條（3 到 50）。一條一件事，寫你為什麼要做、怎麼糾正、最後怎麼定。超過時把最舊的幾條併成一條階段，前後關聯會留著。', num('recap_items', 3, 50, '條'))}
       ${row('c-quote', '附幾則原話', '摘要後面照抄你最近幾則原話（0 到 20，0＝不附）。更早的寫進摘要，原文用 session_search 查得到。', num('quote_count', 0, 20, '則'))}
       ${row('c-quotetok', '原話上限', '附的原話合計最多幾 token（0 到 20000）。', num('quote_tokens', 0, 20000, 'token', 'wide'))}
       ${row('c-quoteeach', '單則原話上限', '單則原話最多幾字（100 到 20000）。超過只附開頭和結尾（例如直接貼文件），中間註明用 session_search 查全文。', num('quote_each_chars', 100, 20000, '字', 'wide'))}

@@ -30,7 +30,7 @@ from woof.lazy import lazy_module
 # SDK 很大（約 25 MB、1 秒）：第一次真的呼叫模型時才載入，開程式比較快
 openai = lazy_module("openai")
 
-from woof import cachediag, caps, limits, tokens
+from woof import cachediag, caps, limits, refusal, tokens
 from woof.keypool import reset_at as _reset_at
 from woof.agent.loop import load_image_b64, new_call_id, sdk_retries
 
@@ -546,6 +546,9 @@ class OpenAICompat:
             except openai.APIError as e:
                 # 先假設有思考、會看圖；端點明說不支援就記下來，這次改掉重送（下次直接不送）。
                 # 有的端點在 HTTP 200 的串流裡才回錯（例如 NIM 的 multimodal），所以抓 APIError 全部。
+                hit = refusal.of_error(e)
+                if hit:   # 內容被擋：不換 key、不改寫重送
+                    raise refusal.RefusedError(hit) from e
                 code = getattr(e, "status_code", None)
                 if not started and code in (None, 400, 404, 415, 422):
                     body = f"{e.message} {json.dumps(e.body, ensure_ascii=False) if e.body else ''}"
@@ -747,7 +750,7 @@ class OpenAICompat:
         calls: dict[int, dict] = {}
         slot_of: dict = {}   # 服務給的 index → 實際存放的位置
         usage = None
-        finish = ""
+        finish = native = refused = ""
         resp = await client.chat.completions.create(**kw)
         alive = 0.0
         try:
@@ -761,8 +764,12 @@ class OpenAICompat:
                     continue
                 if getattr(chunk.choices[0], "finish_reason", None):
                     finish = chunk.choices[0].finish_reason
+                    native = (getattr(chunk.choices[0], "model_extra", None) or {}).get("native_finish_reason") or ""
                 d = chunk.choices[0].delta
                 extra_fields = getattr(d, "model_extra", None) or {}
+                said_no = getattr(d, "refusal", None)
+                if isinstance(said_no, str):
+                    refused += said_no
                 for item in extra_fields.get("reasoning_details") or []:
                     _merge_detail(details, item)
                 r = getattr(d, "reasoning_content", None) or extra_fields.get("reasoning_content") or extra_fields.get("reasoning")
@@ -822,6 +829,8 @@ class OpenAICompat:
                    "cache_read": cached, "cache_write": det.get("cache_write_tokens")}
         # 輸出長度用完被截斷：統一記成 max_tokens（和 Anthropic 的 stop_reason 一樣），接續插件據此請模型接著寫
         meta = {"stop_reason": "max_tokens"} if finish == "length" else {}
+        if refused or finish in refusal.FINISH:
+            meta = refusal.meta((native or finish) if finish in refusal.FINISH else "", refused)
         # 有些服務商（Respan 免費路由等）有算思考 token 卻不回傳思考內容：記下數量，畫面標「有思考、沒回傳內容」
         if usage and not thinking and not details and cd.get("reasoning_tokens"):
             meta["hidden_reasoning"] = int(cd["reasoning_tokens"])
@@ -937,10 +946,17 @@ class OpenAICompat:
                         reason = _get(_as_dict(_get(r, "incomplete_details")), "reason") or ""
                         if reason in ("max_output_tokens", "max_tokens"):
                             stop = "max_tokens"
+                        elif reason in refusal.FINISH:
+                            stop = "refusal"
                 elif kind in ("response.failed", "error"):
                     obj = _get(ev, "response") or ev
                     eobj = _as_dict(_get(obj, "error")) or _as_dict(obj)
                     msg = _get(eobj, "message") or "Responses API 回報錯誤"
+                    failed = RuntimeError(str(msg))
+                    failed.code = _get(eobj, "code")
+                    hit = refusal.of_error(failed)
+                    if hit:
+                        raise refusal.RefusedError(hit)
                     if chatgpt:   # 額度用完這類錯誤可能在串流開始後才以 response.failed 回來
                         err = _chatgpt_error(_norm_code(_get(eobj, "code")), " ".join(str(msg).split())[:160])
                         if err is not None:
@@ -960,6 +976,10 @@ class OpenAICompat:
                    "output_tokens": _get(usage, "output_tokens"), "reasoning_tokens": out_det.get("reasoning_tokens"),
                    "cache_read": det.get("cached_tokens"), "cache_write": det.get("cache_write_tokens")}
         meta = {"stop_reason": stop} if stop else {}
+        refused = "".join(p.get("refusal") or "" for it in items.values() if it["type"] == "message"
+                          for p in map(_as_dict, it.get("content") or []) if p.get("type") == "refusal")
+        if refused or stop == "refusal":
+            meta = refusal.meta("content_filter" if stop == "refusal" else "", refused)
         # 有算思考 token 卻只回摘要、沒內容時，畫面標「有思考、沒回傳內容」（跟 Chat Completions 一樣）
         if usage and not thinking and out_det.get("reasoning_tokens"):
             meta["hidden_reasoning"] = int(out_det["reasoning_tokens"])

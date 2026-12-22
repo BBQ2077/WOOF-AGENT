@@ -125,23 +125,28 @@ def register(woof):
             tool = REG.tools.get("image_generate_gpt")
             return bool(tool and tool.plugin == "media" and tool_enabled(tool.name, ctx.turn, live=True))
 
+        refs = args.get("images") or []
+        refs = [str(Path(ctx.cwd) / str(p)) for p in ([refs] if isinstance(refs, str) else refs)]
         await ctx.output("正在用 GPT Image 生圖（可能需要幾分鐘）…\n")
         try:
             root_sid = getattr(getattr(ctx, "turn", None), "root_session_id", None) or ctx.session_id
             path = await codex_image.generate(args.get("prompt"), session_id=ctx.session_id,
                                               size=args.get("size", "auto"), quality=args.get("quality", "auto"),
-                                              still_enabled=gpt_enabled, quota_session_id=root_sid)
+                                              still_enabled=gpt_enabled, quota_session_id=root_sid, images=refs)
         except codex_image.ImageGenerationError as exc:
             return {"output": str(exc), "is_error": True}
         return {"output": f"GPT 生圖完成：{path}\n回覆時寫 MEDIA:{path} 讓介面顯示這張圖。"}
 
     woof.add_tool(
         "image_generate_gpt",
-        "image_generate2-GPT（GPT Image）：用已連接的 ChatGPT／Codex 訂閱授權，從文字生成一張圖，可能消耗額度。"
+        "image_generate2-GPT（GPT Image）：用已連接的 ChatGPT／Codex 訂閱授權生成一張圖，可能消耗額度。"
+        "給 images 就是附參考圖：改圖、多圖合成、維持同一個角色或畫風。參考圖會多花額度，需要時才附，通常一張就夠。"
         "使用者指名 GPT 生圖時使用；一般生圖用 image_generate。多張互不依賴的圖，在同一回合並行呼叫，每張一次。"
         "完成時用 MEDIA:<路徑> 顯示。",
         {"type": "object", "properties": {
             "prompt": {"type": "string", "description": "畫面描述"},
+            "images": {"type": "array", "items": {"type": "string"},
+                       "description": "參考圖本機路徑，預設最多 2 張（使用者可調）；prompt 寫清楚每張的用途、要改什麼、要保留什麼"},
             "size": {"type": "string", "enum": list(codex_image.SIZES), "description": "尺寸；預設 auto"},
             "quality": {"type": "string", "enum": list(codex_image.QUALITIES), "description": "畫質；預設 auto"},
         }, "required": ["prompt"], "additionalProperties": False},

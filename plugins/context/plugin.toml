@@ -32,7 +32,7 @@ label = "壓縮後原樣保留最近多少 token 的訊息（照模型實際算�
 in_settings = "compress"
 type = "number"
 default = 8000
-label = "摘要最多幾 token，第一次寫和之後更新都照這個。再壓縮時只改有變的行，超過上限才刪掉最舊、最不需要的細節；摘要加原樣保留超過上下文一半時，這次才自動壓低並通知"
+label = "摘要最多幾 token，第一次寫和之後更新都照這個。這是保險，不是目標，各段不設字數。再壓縮時只改有變的行，超過上限才縮做完很久的事；摘要加原樣保留超過上下文一半時，這次才自動壓低並通知"
 
 [settings.quote_count]
 in_settings = "compress"
@@ -46,11 +46,11 @@ type = "number"
 default = 1500
 label = "附的原話合計最多幾 token"
 
-[settings.recap_chars]
+[settings.recap_items]
 in_settings = "compress"
 type = "number"
-default = 1000
-label = "摘要裡「回顧」最多幾字（200 到 10000）：較早做過的事一行一件（要什麼 → 結果），超過時合併最舊的幾行"
+default = 8
+label = "摘要裡「回顧」最多幾條（3 到 50）：超過時，最舊的幾條併成一條階段，最近的保持完整"
 
 [settings.quote_each_chars]
 in_settings = "compress"
