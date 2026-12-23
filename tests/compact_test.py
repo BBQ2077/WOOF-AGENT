@@ -144,7 +144,7 @@ class Quotes(unittest.TestCase):
         s = C._users_section(msgs, 99, 1, 5000)
         self.assertIn("開頭", s)
         self.assertIn("結尾", s)
-        self.assertIn("全文用 session_search around=10 查", s)   # 單則超過 750 字只附開頭和結尾
+        self.assertIn("全文查對話紀錄 around=10", s)   # 單則超過 750 字只附開頭和結尾
         self.assertLess(len(s.split("使用者：")[1]), 850)
         s2 = C._users_section(msgs, 99, 1, 9000, each=4000)              # 設定 quote_each_chars 調大
         self.assertNotIn("中間省略", s2)
@@ -409,12 +409,19 @@ class Flow(unittest.TestCase):
         recap = "## 回顧\n" + "\n".join(f"- 第 {i} 件" for i in range(10))
         old = "### 舊事（完成）\n" + "- 很久沒動的細節\n" * 40
         text = f"## 現在的任務\n做 A\n{recap}\n## 各件事\n{old}### 新事（進行中）\n- 剛開始"
-        self.assertEqual(C._due(text, {}, 5, 10 ** 6, 10), [])                # 都沒到：完全不提長度
-        due = C._due(text, {"舊事": 2, "新事": 5}, 5, 10 ** 6, 8)
+        self.assertEqual(C._due(text, {}, 5, 10 ** 6), [])                # 都沒到：完全不提長度
+        more = text.replace("- 第 9 件", "- 第 9 件\n- 第 10 件")
+        due = C._due(more, {"舊事": 2, "新事": 5}, 5, 10 ** 6)
         self.assertEqual(len(due), 2)
-        self.assertIn("第 4-8 行", due[0])                                     # 10 條，最近 5 條不動
-        self.assertIn("「舊事」連續 3 次壓縮沒動", due[1])
-        self.assertIn("超過上限 100 字", C._due(text, {}, 5, 100, 10)[0])
+        self.assertIn("第 4-9 行", due[0])                                     # 11 條，最近 5 條不動
+        self.assertIn("「舊事」已經完成", due[1])
+        self.assertIn("超過上限 100 字", C._due(text, {}, 5, 100)[0])
+        self.assertEqual(C._due(text, {"舊事": 5}, 5, 10 ** 6), [])        # 剛做完那次先不催
+        self.assertIn("「舊事」已經完成", C._due(text, {"舊事": 4}, 5, 10 ** 6)[0])
+        for state in ("完成，等使用者看", "進行中", "未完成"):                      # 還會回來談的照舊等 3 次
+            t = text.replace("舊事（完成）", f"舊事（{state}）")
+            self.assertEqual(C._due(t, {"舊事": 3}, 5, 10 ** 6), [])
+            self.assertIn("連續 3 次壓縮沒動", C._due(t, {"舊事": 2}, 5, 10 ** 6)[0])
         after = C._touched(text, text.replace("剛開始", "做到一半").replace("新事（進行中）", "新事（完成）"), {"舊事": 2, "新事": 4}, 6)
         self.assertEqual(after, {"舊事": 2, "新事": 6})
         self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
@@ -465,6 +472,12 @@ class Flow(unittest.TestCase):
         self.assertNotIn("行號", text)
         self.assertTrue(text.startswith("【上下文摘要，只供參考】"))
         self.assertIn("「壓縮當時進行中」「當時還沒做完」", text)
+        self.ctx.registry.tools["session_search"] = object()
+        self.assertIn("用 session_search，", self.head()["content"][0]["text"])   # 已經送出過的照舊
+        self.run_with(["@@ 改 7\n- 在讀 f3\n@@ 完"])
+        text = self.head()["content"][0]["text"]
+        self.assertNotIn("session_search", text)                                   # 新的不寫死工具名
+        self.assertIn("查過去對話紀錄的那個工具", text)
 
     def test_放不下先拿掉會原樣保留的(self):
         full = tokens.estimate_messages(self.sent)

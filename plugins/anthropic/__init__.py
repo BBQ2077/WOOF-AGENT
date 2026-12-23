@@ -17,6 +17,7 @@ anthropic = lazy_module("anthropic")
 
 from woof.agent.loop import load_image_b64, sdk_retries
 from woof import cachediag, refusal
+from woof.writing import Writing
 
 
 def _to_anthropic(messages: list[dict]) -> list[dict]:
@@ -143,17 +144,22 @@ class AnthropicProvider:
                          {"thinking": kw.get("thinking"), "extra": kw.get("extra_body"), "tool_choice": kw.get("tool_choice")})
 
         async with client.messages.stream(**kw) as stream:
-            alive = 0.0
+            alive, writing = 0.0, Writing()
             async for ev in stream:
                 if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
                     alive = time.monotonic()
-                    yield {"type": "alive"}
-                if ev.type == "content_block_delta":
+                    yield writing.event()
+                if ev.type == "content_block_start" and ev.content_block.type == "tool_use":
+                    writing.feed(ev.index, ev.content_block.name)
+                    yield writing.event()
+                elif ev.type == "content_block_delta":
                     d = ev.delta
                     if d.type == "text_delta":
                         yield {"type": "text_delta", "text": d.text}
                     elif d.type == "thinking_delta":
                         yield {"type": "thinking_delta", "text": d.thinking}
+                    elif d.type == "input_json_delta" and writing.feed(ev.index, "", d.partial_json):
+                        yield writing.event()
             final = await stream.get_final_message()
 
         content: list[dict] = []
@@ -169,7 +175,8 @@ class AnthropicProvider:
         u = final.usage
         total_in = (u.input_tokens or 0) + (u.cache_read_input_tokens or 0) + (u.cache_creation_input_tokens or 0)
         yield {"type": "usage", "input_tokens": total_in, "output_tokens": u.output_tokens,
-               "cache_read": u.cache_read_input_tokens, "cache_write": u.cache_creation_input_tokens}
+               "cache_read": u.cache_read_input_tokens, "cache_write": u.cache_creation_input_tokens,
+               "reasoning_tokens": getattr(getattr(u, "output_tokens_details", None), "thinking_tokens", None)}
         meta = {"stop_reason": final.stop_reason}
         if final.stop_reason == "refusal":   # 被安全過濾器擋下：類別、說明都可能沒給
             sd = getattr(final, "stop_details", None)

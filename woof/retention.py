@@ -35,7 +35,7 @@ def _files(cut: float | None) -> list[Path]:
     out = []
     vcut = None if cut is None else max(cut, time.time() - VIDEO_DAYS * 86400)
     # spill/docs/<編號>/：read_file 把 docx、pptx 轉成的文字和解出的圖；spill/video/<網址雜湊>/：watch_video 下載的影片
-    for d, pat, c in ((spill, "*.txt", cut), (logs, "task_*.log", cut), (spill / "docs", "*/*", cut), (spill / "video", "*/*", vcut)):
+    for d, pat, c in ((spill, "*.txt", cut), (logs, "task_*.log", cut), (spill / "docs", "*/*", cut), (spill / "draft", "*/*", cut), (spill / "video", "*/*", vcut)):
         if not d.is_dir():
             continue
         for p in d.glob(pat):

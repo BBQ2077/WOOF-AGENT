@@ -91,6 +91,8 @@ def main() -> None:
     server.mount_static()
 
     if a.parent_pid:
+        from . import launch
+        launch.HOST = a.parent_pid
         threading.Thread(target=_watch_parent, args=(a.parent_pid,), daemon=True).start()
 
     host = a.host or remote.bind_host(st["bind"])

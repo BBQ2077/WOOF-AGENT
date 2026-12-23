@@ -271,11 +271,26 @@ def _decode(b: bytes) -> str:
     return b.decode("utf-8", "replace")
 
 
+# Git Bash 從命令列收指令有兩個坑，都不會報錯：超過約 8192 字後面整段不見；連續兩個反斜線會少一個。
+# 引號要跳脫會再變長，所以長度提早改走檔案
+LONG_COMMAND = 4000
+_RUN_FILE = '_c=$(<"$1") || exit 1; rm -f "$1"; shift; eval "$_c"'
+
+
+def shell_argv(command: str, tid: str) -> list[str]:
+    """長指令、含反斜線的指令先寫成檔案，bash 讀進去就刪掉檔案再執行。"""
+    if len(command) <= LONG_COMMAND and "\\" not in command:
+        return [BASH, "-c", command]
+    f = LOGS / f"cmd_{tid}.sh"
+    f.write_bytes(command.encode("utf-8", "replace"))
+    return [BASH, "-c", _RUN_FILE, "bash", f.as_posix()]
+
+
 def start_command(command: str, cwd: str, session_id: str | None = None,
                   on_line=None) -> Task:
     tid = uuid.uuid4().hex[:8]
     log_path = LOGS / f"task_{tid}.log"
-    proc = spawn([BASH, "-c", command], cwd=cwd)
+    proc = spawn(shell_argv(command, tid), cwd=cwd)
     task = Task(id=tid, command=command, cwd=cwd, session_id=session_id, proc=proc, log_path=log_path)
     TASKS[tid] = task
 

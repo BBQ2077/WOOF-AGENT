@@ -7,7 +7,7 @@ enabled = true
 [settings.servers]
 type = "text"
 default = ""
-label = "伺服器清單（每行一個：名稱 | command 參數… 或 名稱 | http://位址）"
+label = "伺服器清單（每行一個：名稱 | command 參數… 或 名稱 | http://位址；後面可接 | launch=連接埠 程式 參數…，沒開時自動開啟）"
 
 [settings.timeout]
 type = "number"

@@ -18,6 +18,8 @@ LABEL = {
     "nudge": "空回覆補問",
     "truncated": "截斷接續",
     "stall": "停下補推",
+    "draft": "寫到一半的內容",
+    "cut_think": "想到一半的思考",
     "todo_left": "待辦未完成",
     "resume": "中斷後接續",
     "bg_done": "背景指令結束",

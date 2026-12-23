@@ -27,7 +27,7 @@ localStorage.removeItem('woof.perm'); localStorage.removeItem('woof.effortWant')
 const S = {
   draft: {}, follow: true, chatShow: {},
   models: [], vendors: [], backends: [], plugins: [], keys: {}, sessions: [], sid: null, msgs: [],
-  running: new Set(), live: {}, wait: {}, stage: {}, tools: {}, errors: {}, usage: {}, attach: [], plugFilter: '全部', ws: null, approvals: {}, asks: {}, askDone: {}, todos: {}, planOn: {}, gate: {}, subOpen: new Set(), subShut: new Set(), act: {}, groups: [], drag: null,
+  running: new Set(), live: {}, wait: {}, prep: {}, stage: {}, tools: {}, errors: {}, usage: {}, attach: [], plugFilter: '全部', ws: null, approvals: {}, asks: {}, askDone: {}, todos: {}, planOn: {}, gate: {}, subOpen: new Set(), subShut: new Set(), act: {}, groups: [], drag: null,
   modelId: null, workdir: '', tasks: [], queue: {}, srvQ: {}, resumeHide: {}, interrupting: {}, askDraft: {}, askSel: {},
   pins: new Set(JSON.parse(localStorage.getItem('woof.pins') || '[]')),
   profile: null,
@@ -102,7 +102,7 @@ async function attRestore(t) {
 // 對話已經刪掉的附件一起清掉
 async function attPrune(ids) {
   const keys = await attDb('readonly', (st) => st.getAllKeys()) || [];
-  for (const k of keys) if (k !== '__new' && !ids.has(k)) attDb('readwrite', (st) => st.delete(k));
+  for (const k of keys) if (k !== '__new' && !ids.has(k.replace(/^q:/, ''))) attDb('readwrite', (st) => st.delete(k));
 }
 // page：插件頁面的分頁（例如五子棋），這種分頁沒有對話
 const tabNew = (sid, page) => ({ sid: sid || null, page: page || '', msgs: [], follow: true, attach: [], files: [], draft: {}, liveThink: null, top: 0, loaded: false, text: page ? '' : draftGet(sid) });
@@ -128,6 +128,7 @@ function restoreTabs() {
   const stale = Object.keys(DRAFTS).filter((k) => k !== '__new' && !ids.has(k));
   if (stale.length && S.sessions.length) { stale.forEach((k) => delete DRAFTS[k]); try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(DRAFTS)); } catch {} }
   if (S.sessions.length) attPrune(ids);
+  queueRestore();
   const pages = new Set(uiPlugins().map((p) => p.ui.page));
   const tabs = arr.slice(0, TAB_MAX)
     .filter((sid) => !(typeof sid === 'string' && sid.startsWith('page:') && !pages.has(sid.slice(5))))
@@ -1076,12 +1077,17 @@ function actText(ev) {
     case 'run_start': return '開始';
     case 'delta': return ev.kind === 'thinking' || ev.thinking ? '思考中' : '寫回覆中';
     case 'tool_start': return `${ev.name || '工具'} ${brief}`.trim();
+    case 'step_data': return ev.writing ? `正在寫 ${writingName(ev.writing)}` : '';
     case 'tool_output': return '工具輸出中';
     case 'tool_end': return `${ev.name || '工具'} 完成`;
     case 'notice': return String(ev.text || '').slice(0, 60);
     case 'message': return '';
     default: return '';
   }
+}
+// 模型正在寫的工具和檔名
+function writingName(w) {
+  return `${toolSwitchLabel(w.name || '工具')} ${String(w.path || '').split(/[\\/]/).pop()}`.trim();
 }
 function noteAct(ev) {
   const sid = ev.session_id;
@@ -1154,11 +1160,11 @@ function onEvent(ev) {
       break;
     case 'run_start':
       QUEUE_PAUSED.delete(sid);
-      S.running.add(sid); S.live[sid] = { thinking: '', text: '' }; delete S.errors[sid];
+      S.running.add(sid); S.live[sid] = { thinking: '', text: '' }; delete S.errors[sid]; S.prep[sid] = Date.now();
       renderSessions(); if (sid === S.sid) { renderChat(); renderComposer(); renderTaskBar(); }
       break;
     case 'step_wait':   // 每一步送出模型前：記下等待上限，等待中的三個點旁顯示已等幾秒、第幾次重試
-      S.wait[sid] = { t0: Date.now(), first: ev.first_s || 0, idle: ev.idle_s || 0, n: ev.retry || 0, max: ev.retries || 0, retry: null,
+      S.wait[sid] = { t0: Date.now(), seen: Date.now(), first: ev.first_s || 0, idle: ev.idle_s || 0, n: ev.retry || 0, max: ev.retries || 0, retry: null,
         base: ev.first_base || 0, tok: ev.ctx_tok || 0, add: ev.retry_add || 0, got: false };
       if (sid === S.sid) scheduleLive();
       break;
@@ -1175,13 +1181,17 @@ function onEvent(ev) {
       delete S.stage[sid];
       break;
     case 'step_data':   // 模型有送資料（例如在寫工具參數，畫面上沒有字）：等待計時歸零，上限改用「多久沒資料」
-      if (S.wait[sid]) Object.assign(S.wait[sid], { t0: Date.now(), got: true, retry: null });
+      {
+        // 畫面中途重新載入會漏掉 step_wait：補一份，不然整段只剩三個點
+        const w = Object.assign(S.wait[sid] || (S.wait[sid] = { seen: Date.now(), first: 0, idle: 0, n: 0, max: 0 }), { t0: Date.now(), got: true, retry: null });
+        if (ev.writing) w.writing = { ...ev.writing, t0: w.writing && w.writing.n === ev.writing.n ? w.writing.t0 : Date.now() };
+      }
       break;
     case 'run_end':
-      S.running.delete(sid); delete S.live[sid]; delete S.wait[sid];
+      S.running.delete(sid); delete S.live[sid]; delete S.wait[sid]; delete S.prep[sid];
       if (ev.status === 'stopped') (S.errors[sid] = S.errors[sid] || []).push({ stopped: true });
       for (const t of Object.values(S.tools)) if (t.sid === sid && t.running) { t.running = false; t.stopped = ev.status === 'stopped'; }
-      delete S.srvQ[sid];
+      S.srvQ[sid] = (S.srvQ[sid] || []).filter((it) => it.qid);   // 停掉時還沒插進去的話留著，不會不見
       renderSessions(); if (sid === S.sid) { renderChat(); renderComposer(); renderTaskBar(); }
       if (ev.status === 'stopped' && !S.interrupting[sid]) QUEUE_PAUSED.add(sid);
       else { QUEUE_PAUSED.delete(sid); delete S.interrupting[sid]; drainQueue(sid); }
@@ -1189,7 +1199,7 @@ function onEvent(ev) {
       break;
     case 'delta': {
       const l = S.live[sid] || (S.live[sid] = { thinking: '', text: '' });
-      if (S.wait[sid]) Object.assign(S.wait[sid], { t0: Date.now(), got: true, retry: null });
+      if (S.wait[sid]) Object.assign(S.wait[sid], { t0: Date.now(), got: true, retry: null, writing: null }, ev.text ? { seen: Date.now() } : {});
       l[ev.kind] += ev.text;
       // 方案流程的每一步只送 flow_start、不送 run_start：沒記成執行中，畫面就沒有 #live，
       // 每一格都會退回整串重畫（一秒好幾次，點思考框、捲動都卡）。有字在串流就是在跑
@@ -1201,6 +1211,7 @@ function onEvent(ev) {
       break;
     }
     case 'message': {
+      S.prep[sid] = Date.now();
       const target = tabOf(sid);
       if (target && ev.message.id != null && target.msgs.some(m => m.id === ev.message.id)) {
         if (ev.message.role === 'assistant') { delete S.wait[sid]; delete S.live[sid]; if (sid === S.sid) renderChat(); }
@@ -1248,7 +1259,8 @@ function onEvent(ev) {
       const t = S.tools[ev.id] || (S.tools[ev.id] = { sid, name: ev.name });
       Object.assign(t, { running: false, ms: ev.ms, is_error: ev.is_error, output: ev.output, images: ev.images });
       // 工具跑完到下一步送出之間：從現在起算，不把剛才模型輸出、工具執行的時間算成「沒回應」
-      if (S.wait[sid]) Object.assign(S.wait[sid], { t0: Date.now(), got: false, first: 0 });
+      S.prep[sid] = Date.now();
+      if (S.wait[sid]) Object.assign(S.wait[sid], { t0: Date.now(), seen: Date.now(), got: false, first: 0 });
       if (sid === S.sid) renderChat();
       refreshTasks();
       break;
@@ -1334,8 +1346,8 @@ function onEvent(ev) {
       S.todos[sid] = ev.items || []; if (sid === S.sid) renderTaskBar();
       break;
     case 'queue':
-      // 後端排隊的內部通知（例如背景指令結束），這一步結束後送進對話
-      S.srvQ[sid] = (ev.items || []).filter((it) => it.internal);
+      // 後端排隊的內部通知（例如背景指令結束）和等這一步做完再插的話
+      S.srvQ[sid] = ev.items || [];
       if (sid === S.sid) renderQueue();
       break;
     case 'approval_done':
@@ -1394,7 +1406,7 @@ async function refreshState() {
   S.models = st.models; S.vendors = st.vendors || []; S.backends = st.backends || [];
   S.plugins = st.plugins; S.keys = st.keys;
   loadPluginUI();
-  S.running = new Set(st.running);
+  S.running = new Set(st.running); S.srvQ = st.queues || {};
   S.approvals = {}; for (const a of st.approvals || []) S.approvals[a.id] = a;
   if (st.profile) { S.profile = st.profile; if (!S.profList || !S.profList.length) refreshProf(); else renderProf(); }
   renderModelSelect(); renderPlugins(); renderKeys(); renderSessions(); renderComposer();
@@ -2772,7 +2784,7 @@ function goalPrompt() {
 const INTERNAL_LABEL = {
   goal_step: '目標・執行步驟', review_feedback: '審核回饋', review_request: '審核請求', expand_request: '思維拓展',
   plan_request: '方案請求', plan_feedback: '方案回饋', subagent_task: '子代理任務',
-  steps_low: '步數快用完', nudge: '空回覆補問', truncated: '截斷接續', stall: '停下補推', todo_left: '待辦未完成',
+  steps_low: '步數快用完', nudge: '空回覆補問', truncated: '截斷接續', stall: '停下補推', draft: '寫到一半的內容', cut_think: '想到一半的思考', todo_left: '待辦未完成',
   resume: '中斷後接續', bg_done: '背景指令結束',
 };
 const GATE_LABEL = { off: '一般', human: '方案・人工核准', model: '方案・對抗審核', expand: '方案・思維拓展' };
@@ -3336,28 +3348,44 @@ $('#chat').addEventListener('click', (e) => {
 $('#toBottom').onclick = () => { S.follow = true; const c = $('#chat'); c.scrollTo({ top: c.scrollHeight, behavior: 'smooth' }); };
 // 直播區只更新有變的部分：整塊清掉重建時，中途量高度會讓瀏覽器把聊天區的捲動位置往上夾，看起來像卡住滑不下去
 // 思考框：使用者自己往上捲就不再強制捲到底，捲回底部才恢復；使用者自己展開／收合過就照他的
-// 等待中的三個點旁的字：重試倒數，或已等幾秒／上限（超過 5 秒或重試中才顯示）
+// 等待中的三個點旁的字：現在在做什麼、多久了。滿 2 秒就顯示，不讓畫面只剩三個點
 function waitText(sid) {
   const w = S.wait[sid];
   const now = Date.now();
   if (!w) {
     const st = S.stage[sid];
-    return st ? [`${st.text} · ${Math.floor((now - st.t0) / 1000)} 秒`, false] : ['', false];
+    if (st) return [`${st.text} · ${Math.floor((now - st.t0) / 1000)} 秒`, false];
+    // 兩次請求之間（存結果、準備上下文）；在等使用者確認時不算
+    if (!S.running.has(sid) || Object.values(S.approvals).some((a) => a.session_id === sid)) return ['', false];
+    const s = Math.floor((now - (S.prep[sid] || (S.prep[sid] = now))) / 1000);
+    return [s < 2 ? '' : `處理中 · ${s} 秒`, false];
   }
   if (w.retry && now < w.retry.until) {
     return [`暫時失敗：${w.retry.reason} · ${Math.ceil((w.retry.until - now) / 1000)} 秒後重試（${w.retry.n}/${w.retry.max}）`, true];
   }
   if (w.retry) return [`重試中（${w.retry.n}/${w.retry.max}）…`, true];
   const sec = Math.floor((now - w.t0) / 1000);
+  if (w.writing) {   // 在寫工具參數（多半是整份檔案）：寫完才會出現工具卡，先顯示寫到哪
+    const s = Math.floor((now - w.writing.t0) / 1000);
+    if (s < 2) return ['', false];
+    return [`正在寫 ${writingName(w.writing)}${w.writing.chars ? ` · 約 ${w.writing.chars.toLocaleString('en-US')} 字` : ''} · ${s} 秒${sec >= 20 ? `（${sec} 秒沒有新資料）` : ''}`, false];
+  }
   const pre = w.n ? `第 ${w.n}/${w.max} 次重試 · ` : '';
-  if (!pre && sec < 5) return ['', false];
+  // 模型在想但還沒送出文字時，服務商只送「還活著」的訊號，sec 一直歸零：改看畫面上多久沒有新字
+  const l = S.live[sid] || {};
+  const quiet = Math.floor((now - (w.seen || w.t0)) / 1000);
+  if (w.got && sec < 20) {
+    if (!pre && quiet < (l.thinking || l.text ? 5 : 2)) return ['', false];
+    return [`${pre}${l.text ? '模型在回應' : '模型在想'}，文字還沒送來 · ${quiet} 秒`, !!w.n];
+  }
+  if (!pre && sec < 2) return ['', false];
   const act = w.n < w.max ? '重試' : '報錯';
   if (w.got) {   // 模型已經在回（畫面上可能沒字，例如在寫工具參數）：顯示多久沒收到新資料
     return [`${pre}模型在回應，${sec} 秒沒有新資料${w.idle ? `（連續 ${w.idle} 秒沒資料就${act}）` : ''}`, !!w.n];
   }
   const why = w.first && w.base && w.first > w.base
     ? `：基本 ${w.base}${w.tok >= 1000 ? `＋上下文約 ${Math.round(w.tok / 1000)}k token 每千多等 1 秒` : ''}${w.add ? `＋第 ${w.n} 次重試多等 ${w.add}` : ''}` : '';
-  const lim = w.first ? `（${w.first} 秒沒回應就${act}${why}）` : '';
+  const lim = w.first && sec >= 5 ? `（${w.first} 秒沒回應就${act}${why}）` : '';
   return [`${pre}等待回應 ${sec} 秒${lim}`, !!w.n];
 }
 function updateWaitText() {
@@ -3366,7 +3394,12 @@ function updateWaitText() {
   if (el.textContent !== t) el.textContent = t;
   el.classList.toggle('warn', warn);
 }
-setInterval(updateWaitText, 1000);
+setInterval(() => {
+  updateWaitText();
+  // 思考、回覆的下面也要能冒出這一行，不然字停了看起來像卡住
+  const l = S.live[S.sid];
+  if (l && (l.thinking || l.text) && S.wait[S.sid] && !!waitText(S.sid)[0] !== !!$('#live > .waiting')) scheduleLive();
+}, 1000);
 function fillLive(lv) {
   const l = S.live[S.sid] || { thinking: '', text: '' };
   const LT = S.liveThink || (S.liveThink = { sid: S.sid, open: null, pinned: true, top: 0 });
@@ -3374,11 +3407,12 @@ function fillLive(lv) {
   const hasRunningTool = Object.values(S.tools).some((t) => t.sid === S.sid && t.running);
   const wait = $(':scope > .waiting', lv);
   if (!l.thinking && !l.text && !hasRunningTool) {
-    if (!wait) lv.innerHTML = '<div class="waiting"><i></i><i></i><i></i><span class="wtx"></span></div>';
+    if (!wait || lv.children.length > 1) lv.innerHTML = '<div class="waiting"><i></i><i></i><i></i><span class="wtx"></span></div>';
     updateWaitText();
     return;
   }
-  if (wait) wait.remove();
+  const busy = S.wait[S.sid] && waitText(S.sid)[0];
+  if (wait && !busy) wait.remove();
   let d = $(':scope > details.think', lv);
   if (l.thinking) {
     if (!d) {
@@ -3430,6 +3464,15 @@ function fillLive(lv) {
       if (old) { box._len = l.text.length; box._at = now; old.replaceWith(box); } else lv.appendChild(box);
     }
   } else if (old) old.remove();
+  if (busy) {
+    let row = $(':scope > .waiting', lv);
+    if (!row) {
+      row = document.createElement('div'); row.className = 'waiting';
+      row.innerHTML = '<i></i><i></i><i></i><span class="wtx"></span>';
+    }
+    if (lv.lastElementChild !== row) lv.appendChild(row);
+    updateWaitText();
+  }
 }
 let liveRaf = 0;
 // 執行中的工具每秒更新經過時間（只改那個小字，不重畫）
@@ -3491,7 +3534,7 @@ function renderSendState() {
     if (b.dataset.icon !== icon) { b.dataset.icon = icon; b.innerHTML = ico(icon); }
     b.title = title;
   }
-  const steerOn = !!(act && act !== 'steer' && !S.attach.length);
+  const steerOn = !!(act && act !== 'steer');
   const queueOn = !!(act && act !== 'queue');
   if ($('#steerBtn').hidden !== !steerOn) $('#steerBtn').hidden = !steerOn;
   if ($('#queueBtn').hidden !== !queueOn) $('#queueBtn').hidden = !queueOn;
@@ -3613,7 +3656,7 @@ function withFileRefs(text) {
     .map((f) => `（貼上內容 ${fmtBytes(f.bytes)}：${f.path}，用 read_file 讀）`).join(NL);
   return [text, refs].filter((x) => x && x.trim()).join(NL + NL);
 }
-async function send() {
+async function send(soft = false) {
   const text = input.value;
   if (!text.trim() && !S.attach.length && !(S.files || []).length) return;
   if (filesNotReady()) return;
@@ -3629,7 +3672,8 @@ async function send() {
   if (!S.sid) await createSession(m);
   S.follow = true;
   const body = withFileRefs(text);
-  if (!wsSend({ type: 'send', session_id: S.sid, text: body, images: S.attach, files: upFilesOf(S.files) })) return;
+  if (!wsSend({ type: 'send', session_id: S.sid, text: body, images: S.attach, files: upFilesOf(S.files), soft })) return;
+  if (soft) S.softAt = { sid: S.sid, t: Date.now() };
   if (PRE.delete(S.sid)) savePre();
   input.value = ''; S.attach = []; S.files = []; renderAttach(); autosize();
   draftFlush(); if (wasNew) draftPut(null, '');
@@ -3666,7 +3710,7 @@ input.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    busySubmit(e.ctrlKey || e.metaKey);
+    if (!e.repeat) busySubmit(e.ctrlKey || e.metaKey);   // 按著不放不算連按兩下
   }
 });
 
@@ -3713,7 +3757,7 @@ async function renameCurrent() {
   catch (e) { notify('error', '改名失敗', e.message); }
 }
 function showHelp() {
-  const keys = [['Enter', '送出'], ['Shift Enter', '換行'], ['Ctrl N', '新對話'], ['Ctrl K', '搜尋對話'], ['Esc', '關閉選單；執行中按兩下停止'], ['/', '叫出指令選單，↑↓ 選、Enter 執行']];
+  const keys = [['Enter', '送出；執行中＝這一步做完就插'], ['Enter Enter', '執行中連按兩下＝立刻插'], ['Ctrl Enter', '執行中排隊，整個任務做完才送'], ['Shift Enter', '換行'], ['Ctrl N', '新對話'], ['Ctrl K', '搜尋對話'], ['Esc', '關閉選單；執行中按兩下停止'], ['/', '叫出指令選單，↑↓ 選、Enter 執行']];
   modal({
     title: '指令與快捷鍵', wide: true, cancel: '', ok: '知道了',
     body: `<div class="helpgrid"><h5>斜線指令</h5>${SLASH.map(([c, d]) => `<code>${c}</code><span>${esc(slashDesc(c, d))}</span>`).join('')}
@@ -3758,14 +3802,20 @@ const I18N = {
   en: { ph: 'Message… Enter to send, Shift+Enter for newline', busy: 'Running · Enter redirects · Ctrl+Enter queues · Esc stops' },
 };
 // 執行中送出：設定頁選 Enter 的預設動作；另外兩個動作在輸入框右下角以圖示鍵出現
-//   interrupt＝重新導向目前的執行（停掉再送）、steer＝插話（模型馬上停下這一步，帶著這則接著想）、queue＝排隊（這一回合結束後送）
-// Ctrl+Enter 一律排隊；有附圖時插話送不進去，改排隊；輸入框是空的就是停止。
-const BUSY_LABEL = { interrupt: '重新導向', steer: '插話', queue: '排隊' };
-const BUSY_SEND = { interrupt: '重新導向目前的執行', steer: '插話：送進目前回合', queue: '排隊訊息' };
-const BUSY_HINT = { interrupt: '停掉目前的回合，改送這一則', steer: '模型馬上停下這一步，帶著這則接著想；正在跑的工具先跑完、在等的不等了，還沒開始的不跑', queue: '這一回合結束後自動送出' };
-// 預設排隊：執行中送訊息不要再「停掉再送」，也不要直接插進目前回合
-function busyMode() { const v = localStorage.getItem('woof.busy'); return ['queue', 'steer', 'interrupt'].includes(v) ? v : 'steer'; }
-function busyAction() { const m = busyMode(); return m === 'steer' && S.attach.length ? 'queue' : m; }
+//   steer＝插話（等這一步寫完、工具跑完就插，什麼都不丟）、now＝立刻插（馬上停下這一步）、queue＝排隊（整個任務做完才送）、interrupt＝重新導向（停掉再送）
+// 插話還在等的時候再按一次 Enter（輸入框空的）＝立刻插；Ctrl+Enter 一律排隊。
+const BUSY_KEYS = ['steer', 'now', 'queue', 'interrupt'];
+const BUSY_LABEL = { steer: '插話', now: '立刻插', queue: '排隊', interrupt: '重新導向' };
+const BUSY_SEND = { steer: '插話：這一步做完就插', now: '立刻插：打斷這一步', queue: '排隊訊息', interrupt: '重新導向目前的執行' };
+const BUSY_HINT = { steer: '等模型這一步寫完、工具跑完就插進去，不打斷；急的話再按一次 Enter', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
+function busyMode() { const v = localStorage.getItem('woof.busy'); return BUSY_KEYS.includes(v) ? v : 'steer'; }
+const busyAction = busyMode;
+// 立刻插：還在等這一步的話，不等了。剛送出、排隊列還沒回來的那一瞬間也算
+function steerNow() {
+  const sid = S.sid, just = S.softAt && S.softAt.sid === sid && Date.now() - S.softAt.t < 1500;
+  if (!just && !(S.srvQ[sid] || []).some((it) => it.qid && !it.now)) return false;
+  return wsSend({ type: 'steer_now', session_id: sid });
+}
 function redirectMsg() { S.interrupting[S.sid] = true; wsSend({ type: 'stop', session_id: S.sid }); queueMsg(); }
 function pendingAsk() { return Object.values(S.asks).find((a) => a.session_id === S.sid) || null; }
 function busySubmit(ctrl) {
@@ -3780,18 +3830,20 @@ function busySubmit(ctrl) {
     answerAsk(ask.id, typed);
     return;
   }
+  if (!typed && !S.attach.length && !(S.files || []).length) { if (!ctrl) steerNow(); return; }
   if (ctrl) return queueMsg();
   const a = busyAction();
-  if (a === 'steer') return send();
+  if (a === 'steer') return send(true);
+  if (a === 'now') return send();
   if (a === 'interrupt') return redirectMsg();
   return queueMsg();
 }
-$('#steerBtn').onclick = () => { if (!S.attach.length) send(); };
+$('#steerBtn').onclick = () => send(true);
 $('#queueBtn').onclick = () => queueMsg();
 function busyText(l) {
   const m = busyMode();
-  if (l === 'en') return ({ queue: 'Running · Enter queues · Esc stops', steer: 'Running · Enter steers · Ctrl+Enter queues · Esc stops', interrupt: 'Running · Enter redirects · Ctrl+Enter queues · Esc stops' })[m];
-  return ({ queue: '執行中 · Enter 排隊 · Esc 停止', steer: '執行中 · Enter 插話 · Ctrl+Enter 排隊 · Esc 停止', interrupt: '執行中 · Enter 重新導向 · Ctrl+Enter 排隊 · Esc 停止' })[m];
+  if (l === 'en') return ({ queue: 'Running · Enter queues · Esc stops', steer: 'Running · Enter adds after this step · Enter twice interrupts · Ctrl+Enter queues · Esc stops', now: 'Running · Enter interrupts this step · Ctrl+Enter queues · Esc stops', interrupt: 'Running · Enter redirects · Ctrl+Enter queues · Esc stops' })[m];
+  return ({ queue: '執行中 · Enter 排隊 · Esc 停止', steer: '執行中 · Enter 這一步做完就插 · 再按一次立刻插 · Ctrl+Enter 排隊 · Esc 停止', now: '執行中 · Enter 立刻插 · Ctrl+Enter 排隊 · Esc 停止', interrupt: '執行中 · Enter 重新導向 · Ctrl+Enter 排隊 · Esc 停止' })[m];
 }
 function uiLang() { return localStorage.getItem('woof.lang') === 'en' ? 'en' : 'zh'; }
 function slashDesc(c, d) { return uiLang() === 'en' ? (SLASH_EN[c] || d) : d; }
@@ -3916,7 +3968,26 @@ function i18nApply() {
   if (en) i18nObs.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: I18N_ATTRS });
 }
 
-// ---- 排隊訊息：執行中按 Enter 先排隊，這一步結束後依序送出；Ctrl+Enter 直接插入
+// ---- 排隊訊息：整個任務做完依序送出。存一份在本機（IndexedDB，跟附件同一個），重新載入、重開 WOOF 都還在
+function queueSave(sid) {
+  const q = (S.queue[sid] || []).slice();
+  if (q.length) attDb('readwrite', (st) => st.put(q, `q:${sid}`)); else attDb('readwrite', (st) => st.delete(`q:${sid}`));
+}
+async function queueRestore() {
+  if (PANE2) return;
+  for (const k of await attDb('readonly', (st) => st.getAllKeys()) || []) {
+    if (!String(k).startsWith('q:')) continue;
+    const sid = k.slice(2), s = S.sessions.find((x) => x.id === sid);
+    const old = s && await attDb('readonly', (st) => st.get(k));
+    if (!old || !old.length) continue;
+    S.queue[sid] = [...old, ...(S.queue[sid] || [])];
+    if ((s.engine_state || {}).interrupted) QUEUE_PAUSED.add(sid);   // 上次是中途斷掉的：不自己送，等你按送出或接著做完
+  }
+  renderQueue();
+  while (!S.ws || S.ws.readyState !== 1) await new Promise((ok) => setTimeout(ok, 300));
+  await refreshState().catch(() => {});
+  resumeQueuedSends();
+}
 function queueMsg() {
   if (!S.sid) return;
   const text = input.value.trim();
@@ -3926,26 +3997,45 @@ function queueMsg() {
     text: withFileRefs(text), draft: input.value, images: S.attach.slice(),
     files: upFilesOf(S.files), draftFiles: (S.files || []).slice(),
   });
-  input.value = ''; S.attach = []; S.files = []; renderAttach(); autosize(); renderQueue(); draftFlush();
+  input.value = ''; S.attach = []; S.files = []; renderAttach(); autosize(); renderQueue(); draftFlush(); queueSave(S.sid);
 }
 function renderQueue() {
   const box = $('#queueBox'); if (!box) return;
   const q = (S.sid && S.queue[S.sid]) || [];
   const sq = (S.sid && S.srvQ[S.sid]) || [];
   box.hidden = !q.length && !sq.length;
-  const run = S.sid && S.running.has(S.sid);
+  const run = isBusy(S.sid);
   const n = q.length + sq.length;
   // 內部通知（系統產生，不是你打的字）：標「內部」，只看不改；這一步結束後送進對話
+  // 等這一步做完再插的話：右邊可以立刻插、放回輸入框改、刪掉
   const sqh = sq.map((it) => {
+    if (it.qid) {
+      return `<div class="qitem"><span class="qt" title="${esc(it.text || '')}">${esc(it.text || '（圖片）')}</span>`
+        + `<span class="qhint">${it.now ? '馬上插進去' : run ? '這一步做完就插' : '還沒送出'}</span>`
+        + (it.now ? '' : `<span class="btn" data-qnow title="${run ? '不等了，馬上打斷這一步（輸入框空的時候按 Enter 也可以）' : '現在送出'}">${run ? '立刻插' : '送出'}</span>`
+          + (it.plain ? `<span class="ib" data-sedit="${it.qid}" title="編輯（放回輸入框）">${ico('edit')}</span>` : '')
+          + `<span class="ib" data-sdel="${it.qid}" title="刪除">${ico('trash')}</span>`) + '</div>';
+    }
     const first = (String(it.text || '').split(NL).find((l) => l.trim()) || '');
     return `<div class="qitem internal" title="${esc(it.text || '')}"><span class="itag">內部</span><span class="ilabel">${esc(INTERNAL_LABEL[it.internal] || it.internal)}</span><span class="qt">${esc(first)}</span><span class="qhint">這一步結束後送進對話</span></div>`;
   }).join('');
-  box.innerHTML = n ? `<div class="qhd">${n} 個排隊中<small>${run ? '這一回合結束後依序送出' : '馬上送出'}</small></div>` + sqh + q.map((it, i) => `<div class="qitem"><span class="qt" title="${esc(it.text || '')}">${esc(it.text || '（圖片）')}</span>`
+  box.innerHTML = n ? `<div class="qhd">${n} 個排隊中</div>` + sqh + q.map((it, i) => `<div class="qitem"><span class="qt" title="${esc(it.text || '')}">${esc(it.text || '（圖片）')}</span>`
+    + `<span class="qhint">${run ? '整個任務做完才送' : QUEUE_PAUSED.has(S.sid) ? '還沒送出' : '馬上送出'}</span>`
+    + `<span class="btn" data-qins="${i}" title="${run ? '改成這一步做完就插進去' : '現在送出'}">${run ? '改成插話' : '送出'}</span>`
     + `<span class="ib" data-qedit="${i}" title="編輯（放回輸入框）">${ico('edit')}</span>`
-    + (run && !(it.images || []).length ? `<span class="ib" data-qins="${i}" title="插話：立即送進目前回合">${ico('steer')}</span>` : '')
     + `<span class="ib" data-qdel="${i}" title="刪除">${ico('trash')}</span></div>`).join('') : '';
 }
+// 還沒插進去的話拿掉；要改就放回輸入框。剛好已經送進去就不動
+async function softDrop(sid, qid, edit) {
+  const it = (S.srvQ[sid] || []).find((x) => x.qid === qid); if (!it) return;
+  const r = await api('POST', `/api/sessions/${sid}/steer_drop`, { qid });
+  if (!r.ok) { notify('info', '這句已經送進去了'); return; }
+  if (edit && S.sid === sid) { input.value = [input.value, it.text].filter(Boolean).join(NL + NL); autosize(); draftFlush(); input.focus(); }
+}
 $('#queueBox').addEventListener('click', (e) => {
+  const sd = e.target.closest('[data-sdel]'), se = e.target.closest('[data-sedit]');
+  if (e.target.closest('[data-qnow]')) { steerNow(); return; }
+  if (sd || se) { softDrop(S.sid, sd ? sd.dataset.sdel : se.dataset.sedit, !!se).catch((err) => notify('error', '沒有改到', err.message)); return; }
   const sid = S.sid, q = (sid && S.queue[sid]) || [];
   const ins = e.target.closest('[data-qins]'), del = e.target.closest('[data-qdel]'), ed = e.target.closest('[data-qedit]');
   if (ed) {
@@ -3956,18 +4046,18 @@ $('#queueBox').addEventListener('click', (e) => {
       S.files = [...(S.files || []), ...(it.draftFiles || it.files || [])];
       renderAttach(); autosize(); draftFlush(); input.focus();
     }
-    renderQueue();
+    renderQueue(); queueSave(sid);
     return;
   }
   if (ins) { sendQueued(sid, q[Number(ins.dataset.qins)]); return; }
-  if (del) { q.splice(Number(del.dataset.qdel), 1); renderQueue(); }
+  if (del) { q.splice(Number(del.dataset.qdel), 1); renderQueue(); queueSave(sid); }
 });
 const QUEUE_TIMERS = new Map(), QUEUE_PAUSED = new Set();
 function sendQueued(sid, it) {
   const q = S.queue[sid];
   if (!it || !q || !q.includes(it)) return false;
-  if (!wsSend({ type: 'send', session_id: sid, text: it.text, images: it.images || [], files: it.files || [] })) return false;
-  q.splice(q.indexOf(it), 1);
+  if (!wsSend({ type: 'send', session_id: sid, text: it.text, images: it.images || [], files: it.files || [], soft: true })) return false;
+  q.splice(q.indexOf(it), 1); queueSave(sid);
   if (sid === S.sid) renderQueue();
   return true;
 }
@@ -4118,12 +4208,14 @@ function mcpDirectory(tools, row, servers) {
       ${[['lazy','按需連線'],['always','持續連線'],['off','停用']].map(([v,label])=>`<option value="${v}" ${mode===v?'selected':''}>${label}</option>`).join('')}
       </select><button class="btn sm" data-mcp-rm="${esc(key)}">移除</button></div>` : '';
     const sync = s?.enabled ? `<div class="mcp-sync"><button class="btn sm" data-mcp-sync="${esc(key)}">讀取工具清單</button><small>只連線更新本機清單，不使用模型。</small></div>` : '';
+    const app = s?.enabled ? `<div class="mcp-app"><b>要先開的程式</b><small>有些服務要等另一個程式開著才能用。填好後，模型呼叫時發現沒開，WOOF 會自動開啟、等它就緒再執行；閒置 5 分鐘或關掉 WOOF 時，Blender 會先自動存檔再關閉，其他程式有沒存的檔案會先問你。你自己開的不會被關。留白就不自動開。</small>
+      <div><input class="mono" data-app-cmd aria-label="${esc(key)} 要先開的程式" placeholder="完整路徑和參數，有空格用雙引號包起來" value="${esc(s.launch?.command || '')}"><input class="mono" data-app-port inputmode="numeric" maxlength="5" aria-label="${esc(key)} 連接埠" placeholder="連接埠" value="${esc(String(s.launch?.port || ''))}"><button class="btn sm" data-mcp-app="${esc(key)}">儲存</button></div></div>` : '';
     const body = items.map(t => {
       const card = s?.catalog?.cards?.[t.name];
       const info = card ? `<div class="mcp-cardline"><b>${esc(card.group)}</b> · ${esc(card.summary)}<small>${esc(card.keywords)}</small></div>` : '';
       return `<div class="mcp-item">${row(t)}${info}</div>`;
     }).join('');
-    return `<div class="mcp-group" data-source="${esc(key)}"><details>${summary}${sync}${mcpCatalogPanel(s)}${body || (s?.enabled === false ? '' : '<div class="mcp-hint">讀取清單後就能離線查詢。</div>')}</details>${controls}</div>`;
+    return `<div class="mcp-group" data-source="${esc(key)}"><details>${summary}${sync}${app}${mcpCatalogPanel(s)}${body || (s?.enabled === false ? '' : '<div class="mcp-hint">讀取清單後就能離線查詢。</div>')}</details>${controls}</div>`;
   });
   return `<div class="mcp-dir${servers ? ' mcp-manage' : ''}"><div class="mcp-find"><input type="search" aria-label="搜尋 MCP 伺服器或工具" placeholder="搜尋伺服器、工具或功能"><small>${parts.length} 個伺服器</small></div>${parts.join('')}<div class="mcp-hint" hidden>找不到相符的伺服器或工具</div></div>`;
 }
@@ -6564,7 +6656,7 @@ const SET_Q = {
     ['snpSet', '還原設定', '保留 天數 上限 自動存 整理'],
   ],
   general: [
-    ['gBusy', '執行中按 Enter', '打斷 插話 排隊 interrupt steer queue'],
+    ['gBusy', '執行中按 Enter', '打斷 插話 立刻插 排隊 interrupt steer queue'],
     ['gWorkdir', '預設工作目錄', '工作目錄 資料夾 路徑'],
     ['gTerm', '終端機', 'shell 終端機 Git Bash PowerShell 命令提示字元'],
     ['gPreview', '可預覽資料夾', '預覽 圖片 資料夾 allowed_dirs'],
@@ -6983,7 +7075,7 @@ async function pfSave(auto) {
   } catch (e) { const d = $('#pfDirty'); if (d) d.innerHTML = `<span class="qerr">沒存到：${esc(e.message)}</span>`; }
 }
 // ---- 壓縮（設定存在 context 插件，儲存後插件會重新載入）
-const CMP_KEYS = ['window', 'trigger', 'wait_at', 'tail_tokens', 'summary_tokens', 'recap_items', 'quote_count', 'quote_tokens', 'quote_each_chars', 'quote_reply_chars'];
+const CMP_KEYS = ['window', 'trigger', 'wait_at', 'tail_tokens', 'summary_tokens', 'quote_count', 'quote_tokens', 'quote_each_chars', 'quote_reply_chars'];
 // 壓縮用的上下文大小（設定頁填的）；0＝照模型。用量圈、上下文面板都用它算百分比
 async function loadCtxCap() {
   try { const p = (await api('GET', '/api/plugins')).find((r) => r.name === 'context'); S.ctxOn = !!(p && p.enabled); S.ctxCap = p && p.enabled ? Number((p.settings || {}).window) || 0 : 0; }
@@ -7029,7 +7121,6 @@ async function renderCompressSec(box) {
     <div class="card cmp">
       ${row('c-tail', '原樣保留多少', '壓縮後最近的訊息原樣保留多少 token（1000 到 200000），照模型實際算法校正過，最多上下文的 25%。至少留最後一步，不拆開工具呼叫和結果。', num('tail_tokens', 1000, 200000, 'token', 'wide'))}
       ${row('c-sum', '摘要上限', '摘要最多幾 token（1000 到 30000）。這是保險，不是目標：各段不設字數，事情簡單就短。再壓縮時模型只改有變的行，沒變的程式原樣保留；超過上限才縮做完很久的事。摘要加原樣保留超過上下文一半時，這次才自動壓低並通知。', num('summary_tokens', 1000, 30000, 'token', 'wide'))}
-      ${row('c-recap', '回顧條數', '摘要裡「回顧」最多幾條（3 到 50）。一條一件事，寫你為什麼要做、怎麼糾正、最後怎麼定。超過時把最舊的幾條併成一條階段，前後關聯會留著。', num('recap_items', 3, 50, '條'))}
       ${row('c-quote', '附幾則原話', '摘要後面照抄你最近幾則原話（0 到 20，0＝不附）。更早的寫進摘要，原文用 session_search 查得到。', num('quote_count', 0, 20, '則'))}
       ${row('c-quotetok', '原話上限', '附的原話合計最多幾 token（0 到 20000）。', num('quote_tokens', 0, 20000, 'token', 'wide'))}
       ${row('c-quoteeach', '單則原話上限', '單則原話最多幾字（100 到 20000）。超過只附開頭和結尾（例如直接貼文件），中間註明用 session_search 查全文。', num('quote_each_chars', 100, 20000, '字', 'wide'))}
@@ -7451,8 +7542,8 @@ function renderAux(box) {
 // ---- 一般
 function renderGeneral(box) {
   box.innerHTML = `<div class="card">
-    <div class="frow" data-f="gBusy"><div><b>執行中按 Enter</b><small>模型還在跑時送出新訊息的預設動作。另外兩種在輸入框右下角有圖示鍵；Ctrl+Enter 一律排隊</small></div>
-      <div class="seg">${['interrupt', 'steer', 'queue'].map((v) => `<b class="${busyMode() === v ? 'on' : ''}" data-busy="${v}" title="${BUSY_HINT[v]}">${BUSY_LABEL[v]}</b>`).join('')}</div></div>
+    <div class="frow" data-f="gBusy"><div><b>執行中按 Enter</b><small>模型還在跑時送出新訊息的預設動作。插話還在等的時候，再按一次 Enter 就立刻插；Ctrl+Enter 一律排隊</small></div>
+      <div class="seg">${BUSY_KEYS.map((v) => `<b class="${busyMode() === v ? 'on' : ''}" data-busy="${v}" title="${BUSY_HINT[v]}">${BUSY_LABEL[v]}</b>`).join('')}</div></div>
     <div class="frow" data-f="gWorkdir"><div><b>預設工作目錄</b><small>新對話的工作目錄。每個對話可以在輸入框下方的資料夾或右側「檔案」另外換。</small></div><input data-g="workdir" value="${esc(S.cfg.workdir)}" class="mono"></div>
     <div class="frow" data-f="gRetry"><div><b>API 失敗自動重試</b><small>連線中斷、逾時、5xx、限流時等一下重送同一步（3、6、12…秒，最多 60 秒），用完才換備用模型或報錯。0＝不重試。</small></div><div class="fctl"><input data-g="api_retries" type="number" min="0" max="10" step="1" value="${esc(String(S.cfg.api_retries ?? 3))}" class="num"><span class="unit">次</span></div></div>
     <div class="frow" data-f="gFirstTimeout"><div><b>等待回應</b><small>送出後等模型第一筆資料最多幾秒，上下文每 1000 token 再多等 1 秒（200k 上下文＝再加 200 秒）。逾時照上面的次數重試。會先想很久又不傳思考過程的模型要調大。0＝不限。</small></div><div class="fctl"><input data-g="first_timeout" type="number" min="0" max="3600" step="10" value="${esc(String(S.cfg.first_timeout ?? 60))}" class="num"><span class="unit">秒</span></div></div>
@@ -8226,6 +8317,17 @@ async function loadMcp() {
         notify('ok','工具清單已更新',`${r.count} 個工具`);
       } catch (err) { notify('error','讀取未完成',err.message); }
       await loadMcp();
+      return;
+    }
+    const save = e.target.closest('[data-mcp-app]');
+    if (save && !save.disabled) {
+      const row = save.parentElement, command = row.querySelector('[data-app-cmd]').value.trim();
+      save.disabled = true;
+      try {
+        await api('POST','/api/mcp/'+encodeURIComponent(save.dataset.mcpApp),{launch:{command, port:row.querySelector('[data-app-port]').value.trim()}});
+        notify('ok', command ? '已儲存，沒開時會自動開啟' : '已改成不自動開啟', save.dataset.mcpApp);
+        await loadMcp();
+      } catch (err) { notify('error','未儲存',err.message); save.disabled = false; }
       return;
     }
     const run = e.target.closest('[data-catalog]');

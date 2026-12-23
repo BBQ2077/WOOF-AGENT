@@ -31,7 +31,7 @@ from ..config import DATA
 from ..loader import REG
 from ..prompts import get as _P
 from .. import redact as _redact
-from .. import cachediag, refusal
+from .. import cachediag, refusal, writing
 
 log = logging.getLogger("woof.agent")
 
@@ -1114,26 +1114,94 @@ def restore_steer() -> list[str]:
 
 def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) -> None:
     """執行中排隊的訊息：使用者插話，或內部通知（例如背景指令結束，meta 帶 internal）。
+    meta 帶 soft＝不打斷，等這一步寫完、工具跑完再送；沒帶＝馬上收掉這一步。
     這一步結束後才寫進資料庫，順序才對；排隊期間同步存在磁碟。"""
     with _steer_lock:
         _steer.setdefault(session_id, []).append({"blocks": blocks, "meta": meta})
         _save_steer()
-    if not (meta or {}).get("internal"):
+    m = meta or {}
+    if m.get("internal"):
+        return
+    if not m.get("soft"):
+        _cut_now(session_id)
+    _wake(session_id, bool(m.get("soft")))
+
+
+def _urgent(it: dict) -> bool:
+    """要馬上打斷的插話（內部通知、等這一步做完再插的都不算）。"""
+    m = it.get("meta") or {}
+    return not m.get("internal") and not m.get("soft")
+
+
+def queue_items(session_id: str) -> list[dict]:
+    """畫面上輸入框上方那排：內部通知，和等這一步做完再插的話。"""
+    out = []
+    for it in peek_steer(session_id):
+        m = it.get("meta") or {}
+        texts = [b.get("text", "") for b in it["blocks"] if b.get("type") == "text"]
+        if m.get("internal"):
+            out.append({"text": texts[0] if texts else "", "internal": m["internal"]})
+        elif m.get("qid"):
+            out.append({"text": texts[-1] if texts else "", "qid": m["qid"], "now": not m.get("soft"),
+                        "plain": len(it["blocks"]) == 1 and bool(texts)})
+    return out
+
+
+def all_queues() -> dict[str, list[dict]]:
+    with _steer_lock:
+        sids = list(_steer)
+    return {sid: q for sid in sids if (q := queue_items(sid))}
+
+
+def hurry_steer(session_id: str) -> bool:
+    """「立刻插」：還在等的話不等了，馬上打斷這一步。已經送進去就什麼都不做。"""
+    with _steer_lock:
+        hit = [it for it in _steer.get(session_id, []) if (it.get("meta") or {}).get("soft")]
+        for it in hit:
+            it["meta"] = {k: v for k, v in it["meta"].items() if k not in ("soft", "held")}
+        if hit:
+            _save_steer()
+    if hit:
         _cut_now(session_id)
         _wake(session_id)
+    return bool(hit)
+
+
+def drop_steer(session_id: str, qid: str) -> bool:
+    """拿掉一則還沒送進去的話；已經送進去回 False。"""
+    with _steer_lock:
+        q = _steer.get(session_id, [])
+        left = [it for it in q if (it.get("meta") or {}).get("qid") != qid]
+        if len(left) == len(q):
+            return False
+        _steer[session_id] = left
+        _save_steer()
+        return True
+
+
+def hold_steer(session_id: str) -> None:
+    """回合被停掉或出錯：還在等的話留著，使用者按送出、或下次送訊息時才送，重開程式也不自己送。"""
+    with _steer_lock:
+        for it in _steer.get(session_id, []):
+            if (it.get("meta") or {}).get("soft"):
+                it["meta"] = {**it["meta"], "held": True}
+        _save_steer()
+
 
 # 工具在等東西（process wait、前景指令）時掛的叫醒鈴：使用者插話就響，工具馬上不等了，不用自己一直查
 _WAKE: dict[str, set] = {}
 
 
-def _wake(session_id: str) -> None:
+def _wake(session_id: str, soft: bool = False) -> None:
     with _steer_lock:
         bells = list(_WAKE.get(session_id, ()))
     try:
         here = asyncio.get_running_loop()
     except RuntimeError:
         here = None
-    for lp, ev in bells:
+    for lp, ev, soft_ok in bells:
+        if soft and not soft_ok:
+            continue
         if lp is here:
             ev.set()
         else:
@@ -1141,16 +1209,18 @@ def _wake(session_id: str) -> None:
 
 
 class steer_bell:
-    """with steer_bell(sid) as ev：這段期間使用者插話，ev 就被設起來（已經有插話在排隊的話一開始就是設起來的）。"""
+    """with steer_bell(sid) as ev：這段期間使用者插話，ev 就被設起來（已經有插話在排隊的話一開始就是設起來的）。
+    soft=True 給單純在等的工具用：不急的插話也叫醒它，停止等待不會弄丟東西。"""
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(self, session_id: str, soft: bool = False) -> None:
         self.sid = session_id
-        self.item = (asyncio.get_running_loop(), asyncio.Event())
+        self.item = (asyncio.get_running_loop(), asyncio.Event(), soft)
 
     def __enter__(self) -> asyncio.Event:
         with _steer_lock:
             _WAKE.setdefault(self.sid, set()).add(self.item)
-            queued = any(not (it.get("meta") or {}).get("internal") for it in _steer.get(self.sid, []))
+            queued = any(_urgent(it) or (self.item[2] and not (it.get("meta") or {}).get("internal"))
+                         for it in _steer.get(self.sid, []))
         if queued:
             self.item[1].set()
         return self.item[1]
@@ -1206,13 +1276,16 @@ def pop_steer(session_id: str) -> list[dict]:
         out = _steer.pop(session_id, [])
         if out:
             _save_steer()
+        for it in out:   # 排隊用的記號不寫進對話
+            if it.get("meta"):
+                it["meta"] = {k: v for k, v in it["meta"].items() if k not in ("soft", "qid", "held")}
         return out
 
 
 def _user_steer_waiting(session_id: str) -> bool:
-    """排隊裡有使用者自己打的插話（內部通知如子代理回報不算，那些等這一步寫完再送）。"""
+    """排隊裡有要馬上打斷的插話（內部通知、不急的插話不算，那些等這一步寫完再送）。"""
     with _steer_lock:
-        return any(not (it.get("meta") or {}).get("internal") for it in _steer.get(session_id, ()))
+        return any(_urgent(it) for it in _steer.get(session_id, ()))
 
 
 async def flush_steer(session_id: str, emit) -> bool:
@@ -1280,6 +1353,8 @@ def history(session_id: str) -> list[dict]:
     is_child = bool((store.get_session(session_id) or {}).get("parent"))
     for i, m in enumerate(rows):
         content, meta = m["content"], m.get("meta") or {}
+        if m["role"] == "assistant" and meta.get("steered") and all(b.get("type") == "thinking" for b in content):
+            continue   # 只有半截思考：畫面上看得到，送出去會變成空訊息；內容由下一則 cut_think 帶給模型
         kind = meta.get("internal") if m["role"] == "user" else None
         tag = m["role"] == "user" and int(m["id"]) >= tag_from
         # 訊息前後加標記，模型才分得出是誰說的、到哪結束（插話、回報接在工具結果後面，不標會被當成工具輸出）。存的原文不變
@@ -1562,6 +1637,8 @@ async def run_model_loop(ctx: TurnContext) -> None:
         if max_steps >= 20 and _step == max_steps - 5:
             # 快到步數上限：先提醒模型收尾，不要做到一半被硬切
             await _add_internal(ctx, "steps_low", _P("steps_low", left=5, total=max_steps))
+        if _step:   # 剛才壓縮、補問的時候送到的話：這一步就帶進去，不用再等一步
+            await flush_steer(ctx.session_id, ctx.emit)
         system = await system_for(ctx)
         sig0 = req_sig(ctx.session_id)
         hist = history(ctx.session_id)
@@ -1602,6 +1679,8 @@ async def run_model_loop(ctx: TurnContext) -> None:
         await ctx.emit({"type": "step_wait", "session_id": ctx.session_id, "first_s": first_s, "idle_s": idle_s,
                         "first_base": wait_limits(0)[0], "ctx_tok": est_tok, "retry_add": retry_extra() * api_retry if first_s else 0,
                         "retry": api_retry, "retries": api_retries()})
+        writer = None   # 正在寫的工具參數（woof.writing）：中途被收掉時存成草稿
+        w_key = None   # 畫面上顯示的「正在寫哪個工具、哪個檔」
         t_data = 0.0   # 上次送 step_data 的時間：模型在寫工具參數這種畫面上看不到字的資料，也讓畫面知道它有在動
         tmo = None
         got = False   # 收到過模型的資料了沒（服務商自己的提示不算）
@@ -1625,9 +1704,11 @@ async def run_model_loop(ctx: TurnContext) -> None:
                     lim = idle_s if got else first_s
                     # 有任何資料（含 alive：工具參數之類不會變成字的）就重新起算；服務商在限流等待、換 key 時多給 60 秒
                     tmo.reschedule(now + lim + (60 if t == "notice" else 0) if lim else None)
-                    if t not in ("text_delta", "thinking_delta", "usage", "notice") and now - t_data >= 2:
-                        t_data = now
-                        await ctx.emit({"type": "step_data", "session_id": ctx.session_id})
+                    w, writer = ev.get("writing"), ev.get("writer") or writer
+                    key = (w["n"], w["path"]) if w else w_key
+                    if t not in ("text_delta", "thinking_delta", "usage", "notice") and (now - t_data >= 2 or key != w_key):
+                        t_data, w_key = now, key
+                        await ctx.emit({"type": "step_data", "session_id": ctx.session_id} | ({"writing": w} if w else {}))
                     if t_first is None and t in ("text_delta", "thinking_delta"):
                         t_first = time.time()
                     if t in ("text_delta", "thinking_delta"):
@@ -1663,8 +1744,10 @@ async def run_model_loop(ctx: TurnContext) -> None:
             if not (cut_it["cut"] and asyncio.current_task().uncancel() == 0):
                 if text_buf["thinking"]:
                     partial.append({"type": "thinking", "text": text_buf["thinking"]})
-                if text_buf["text"]:
-                    partial.append({"type": "text", "text": text_buf["text"] + "\n\n（已停止）"})
+                drafts = writer.save(ctx.session_id) if writer else []
+                if text_buf["text"] or drafts:
+                    note = "（已停止）" + (f"\n\n還沒執行的內容已存成草稿：\n{writing.lines(drafts)}" if drafts else "")
+                    partial.append({"type": "text", "text": (text_buf["text"] + "\n\n" + note).strip()})
                 if partial:
                     m = store.add_message(ctx.session_id, "assistant", partial, {"model": ctx.model_cfg["id"], "stopped": True})
                     await ctx.emit({"type": "message", "session_id": ctx.session_id, "message": m})
@@ -1739,14 +1822,22 @@ async def run_model_loop(ctx: TurnContext) -> None:
                      (t_first - t_req) * 1000 if t_first else None)
         api_retry = big_retry = 0
         if cut:
-            part = []
+            part, thought = [], text_buf["thinking"].strip()
+            if thought:
+                part.append({"type": "thinking", "text": text_buf["thinking"]})
             if text_buf["text"].strip():
-                if text_buf["thinking"]:
-                    part.append({"type": "thinking", "text": text_buf["thinking"]})
                 part.append({"type": "text", "text": text_buf["text"]})
             if part:
                 m = store.add_message(ctx.session_id, "assistant", part, {"model": ctx.model_cfg["id"], "steered": True})
                 await ctx.emit({"type": "message", "session_id": ctx.session_id, "message": m})
+            if thought:   # 沒寫完的思考沒有簽章，服務商不收：改用文字交給模型，不用從頭想
+                if len(thought) > 24000:
+                    thought = "…" + thought[-24000:]
+                await _add_internal(ctx, "cut_think", _P("cut_think", thinking=thought))
+            if drafts := writer.save(ctx.session_id) if writer else []:
+                last = drafts[-1]
+                tail = "" if last["done"] else f"最後一個寫到這裡：「…{last['tail']}」\n"
+                await _add_internal(ctx, "draft", _P("draft", files=writing.lines(drafts), tail=tail))
             await flush_steer(ctx.session_id, ctx.emit)
             continue
         if final is None:
@@ -1880,6 +1971,7 @@ async def run_turn(session_id: str, blocks: list[dict], emit: Emit) -> None:
         es = dict((store.get_session(session_id) or session).get("engine_state") or {})
         es["told"] = told
         session = store.update_session(session_id, engine_state=es) or session
+    await flush_steer(session_id, emit)   # 上一回合停掉時還沒送的話：排在這一則前面
     m = store.add_message(session_id, "user", blocks, {"note": note} if note else None)
     await emit({"type": "message", "session_id": session_id, "message": m})
     s_clr = clear_interrupted(session_id)

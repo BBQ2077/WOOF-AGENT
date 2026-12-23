@@ -33,6 +33,7 @@ openai = lazy_module("openai")
 from woof import cachediag, caps, limits, refusal, tokens
 from woof.keypool import reset_at as _reset_at
 from woof.agent.loop import load_image_b64, new_call_id, sdk_retries
+from woof.writing import Writing
 
 _RETRY_STATUS = {401, 402, 403, 429}
 
@@ -752,12 +753,12 @@ class OpenAICompat:
         usage = None
         finish = native = refused = ""
         resp = await client.chat.completions.create(**kw)
-        alive = 0.0
+        alive, writing = 0.0, Writing()
         try:
             async for chunk in resp:
                 if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
                     alive = time.monotonic()
-                    yield {"type": "alive"}
+                    yield writing.event()
                 if getattr(chunk, "usage", None):
                     usage = chunk.usage
                 if not chunk.choices:
@@ -796,6 +797,8 @@ class OpenAICompat:
                         c["name"] = name   # 名字是整段送來的，有的服務每段都重送一次，用覆寫不用接
                     if tc.function and tc.function.arguments:
                         c["args"] += tc.function.arguments
+                    if writing.feed(slot, c["name"], (tc.function.arguments if tc.function else "") or ""):
+                        yield writing.event()
         finally:
             await _close(resp)   # 中途收掉（插話、停止）時關掉連線，伺服器那邊才會停下，不會在背景繼續生成
 
@@ -893,12 +896,12 @@ class OpenAICompat:
         # 以實際獲接受的參數比對前綴，避免把 context 降級誤判為下一次的參數變更。
         cachediag.record(kw["model"], system, kw.get("tools"), inp,
                          {k: v for k, v in kw.items() if k not in ("instructions", "input", "tools", "stream")})
-        alive = 0.0
+        alive, writing = 0.0, Writing()
         try:
             async for ev in resp:
                 if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
                     alive = time.monotonic()
-                    yield {"type": "alive"}
+                    yield writing.event()
                 kind = _get(ev, "type", "")
                 if kind == "response.output_text.delta":
                     d = _get(ev, "delta") or ""
@@ -921,6 +924,8 @@ class OpenAICompat:
                     if it is not None:
                         if kind.endswith(".delta"):
                             it["arguments"] = it.get("arguments", "") + (_get(ev, "delta") or "")
+                            if writing.feed(_get(ev, "item_id"), it.get("name") or "", _get(ev, "delta") or ""):
+                                yield writing.event()
                         elif _get(ev, "arguments") is not None:
                             it["arguments"] = _get(ev, "arguments")
                 elif kind in ("response.completed", "response.incomplete"):

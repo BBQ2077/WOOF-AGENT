@@ -46,12 +46,6 @@ type = "number"
 default = 1500
 label = "附的原話合計最多幾 token"
 
-[settings.recap_items]
-in_settings = "compress"
-type = "number"
-default = 8
-label = "摘要裡「回顧」最多幾條（3 到 50）：超過時，最舊的幾條併成一條階段，最近的保持完整"
-
 [settings.quote_each_chars]
 in_settings = "compress"
 type = "number"

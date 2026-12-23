@@ -3832,6 +3832,7 @@ class SteerCutsStep(unittest.TestCase):
         self.calls = calls = []
         self.closed = closed = []
         self.ran = ran = []
+        self.extra = {}
 
         class Slow:
             mode = ""
@@ -3848,6 +3849,13 @@ class SteerCutsStep(unittest.TestCase):
                     finally:
                         closed.append(n)
                     return
+                if Slow.mode == "think" and n == 1:
+                    yield {"type": "thinking_delta", "text": "想到一半的內容"}
+                    Slow.started.set()
+                    await asyncio.sleep(Slow.think_s)
+                    yield {"type": "text_delta", "text": "寫完了"}
+                    yield {"type": "message", "content": [{"type": "text", "text": "寫完了"}]}
+                    return
                 if Slow.mode == "tools" and n == 1:
                     yield {"type": "message", "content": [
                         {"type": "tool_call", "id": "a1", "name": "echo", "args": {"x": 1}},
@@ -3862,7 +3870,7 @@ class SteerCutsStep(unittest.TestCase):
             from woof.agent import loop as lp
 
             ran.append(args["x"])
-            lp.push_steer(ctx.session_id, [{"type": "text", "text": "先別做了"}], {"steer": True})
+            lp.push_steer(ctx.session_id, [{"type": "text", "text": "先別做了"}], {"steer": True} | self.extra)
             return {"output": "echo ok"}
 
         REG.config = {"models": [{"id": "S", "provider": "slow", "label": "S"}], "default_model": "S"}
@@ -3909,6 +3917,86 @@ class SteerCutsStep(unittest.TestCase):
         self.assertEqual(tool[0]["output"], "echo ok")
         self.assertIn("沒有執行", tool[1]["output"])
         self.assertIn("先別做了", json.dumps(self.calls[1], ensure_ascii=False))
+
+    def test_soft_waits_for_step_and_tools(self):
+        """等這一步做完再插：同一步的工具照樣全部跑完，下一步就看到。"""
+        self.extra = {"soft": True, "qid": "q1"}
+        sid, _ = self._run("tools", False)
+        self.assertEqual(self.ran, [1, 2])
+        self.assertIn("先別做了", json.dumps(self.calls[1], ensure_ascii=False))
+        said = [m for m in store.get_messages(sid) if m["meta"].get("steer")]
+        self.assertEqual([m["meta"] for m in said], [{"steer": True}] * 2)   # 排隊用的記號不留在對話裡
+
+    def _think(self, act, think_s=30):
+        from woof.agent import loop as lp
+
+        self.Slow.mode, self.Slow.think_s = "think", think_s
+        sid = store.create_session("S", None, "想到一半")["id"]
+
+        async def emit(ev):
+            pass
+
+        async def main():
+            self.Slow.started = asyncio.Event()
+            turn = asyncio.create_task(lp.run_turn(sid, [{"type": "text", "text": "做事"}], emit))
+            await asyncio.wait_for(self.Slow.started.wait(), 5)
+            await asyncio.sleep(.05)
+            lp.push_steer(sid, [{"type": "text", "text": "改做別的"}], {"steer": True, "soft": True, "qid": "q1"})
+            await asyncio.sleep(.1)
+            self.assertEqual(len(self.calls), 1)   # 還沒打斷
+            self.assertEqual(lp.queue_items(sid), [{"text": "改做別的", "qid": "q1", "now": False, "plain": True}])
+            act(lp, sid, turn)
+            await asyncio.wait([turn], timeout=10)
+        t0 = time.time()
+        asyncio.run(main())
+        self.assertLess(time.time() - t0, 8)
+        return sid
+
+    def test_soft_does_not_cut(self):
+        sid = self._think(lambda lp, sid, turn: None, .6)
+        got = [(m["role"], m["content"][-1]["text"]) for m in store.get_messages(sid)]
+        self.assertEqual(got, [("user", "做事"), ("assistant", "寫完了"), ("user", "改做別的"), ("assistant", "收到")])
+
+    def test_steer_now_keeps_thinking(self):
+        """立刻插：馬上打斷，想到一半的思考用文字交給模型，排在插話前面。"""
+        def act(lp, sid, turn):
+            self.assertTrue(lp.hurry_steer(sid))
+            self.assertTrue(lp.queue_items(sid)[0]["now"])
+            self.assertFalse(lp.hurry_steer(sid))
+        sid = self._think(act)
+        msgs = store.get_messages(sid)
+        self.assertEqual([(m["role"], m["meta"].get("internal")) for m in msgs],
+                         [("user", None), ("assistant", None), ("user", "cut_think"), ("user", None), ("assistant", None)])
+        self.assertEqual(msgs[1]["content"], [{"type": "thinking", "text": "想到一半的內容"}])
+        self.assertIn("想到一半的內容", msgs[2]["content"][-1]["text"])
+        self.assertIn("改做別的", json.dumps(self.calls[1], ensure_ascii=False))
+
+    def test_cut_thinking_only_is_not_sent_empty(self):
+        """只有半截思考的助手訊息只給畫面看，不送出去（會變成空訊息被退）；思考由文字那則帶。"""
+        self._think(lambda lp, sid, turn: lp.hurry_steer(sid))
+        self.assertEqual({m["role"] for m in self.calls[1]}, {"user"})
+        self.assertEqual(json.dumps(self.calls[1], ensure_ascii=False).count("想到一半的內容"), 1)
+
+    def test_stop_holds_until_sent(self):
+        """按停止：還沒插的話留著、重開也在，標成先不自己送；下次送訊息時排在前面；也可以刪。"""
+        from woof.agent import loop as lp
+
+        sid = self._think(lambda lp, sid, turn: turn.cancel())
+        lp.hold_steer(sid)
+        with lp._steer_lock:
+            lp._steer.clear()
+        lp.restore_steer()
+        self.assertTrue(lp.peek_steer(sid)[0]["meta"]["held"])
+        self.assertFalse(lp.drop_steer(sid, "沒有這則"))
+
+        async def emit(ev):
+            pass
+        asyncio.run(lp.run_turn(sid, [{"type": "text", "text": "再來"}], emit))
+        said = [m["content"][0]["text"] for m in store.get_messages(sid) if m["role"] == "user" and not m["meta"].get("internal")]
+        self.assertEqual(said, ["做事", "改做別的", "再來"])
+        lp.push_steer(sid, [{"type": "text", "text": "x"}], {"soft": True, "qid": "q2"})
+        self.assertTrue(lp.drop_steer(sid, "q2"))
+        self.assertEqual(lp.queue_items(sid), [])
 
 
 class CmdTimeoutNoCap(unittest.TestCase):
@@ -4200,7 +4288,7 @@ class ResumeAfterSteer(unittest.TestCase):
 
     def test_server_marks_steer(self):
         src = (ROOT / "woof" / "server.py").read_text(encoding="utf-8")
-        self.assertIn('push_steer(sid, blocks, {"steer": True})', src)
+        self.assertIn('push_steer(sid, blocks, {"steer": True}', src)
 
 
 class SteerDuringPlanning(unittest.TestCase):

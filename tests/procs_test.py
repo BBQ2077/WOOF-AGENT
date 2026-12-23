@@ -27,6 +27,28 @@ def _kill(pids: list[int]) -> None:
 
 
 @unittest.skipUnless(sys.platform == "win32" and procs.BASH, "Windows＋Git Bash")
+class LongCommand(unittest.TestCase):
+    def run_it(self, command, cwd):
+        t = procs.start_command(command, cwd)
+        end = time.time() + 30
+        while t.ended is None and time.time() < end:
+            time.sleep(.05)
+        self.assertFalse((procs.LOGS / f"cmd_{t.id}.sh").exists())
+        return t.exit_code, "".join(t.tail)
+
+    def test_長指令不截斷_反斜線不變少(self):
+        import tempfile
+        from pathlib import Path
+        line = "x = '單引號' + \"雙引號\" + '\\\\n' + \"\\\\\\\\\" $HOME `id` 100%"
+        with tempfile.TemporaryDirectory() as d:
+            for n in (3, 100, 200, 3000):
+                body = "".join(f"{i:05d} {line}\n" for i in range(n))
+                code, out = self.run_it(f"cat > 'out 檔.txt' <<'EOF'\n{body}EOF\necho 後面有跑 $#; (exit 7)", d)
+                self.assertEqual(Path(d, "out 檔.txt").read_bytes().decode("utf8"), body, n)
+                self.assertEqual((code, out.strip()), (7, "後面有跑 0"), n)
+
+
+@unittest.skipUnless(sys.platform == "win32" and procs.BASH, "Windows＋Git Bash")
 class StopTask(unittest.TestCase):
     def test_stop_kills_pipeline(self):
         tag = "37.5"

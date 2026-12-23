@@ -2091,6 +2091,13 @@ body.pane2 #paneA{padding:0}
 .mcp-actions select{font-size:12px;padding:5px 6px;color:inherit;background:var(--panel);border:1px solid var(--line2);border-radius:var(--r-sm)}
 .mcp-sync{display:flex;gap:10px;flex-wrap:wrap;padding:12px 14px;align-items:center}
 .mcp-sync small{color:var(--dim)}
+.mcp-app{padding:12px 14px;border-top:1px solid var(--line)}
+.mcp-app b{font-weight:500}
+.mcp-app small{display:block;margin:3px 0 8px}
+.mcp-app>div{display:flex;gap:8px;flex-wrap:wrap}
+.mcp-app input{background:var(--panel);border:1px solid var(--line2);border-radius:var(--r-sm);padding:7px 10px;min-width:0;font-size:12px}
+.mcp-app [data-app-cmd]{flex:1 1 220px}
+.mcp-app [data-app-port]{width:84px}
 .mcp-manage{container-type:inline-size}
 @container (max-width:445px){.mcp-manage .mcp-group{display:flex;flex-direction:column}.mcp-manage .mcp-actions{position:static;order:-1;padding:9px 12px 0;justify-content:space-between}.mcp-manage .mcp-group summary{padding-right:12px}}
 .mcp-actions .sw,.trow button.sw{border:0}

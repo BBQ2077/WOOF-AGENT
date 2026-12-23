@@ -6,11 +6,16 @@ import base64
 import hashlib
 import io
 import json
+import os
 import re
-import shlex
-from contextlib import AsyncExitStack, asynccontextmanager
+import subprocess
+import time
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+
+from woof import launch
 
 IDLE_SECONDS = 300
+START_SECONDS, OPENED_SECONDS = 90, 30     # 等程式就緒：剛開的、本來就開著的
 
 
 def _parse(text: str) -> list[dict]:
@@ -23,13 +28,12 @@ def _parse(text: str) -> list[dict]:
             continue
         name, target = parts[:2]
         if target.startswith(('http://', 'https://')):
-            headers = {k.strip(): v.strip() for field in parts[2:] if ':' in field
+            headers = {k.strip(): v.strip() for field in parts[2:]
+                       if ':' in field and not field.startswith(launch.MARK)
                        for k, v in [field.split(':', 1)]}
             out.append(dict(name=name, url=target, headers=headers))
         else:
-            # Windows 的反斜線是路徑的一部分；交給子程序的每個參數已經分好。
-            argv = shlex.split(target, posix=False)
-            argv = [v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'" else v for v in argv]
+            argv = launch.split(target)
             out.append(dict(name=name, command=argv[0], args=argv[1:]))
     return out
 
@@ -100,6 +104,7 @@ class _Conn:
         self.closed = False
         self.lazy = True
         self.timer = self.expiry = self.publish = None
+        self.app, self.app_started = None, 0.0      # 要先開的程式 {command, port}、上次幫忙開的時間
 
     async def _open(self, stack):
         from mcp import Client, StdioServerParameters
@@ -207,30 +212,100 @@ class _Conn:
                     raise
             return list(self.tools)
 
+    def _app_down(self):
+        return bool(self.app) and not launch.listening(self.app['port'])
+
+    def _app_idle(self):
+        return IDLE_SECONDS if self.lazy else 0             # 持續連線：不因閒置關，WOOF 結束才關
+
+    @contextmanager
+    def _app_busy(self):
+        port = self.app and self.app['port']
+        if port:
+            launch.mark(port, busy=True, last=time.time())
+        try:
+            yield
+        finally:
+            if port:
+                launch.mark(port, busy=False, last=time.time())
+
+    async def _start_app(self):
+        """開啟服務要用的程式，等它的連接埠通。回傳（好了沒, 給模型看的說明）"""
+        argv, port = launch.split(self.app['command']), self.app['port']
+        name = os.path.basename(argv[0])
+        recent = time.monotonic() - self.app_started < START_SECONDS if self.app_started else False
+        already = recent or await asyncio.to_thread(launch.opened, argv[0])
+        if not already:
+            try:
+                pid = await asyncio.to_thread(launch.start, argv)
+                await asyncio.to_thread(launch.guard, pid, port, self._app_idle(),
+                                        launch.saver(self.spec, [t.name for t in self.tools]))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                return False, (f'{name} 沒有開，自動開啟也沒成功：{exc}。工具本身可以用，請使用者到'
+                               '「設定 → MCP 伺服器」檢查「要先開的程式」，或自己打開後再呼叫一次。')
+            self.app_started = time.monotonic()
+        end = time.monotonic() + (OPENED_SECONDS if already else START_SECONDS)
+        while time.monotonic() < end:
+            if not self._app_down():
+                if already:
+                    return True, f'（{name} 已就緒）'
+                saved = launch.last_saved(port)
+                return True, (f'（{name} 原本沒開，已自動開啟。這是新開的，要用的檔案請先打開。'
+                              + (f'上次關閉前自動存檔在：{saved}' if saved else '') + '）')
+            await asyncio.sleep(.5)
+        self.app_started = 0.0
+        return False, (f'{name} 已經開著，但連接埠 {port} 還沒有回應。工具本身可以用：可能還在載入，'
+                       '或程式裡的伺服器沒有啟動。請使用者確認後再呼叫一次。')
+
     async def call(self, tool, args, sid, expected=None):
         from woof.mcp_catalog import signature
+        note = ''
         async with self.use():
-            if self.closed:
-                return {'output': '服務已停用或設定已變更。', 'is_error': True}
-            if self.lazy and self.client is None:
+            with self._app_busy():
+                if self.closed:
+                    return {'output': '服務已停用或設定已變更。', 'is_error': True}
+                down = self._app_down()             # 呼叫前就沒開，才確定這次沒執行到，可以開好再送
+                if self.client is None and (self.lazy or down):
+                    try:
+                        await self._connect()
+                    except Exception:
+                        if not down:
+                            return {'output': self.error or '服務連線未完成', 'is_error': True}
+                        ok, note = await self._start_app()
+                        if not ok:
+                            return {'output': note, 'is_error': True}
+                        down = False
+                        try:
+                            await self._connect()
+                        except Exception:
+                            return {'output': self.error or '服務連線未完成', 'is_error': True}
+                if self.client is None or self.closed:
+                    return {'output': '工具目前離線，請先確認連線。', 'is_error': True}
+                live = next((t for t in self.tools if t.name == tool), None)
+                if not live or (expected and signature(live) != expected):
+                    return {'output': '服務的工具已變更，請重新搜尋並查看最新參數。這次尚未執行。', 'is_error': True}
                 try:
-                    await self._connect()
-                except Exception:
-                    return {'output': self.error or '服務連線未完成', 'is_error': True}
-            if self.client is None or self.closed:
-                return {'output': '工具目前離線，請先確認連線。', 'is_error': True}
-            live = next((t for t in self.tools if t.name == tool), None)
-            if not live or (expected and signature(live) != expected):
-                return {'output': '服務的工具已變更，請重新搜尋並查看最新參數。這次尚未執行。', 'is_error': True}
-            try:
-                result = await asyncio.wait_for(self.client.call_tool(tool, args or {}), self.timeout)
-            except BaseException as exc:
-                self.error = f'呼叫中斷（{type(exc).__name__}）'
-                await self._stop()
-                if not isinstance(exc, Exception):
-                    raise
-                return {'output': self.error + '，操作可能已完成，請先確認結果，不要重送。', 'is_error': True}
-        return await asyncio.to_thread(_result, result, sid)
+                    result = await asyncio.wait_for(self.client.call_tool(tool, args or {}), self.timeout)
+                    if down and result.is_error and self._unreachable(result):
+                        ok, note = await self._start_app()
+                        if not ok:
+                            return {'output': note, 'is_error': True}
+                        result = await asyncio.wait_for(self.client.call_tool(tool, args or {}), self.timeout)
+                except BaseException as exc:
+                    self.error = f'呼叫中斷（{type(exc).__name__}）'
+                    await self._stop()
+                    if not isinstance(exc, Exception):
+                        raise
+                    return {'output': self.error + '，操作可能已完成，請先確認結果，不要重送。', 'is_error': True}
+        out = await asyncio.to_thread(_result, result, sid)
+        if note:
+            out['output'] = note + '\n' + out['output']
+        return out
+
+    def _unreachable(self, result):
+        """錯誤是不是因為連不到那個程式；不需要它的工具（查文件、背景執行）出錯不會去開。"""
+        text = ' '.join(getattr(b, 'text', None) or '' for b in result.content or [])
+        return bool(re.search(rf"\b{self.app['port']}\b|connect|refused|連線|連接", text, re.I))
 
     async def close(self):
         self.closed = True
@@ -245,6 +320,7 @@ def register(woof):
     timeout = max(5., float(woof.settings.get('timeout') or 120))
     specs = {}
     modes = {}
+    apps = {}
     published = {}
     unloaded = False
 
@@ -286,6 +362,9 @@ def register(woof):
 
     def configure(settings):
         next_specs = {s['name']: s for s in _parse(settings.get('servers') or '')}
+        apps.clear()
+        apps.update({line.partition('|')[0].strip(): launch.parse(line)
+                     for line in str(settings.get('servers') or '').splitlines()})
         disabled = {s.strip() for s in str(settings.get('disabled') or '').split(',')}
         persistent = set(settings.get('persistent') or [])
         modes.clear()
@@ -298,6 +377,8 @@ def register(woof):
                 for name in published.pop(key, set()):
                     woof._reg.tools.pop(name, None)
                 conn.closed = True
+                if conn.app:
+                    launch.mark(conn.app['port'], idle=IDLE_SECONDS)
                 closing.append(conn)
             elif conn.lazy != (modes[key] == 'lazy'):
                 conn.lazy = modes[key] == 'lazy'
@@ -315,6 +396,11 @@ def register(woof):
                 publish(conn, save=False)
             except ValueError as exc:
                 conn.error = str(exc)
+        for key, conn in conns.items():
+            if conn.app != apps.get(key):
+                conn.app, conn.app_started = apps.get(key), 0.0
+            if conn.app:
+                launch.mark(conn.app['port'], idle=conn._app_idle())
         return closing
 
     async def sync(body):
@@ -383,7 +469,7 @@ def register(woof):
         for key, spec in specs.items():
             conn = conns.get(key)
             current = {_name(key, t.name): t for t in conn.tools} if conn else None
-            rows.append(dict(name=key, mode=modes[key], catalog=catalog.status(key, current),
+            rows.append(dict(name=key, mode=modes[key], launch=apps.get(key), catalog=catalog.status(key, current),
                              transport='HTTP' if 'url' in spec else 'stdio', enabled=bool(conn),
                              connected=bool(conn and conn.client), error=conn.error if conn else None,
                              tools=len(conn.tools) if conn else 0))

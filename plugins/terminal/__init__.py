@@ -73,7 +73,7 @@ class _no_bell:
         pass
 
 
-def _steer_bell(ctx, sub: bool):
+def _steer_bell(ctx, sub: bool, soft: bool = False):
     """主對話：使用者插話會響的鈴；子代理不理插話，給一個不會響的。"""
     if sub:
         return _no_bell()
@@ -81,7 +81,7 @@ def _steer_bell(ctx, sub: bool):
         from woof.agent.loop import steer_bell
     except Exception:
         return _no_bell()
-    return steer_bell(ctx.session_id)
+    return steer_bell(ctx.session_id, soft)
 
 
 async def _nap(secs: float, *bells: asyncio.Event) -> None:
@@ -275,7 +275,7 @@ def register(woof):
             turn = getattr(ctx, "turn", None)
             sub = bool(turn is not None and (getattr(turn, "session", None) or {}).get("parent"))
             deadline = time.time() + secs
-            with _ended_bell(task) as end, _steer_bell(ctx, sub) as steer:
+            with _ended_bell(task) as end, _steer_bell(ctx, sub, soft=True) as steer:
                 while True:
                     # 每秒讀一次 log 送到工具卡；任務結束、使用者插話會馬上叫醒
                     await _nap(min(1.0, deadline - time.time()), end, steer)

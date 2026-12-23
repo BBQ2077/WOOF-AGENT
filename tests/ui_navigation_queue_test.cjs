@@ -12,7 +12,7 @@ const block = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src
 const pending = () => { let resolve, reject; const p = new Promise((yes, no) => { resolve=yes; reject=no; }); return { p, resolve, reject }; };
 const chat = id => ({sid:id, msgs:[], text:`draft ${id}`, loaded:false, files:[], attach:[]});
 function harness(tabs = [chat('a')]) {
-  const calls = [], waiting = {}, renders = [], sent = [], timers = [], listeners = {};
+  const calls = [], waiting = {}, renders = [], sent = [], timers = [], listeners = {}, saved = {};
   const st = { tabs, tab:0, sessions:['a','b','c'].map(id=>({id, busy:false})), todos:{}, planOn:{}, gate:{}, usage:{}, queue:{}, srvQ:{}, running:new Set(), ws:null };
   for (const k of ['sid', 'msgs', 'follow', 'attach', 'files']) {
     Object.defineProperty(st,k,{get:()=>st.tabs[st.tab][k],set:v=>{st.tabs[st.tab][k]=v}});
@@ -30,9 +30,12 @@ function harness(tabs = [chat('a')]) {
     showView:name=>{view.style.display=name==='chat'?'flex':'none';}, notify(){}, fmtBytes:String,
     api:(_method, url) => {calls.push(url); if (!url.endsWith('/messages')) return Promise.resolve({});
       const d=pending(); (waiting[url.split('/')[3]] ||= []).push(d); return d.p;},
-    renderQueue(){}, setTimeout(fn){timers.push(fn);return timers.length;}, isBusy:sid=>st.running.has(sid),
+    renderQueue(){}, setTimeout(fn){timers.push(fn);return timers.length;}, isBusy:sid=>st.running.has(sid), queueSave:sid=>{saved[sid]=st.queue[sid].length;},
+    pendingAsk:()=>null, send:soft=>{ctx.wsSend({type:'send',session_id:st.sid,text:input.value,soft:!!soft});if(soft)st.softAt={sid:st.sid,t:Date.now()};input.value='';},
+    queueMsg:()=>{(st.queue.a ||= []).push({text:input.value});input.value='';}, redirectMsg(){}, busyMode:()=>'steer',
   });
   vm.runInContext([
+    block('const busyAction = busyMode','function redirectMsg('), block('function busySubmit(', "$('#steerBtn')"), block('async function softDrop(', "$('#queueBox').addEventListener"),
     block('async function showTab(', 'function closeTab('),
     block('async function loadTab(', 'function renderAll('),
     block('async function openSession(', 'function newSession('),
@@ -42,7 +45,7 @@ function harness(tabs = [chat('a')]) {
   vm.runInContext('renderQueue = () => {}',ctx);
   function wsOnline(){ st.ws={readyState:1,send:s=>sent.push(JSON.parse(s))}; }
   const click=(action,index)=>listeners.click({ target:{closest:sel=>sel===`[data-${action}]`?{dataset:{[action]:String(index)}}:null} });
-  return {st,input,view,calls,renders,sent,timers,waiting,wsOnline,click,open:(...a)=>ctx.openSession(...a),
+  return {ctx,saved,st,input,view,calls,renders,sent,timers,waiting,wsOnline,click,open:(...a)=>ctx.openSession(...a),
           switchTab:i=>ctx.switchTab(i),drain:sid=>ctx.drainQueue(sid),resume:()=>ctx.resumeQueuedSends()};
 }
 test('已載入的忙碌對話從設定切回時沿用歷史', async () => {
@@ -77,7 +80,19 @@ test('WebSocket 送不出去的佇列項目在重連後補送一次', () => {
   assert.equal(h.st.queue.a.length,1);
   h.wsOnline(); h.resume(); h.resume(); assert.equal(h.timers.length,1); h.timers.shift()();
   assert.equal(h.st.queue.a.length,0);assert.equal(h.sent.length,1);
-  assert.equal(h.sent[0].files[0].path,'one.txt');
+  assert.equal(h.sent[0].files[0].path,'one.txt'); assert.equal(h.saved.a,0);
+});
+test('執行中：Enter 等這一步做完就插，再按一次立刻插，Ctrl+Enter 排隊', async () => {
+  const h=harness(); h.wsOnline(); h.st.running.add('a');
+  h.input.value='補充一句'; h.ctx.busySubmit(false);
+  assert.deepEqual([h.sent[0].type,h.sent[0].soft],['send',true]);
+  h.ctx.busySubmit(false); assert.equal(h.sent[1].type,'steer_now');          // 排隊列還沒回來也算
+  h.st.softAt=null; h.ctx.busySubmit(false); assert.equal(h.sent.length,2);   // 沒有在等的話就什麼都不做
+  h.st.srvQ.a=[{qid:'q1',text:'補充一句',plain:true}]; h.ctx.busySubmit(true); assert.equal(h.sent.length,2);
+  h.click('qnow',''); assert.equal(h.sent[2].type,'steer_now');
+  h.input.value='最後再做'; h.ctx.busySubmit(true); assert.equal(h.sent.length,3); assert.equal(h.st.queue.a[0].text,'最後再做');
+  h.ctx.api=async()=>({ok:true}); await h.ctx.softDrop('a','q1',true); assert.equal(h.input.value,'補充一句');
+  h.ctx.api=async()=>({ok:false}); await h.ctx.softDrop('a','q1',true); assert.equal(h.input.value,'補充一句');
 });
 test('插話失敗與編輯佇列項目時保留附件和草稿', () => {
   const h=harness(); h.st.queue.a=[{text:'rendered',draft:'queued draft',images:[{data:'image'}],
@@ -199,11 +214,27 @@ test('自動額度查詢失敗時使用相同帳號的快照，顯示正確來�
 });
 test('歷史先到、同一則串流後到，前景與背景都只留一則',()=>{
   const a=chat('a'),b=chat('b');a.msgs=[{id:7}];b.msgs=[{id:8}];
-  const S={sid:'a',msgs:a.msgs,live:{},wait:{},tabs:[a,b]};
+  const S={sid:'a',msgs:a.msgs,live:{},wait:{},prep:{},tabs:[a,b]};
   const ctx=vm.createContext({S,tabOf:id=>S.tabs.find(t=>t.sid===id),renderChat(){},renderFiles(){},renderTabbar(){}});
   const start=src.indexOf("case 'message':",src.indexOf('function onEvent('));
   vm.runInContext('function receive(sid,ev){switch(ev.type){'+src.slice(start,src.indexOf("case 'tool_start':",start))+'}}',ctx);
   for (const t of S.tabs) {ctx.receive(t.sid,{type:'message',message:{id:t.msgs[0].id,role:'assistant'}});assert.equal(t.msgs.length,1);}
+});
+test('模型只送「還活著」的訊號、還沒送文字時，三個點旁要寫出在做什麼',()=>{
+  let now=1e6;
+  const S={sid:'a',running:new Set(['a']),live:{a:{thinking:'',text:''}},wait:{},prep:{a:now},stage:{},approvals:{}};
+  const ctx=vm.createContext({S,Date:{now:()=>now},scheduleLive(){},writingName:w=>w.name});
+  const on=src.indexOf('function onEvent('),cut=(a,b)=>src.slice(src.indexOf(a,on),src.indexOf(b,src.indexOf(a,on)));
+  vm.runInContext(block('function waitText(','function updateWaitText(')+"function receive(sid,ev){switch(ev.type){"
+    +cut("case 'step_wait':","case 'flow_stage':")+cut("case 'step_data':","case 'run_end':")+cut("case 'delta':","case 'message':")+'}}',ctx);
+  const text=()=>ctx.waitText('a')[0];
+  now+=3000;assert.equal(text(),'處理中 · 3 秒');
+  ctx.receive('a',{type:'step_wait',first_s:60,idle_s:600});now+=3000;assert.equal(text(),'等待回應 3 秒');
+  ctx.receive('a',{type:'delta',kind:'thinking',text:''});
+  for(let i=0;i<10;i++){now+=2000;ctx.receive('a',{type:'step_data'});}
+  assert.equal(text(),'模型在想，文字還沒送來 · 23 秒');
+  ctx.receive('a',{type:'delta',kind:'thinking',text:'有字了'});assert.equal(text(),'');
+  S.wait={};S.live.a={thinking:'',text:''};ctx.receive('a',{type:'step_data'});now+=3000;assert.match(text(),/^模型在想/);
 });
 test('重連後切到背景分頁才讀取離線期間的歷史',async()=>{
   const a=chat('a'),b=chat('b');a.loaded=b.loaded=true;b.msgs=[{id:1}];const h=harness([a,b]);

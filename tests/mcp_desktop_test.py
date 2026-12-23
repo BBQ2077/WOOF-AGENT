@@ -180,6 +180,98 @@ class MCP(RegistryCase):
         self.assertIsNone(c.task)
         self.assertIsNone(c.client)
 
+    async def test_程式沒開就自動開好再執行(self):
+        import socket
+        import tempfile
+        from woof import launch
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        folder = Path(tempfile.mkdtemp(dir=os.environ['WOOF_DATA']))
+        app = folder / 'app.py'
+        app.write_text(f"""import os,socket,time
+open(r'{folder / 'runs.txt'}','a').write(f'{{os.getpid()}}\\n')
+s=socket.socket();time.sleep(.6);s.bind(('127.0.0.1',{port}));s.listen();s.settimeout(20)
+try:s.accept()
+except OSError:pass
+""", 'utf8')
+        line = launch.put('art | http://localhost/fixture | Test: v', f'"{sys.executable}" -I "{app}"', port)
+        self.assertEqual(mcp._parse(line)[0], mcp._parse('art | http://localhost/fixture | Test: v')[0])   # 連線設定不變，清單不用重讀
+        self.assertEqual(launch.put(line, '', 0), 'art | http://localhost/fixture | Test: v')
+
+        def reply(text, bad):
+            return NS(content=[NS(type='text', text=text)], structured_content=None, is_error=bad)
+
+        async def tool(name, args):
+            if name == 'docs':
+                return reply('找不到這一頁', True)
+            return reply('畫好了', False) if launch.listening(port) else reply(f'Cannot connect to app at localhost:{port}', True)
+
+        client = NS(list_tools=AsyncMock(return_value=NS(tools=[NS(name='draw'), NS(name='docs')], next_cursor=None)),
+                    call_tool=AsyncMock(side_effect=tool))
+        c = mcp._Conn({'name': 'art'}, 12)
+        c.app = launch.parse(line)
+        runs = folder / 'runs.txt'
+        guards = []
+        with patch.object(c, '_open', AsyncMock(return_value=client)), \
+             patch.object(launch, 'guard', lambda *a: guards.append(a)):
+            try:
+                self.assertTrue((await c.call('docs', {}, 'fixture'))['is_error'])     # 跟程式無關的錯：不去開
+                self.assertFalse(runs.exists())
+                a, b = await asyncio.gather(c.call('draw', {}, 'fixture'), c.call('draw', {}, 'fixture'))
+                self.assertFalse(a['is_error'] or b['is_error'])
+                self.assertIn('已自動開啟', a['output'])
+                self.assertEqual(b['output'], '畫好了')
+                self.assertEqual(len(runs.read_text().split()), 1)                    # 同時呼叫也只開一個
+                self.assertEqual([g[1:] for g in guards], [(port, mcp.IDLE_SECONDS, None)])   # 只看守自己開的那個
+                socket.create_connection(('127.0.0.1', port), 5).close()              # 讓假程式結束
+                for _ in range(100):
+                    if not launch.listening(port):
+                        break
+                    await asyncio.sleep(.05)
+                c.app_started = 0.0
+                with patch.object(launch, 'opened', return_value=True), patch.object(mcp, 'OPENED_SECONDS', .2):
+                    out = await c.call('draw', {}, 'fixture')                         # 開著但伺服器沒啟動：不開第二個
+                self.assertTrue(out['is_error'])
+                self.assertIn('工具本身可以用', out['output'])
+                self.assertEqual(len(runs.read_text().split()), 1)
+                c.app = {'command': str(folder / 'none.exe'), 'port': port}
+                self.assertIn('自動開啟也沒成功', (await c.call('draw', {}, 'fixture'))['output'])
+            finally:
+                await c.close()
+
+    async def test_自動開的程式閒置後先存檔再關(self):
+        import subprocess
+        from woof import launch
+        port, note = 1, launch._note(1)
+        self.assertIsNone(launch.saver({}, ['draw']))
+        save = launch.saver({'command': 'x', 'args': []}, ['draw', 'execute_blender_code'])
+        self.assertIn('save_mainfile', save['args']['code'])
+        compile(save['args']['code'], 'save', 'exec')
+        launch.mark(port, busy=False)                                    # 使用者自己開的：沒有紀錄，不會多出來
+        self.assertFalse(note.exists())
+        note.parent.mkdir(exist_ok=True)
+
+        def run(results, busy=False, idle=.1, host=os.getpid()):
+            """假程式跑看守流程，回傳（關了沒, 存檔幾次）。假程式收到關閉就結束。"""
+            app = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(3)'])
+            note.write_text(json.dumps({'last': 0, 'busy': busy, 'idle': idle}), 'utf8')
+            closed = []
+            with patch.object(launch, '_save', side_effect=results) as saved, patch.object(launch, '_using', return_value=False), \
+                 patch.object(launch, 'owner', return_value=app.pid), \
+                 patch.object(launch, '_close', lambda pid: (closed.append(pid), app.kill())):
+                launch._guard(dict(pid=app.pid, port=port, host=host, note=str(note), save=save, step=.05))
+            app.wait()
+            self.assertFalse(note.exists())
+            return closed == [app.pid], saved.call_count
+
+        self.assertEqual(await asyncio.to_thread(run, ['saved']), (True, 1))
+        self.assertEqual(await asyncio.to_thread(run, ['working', RuntimeError('滿了'), 'saved']), (True, 3))   # 算圖中、沒存成：先不關
+        self.assertEqual(await asyncio.to_thread(run, ['saved'], True), (False, 0))                          # 正在執行
+        self.assertEqual(await asyncio.to_thread(run, ['saved'], False, 0), (False, 0))                      # 持續連線
+        self.assertEqual(await asyncio.to_thread(run, ['saved'], True, 0, 0), (True, 1))                     # WOOF 結束
+        self.assertEqual(await asyncio.to_thread(run, [RuntimeError('滿了')], False, 0, 0), (False, 1))       # 結束時沒存成：留著
+
     async def test_初始化中斷後可重新連線(self):
         c = mcp._Conn({'name':'測試'}, 1)
         client = NS(list_tools=AsyncMock(return_value=NS(tools=[],next_cursor=None)))

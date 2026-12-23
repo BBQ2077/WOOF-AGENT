@@ -21,8 +21,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import cron, keypool, openai_oauth, procs, remote, store
-from .agent.loop import (AGENT_RUNS, COMPACTING, sub_alive, flush_steer, mark_interrupted, peek_steer, pending_approvals, pop_steer,
-                         push_steer, requeue_steer, reset_allow_all,
+from .agent.loop import (AGENT_RUNS, COMPACTING, all_queues, drop_steer, sub_alive, flush_steer, hold_steer, hurry_steer, mark_interrupted, peek_steer,
+                         pending_approvals, pop_steer, push_steer, queue_items, requeue_steer, reset_allow_all,
                          resolve_approval, resume_session, run_turn)
 from . import config
 from .config import DATA, PLUGINS, WEB_DIST, load_config, load_keys, save_config, save_keys
@@ -197,6 +197,7 @@ async def state():
         "keys": keypool.snapshot(),
         "running": [sid for sid, t in RUNS.items() if not t.done()],
         "approvals": pending_approvals(),
+        "queues": all_queues(),
     }
 
 
@@ -2448,6 +2449,10 @@ def _save_images(images: list[dict]) -> list[dict]:
     return blocks
 
 
+async def _send_queue(sid: str) -> None:
+    await broadcast({"type": "queue", "session_id": sid, "items": queue_items(sid)})
+
+
 async def _drain_steer(sid: str) -> None:
     while await flush_steer(sid, broadcast):
         await resume_session(sid, broadcast)
@@ -2467,6 +2472,8 @@ async def _close_or_resume(sid: str, status: str, resume) -> None:
             requeue_steer(sid, more)
             RUNS[sid] = asyncio.create_task(resume(sid))
             return
+        if status != "done":
+            hold_steer(sid)
         RUNS.pop(sid, None)
     await broadcast({"type": "run_end", "session_id": sid, "status": status})
 
@@ -2657,9 +2664,7 @@ async def inject_internal(sid: str, kind: str, text: str) -> None:
         if (sid in RUNS and not RUNS[sid].done()) or _tasks.is_running(sid) or sid in _RECOVERING:
             # 方案流程在跑、或開程式正要接回這個對話：排隊，不另開一回合搶跑
             push_steer(sid, blocks, _imeta(kind))
-            await broadcast({"type": "queue", "session_id": sid,
-                             "items": [{"text": it["blocks"][0].get("text", "") if it["blocks"] else "",
-                                        "internal": (it.get("meta") or {}).get("internal")} for it in peek_steer(sid)]})
+            await _send_queue(sid)
             return
         m = store.add_message(sid, "user", blocks, _imeta(kind))
         await broadcast({"type": "message", "session_id": sid, "message": m})
@@ -2809,7 +2814,7 @@ async def _recover_runs() -> None:
         lg.exception("通知重開前的背景指令失敗")
     # 排隊的訊息（上次沒送出的、接回期間到的回報）：對話沒在跑就開一回合處理
     for sid in set(queued) | left:
-        if peek_steer(sid):
+        if any(not (it.get("meta") or {}).get("held") for it in peek_steer(sid)):
             await _after_flow(sid)
 
 
@@ -2870,11 +2875,34 @@ async def _save_mcp(info, settings):
     await broadcast({'type': 'state_changed'})
 
 
+async def _mcp_launch(info, name: str, want: dict):
+    """存這台服務要先開的程式；程式留白就是不自動開。"""
+    from woof import launch
+    command, port = str(want.get('command') or '').strip(), str(want.get('port') or '').strip()
+    if command:
+        if '|' in command or '\n' in command:
+            raise HTTPException(400, '程式和參數不能含 | 或換行')
+        if not port.isdecimal() or not 1 <= int(port) <= 65535:
+            raise HTTPException(400, '連接埠請填 1 到 65535')
+        try:
+            exe = launch.split(command)[0]
+        except (ValueError, IndexError):
+            raise HTTPException(400, '程式的引號沒有成對')
+        if not os.path.isabs(exe) or not os.path.isfile(exe):
+            raise HTTPException(400, f'找不到程式：{exe}（要填完整路徑，有空格就用雙引號包起來）')
+    lines = [launch.put(ln, command, int(port or 0)) if ln.partition('|')[0].strip() == name else ln
+             for ln in str(info.settings.get('servers') or '').splitlines() if ln.strip()]
+    await _save_mcp(info, {**info.settings, 'servers': '\n'.join(lines)})
+    return {'ok': True}
+
+
 @app.post('/api/mcp/{name:path}')
 async def mcp_toggle(name: str, body: dict):
     info = REG.plugins.get('mcp_client')
     if info is None or name not in {line.partition('|')[0].strip() for line in str(info.settings.get('servers') or '').splitlines()}:
         raise HTTPException(404, '找不到這個 MCP 服務')
+    if 'launch' in body:
+        return await _mcp_launch(info, name, body['launch'] or {})
     disabled = {x.strip() for x in str(info.settings.get('disabled') or '').split(',') if x.strip()}
     persistent = set(info.settings.get('persistent') or [])
     mode = body.get('mode', 'lazy' if body.get('enabled') else 'off')
@@ -2943,9 +2971,7 @@ async def cancel_todo_ep(sid: str, body: dict):
         msg = (f"使用者在畫面上取消了 TODO「{text}」：這項不要做了，正在做就停手，接著做其他項目；不要改回。"
                if cancel else f"使用者在畫面上恢復了 TODO「{text}」：這項照常要做。")
         push_steer(sid, [{"type": "text", "text": msg}], _imeta("todo_cancel"))
-        await broadcast({"type": "queue", "session_id": sid,
-                         "items": [{"text": it["blocks"][0].get("text", "") if it["blocks"] else "",
-                                    "internal": (it.get("meta") or {}).get("internal")} for it in peek_steer(sid)]})
+        await _send_queue(sid)
     return {"ok": True, "items": items}
 
 
@@ -3213,6 +3239,14 @@ async def compact_stop(sid: str):
     return {"ok": any(await REG.events.collect("compact_stop", sid, "user", ""))}
 
 
+@app.post("/api/sessions/{sid}/steer_drop")
+async def steer_drop(sid: str, body: dict):
+    """拿掉一則還沒插進去的話（刪除、放回輸入框改）。已經送進去 ok 是 false。"""
+    ok = drop_steer(sid, str(body.get("qid") or ""))
+    await _send_queue(sid)
+    return {"ok": ok}
+
+
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     if not remote.check(bool(remote.state()["open_mode"]), "/ws", ws.query_params.get("token"), TOKEN):
@@ -3273,9 +3307,13 @@ async def ws_endpoint(ws: WebSocket):
 
                         if _tasksx.skip_ask(sid):
                             await broadcast({"type": "notice", "session_id": sid, "text": "已用你這則訊息回答剛才的提問"})
-                        push_steer(sid, blocks, {"steer": True})   # 標成插話：「繼續」時不當成新指令（方案照樣接得回來）
-                        steered = True
-                        if agent_running:
+                        soft = bool(msg.get("soft"))   # 等這一步做完再插；沒帶＝立刻插
+                        # 標成插話：「繼續」時不當成新指令（方案照樣接得回來）
+                        push_steer(sid, blocks, {"steer": True} | ({"soft": True, "qid": uuid.uuid4().hex[:8]} if soft else {}))
+                        steered = not soft
+                        if soft:
+                            await _send_queue(sid)
+                        elif agent_running:
                             # 子代理還在自己那條對話裡跑：這一步跑完就會看到追加要求，不用重開
                             await broadcast({"type": "notice", "session_id": sid,
                                              "text": "已把追加要求送給子代理，它這一步跑完就會看到"})
@@ -3307,6 +3345,11 @@ async def ws_endpoint(ws: WebSocket):
                 if steered:
                     await broadcast({"type": "steer", "session_id": sid, "content": blocks})
                     await broadcast({"type": "notice", "session_id": sid, "text": steer_note})
+            elif t == "steer_now" and sid:
+                # 「立刻插」：還在等這一步做完的話，不等了；對話已經停下就直接送出
+                if hurry_steer(sid):
+                    await _send_queue(sid)
+                    await _after_flow(sid)
             elif t == "continue" and sid:
                 # 「繼續」：上一回合沒做完（出錯、停止、步數上限、程式關閉），請模型從中斷處接著做
                 async with TURN_LOCK:
