@@ -862,18 +862,52 @@ def plan_segments(calls: list[dict], cwd: str | None) -> list[tuple[str, list[in
     return segs
 
 
+# 很快就好的工具：有插話在等也照跑，跳過省不到時間
+_QUICK = _SCOPED_READERS | _SCOPED_WRITERS | {
+    "todo", "process", "memory", "memory_view", "session_search", "skill_view", "skills_list", "current_time",
+    "system_info", "tool_search", "tool_describe", "web_search", "web_extract"}
+_LONG_ARGS = 2000
+
+
+def _soft_stop(calls: list[dict], start: int) -> int:
+    """不急的插話在等：從第幾個工具起先不跑。會跑比較久的先不跑，它後面的可能要用到它的結果，也一起不跑；
+    參數很長的（模型花很久寫出來的）照跑，不然要整份重寫。"""
+    for i in range(len(calls) - 1, start - 1, -1):
+        if len(json.dumps(calls[i].get("args"), ensure_ascii=False, default=str)) > _LONG_ARGS:
+            start = i + 1
+            break
+    return next((i for i in range(start, len(calls)) if calls[i].get("name") not in _QUICK), len(calls))
+
+
 async def run_tool_batch(calls: list[dict], ctx: TurnContext) -> list[dict]:
     """一般呼叫和延遲載入的工具共用排程，結果照呼叫順序回傳。"""
     results: list = [None] * len(calls)
-    for kind, idx in plan_segments(calls, ctx.cwd):
+    stop = len(calls)   # 從這個開始都不跑；跳過一個之後，後面的也不再跑
+
+    def check(i: int) -> None:
         # 使用者插話了：正在跑的工具跑完就好，還沒開始的不跑，模型帶著插話重新決定
-        if kind == "parallel" and not _user_steer_waiting(ctx.session_id):
-            for i, r in zip(idx, await asyncio.gather(*[_run_tool(calls[i], ctx) for i in idx])):
+        nonlocal stop
+        if i >= stop:
+            return
+        if _user_steer_waiting(ctx.session_id):
+            stop = i
+        elif _soft_steer_waiting(ctx.session_id):
+            stop = _soft_stop(calls, i)
+        else:
+            stop = len(calls)   # 還沒跳過任何一個，那句話就被刪掉了
+
+    for kind, idx in plan_segments(calls, ctx.cwd):
+        if kind == "parallel":
+            check(idx[0])
+            go = [i for i in idx if i < stop]
+            for i, r in zip(go, await asyncio.gather(*[_run_tool(calls[i], ctx) for i in go])):
                 results[i] = r
+            for i in idx[len(go):]:
+                results[i] = await _steer_skip(calls[i], ctx)
         else:
             for i in idx:
-                results[i] = (await _steer_skip(calls[i], ctx) if _user_steer_waiting(ctx.session_id)
-                              else await _run_tool(calls[i], ctx))
+                check(i)
+                results[i] = await (_run_tool if i < stop else _steer_skip)(calls[i], ctx)
     return results
 
 
@@ -988,8 +1022,9 @@ async def _steer_skip(call: dict, ctx: TurnContext) -> dict:
     """使用者插話後還沒開始的工具：不執行，告訴模型原因。"""
     output = _P("steer_skip", name=call["name"])
     await ctx.emit({"type": "tool_end", "session_id": ctx.session_id, "id": call["id"], "name": call["name"],
-                    "output": output, "is_error": True, "ms": 0})
-    return {"type": "tool_result", "id": call["id"], "name": call["name"], "output": output, "is_error": True}
+                    "output": output, "is_error": True, "skipped": True, "ms": 0})
+    return {"type": "tool_result", "id": call["id"], "name": call["name"], "output": output, "is_error": True,
+            "skipped": True}
 
 
 async def _run_tool(call: dict, ctx: TurnContext) -> dict:
@@ -1114,7 +1149,7 @@ def restore_steer() -> list[str]:
 
 def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) -> None:
     """執行中排隊的訊息：使用者插話，或內部通知（例如背景指令結束，meta 帶 internal）。
-    meta 帶 soft＝不打斷，等這一步寫完、工具跑完再送；沒帶＝馬上收掉這一步。
+    meta 帶 soft＝不打斷，等這一步寫完、手上的工具做完再送；沒帶＝馬上收掉這一步。
     這一步結束後才寫進資料庫，順序才對；排隊期間同步存在磁碟。"""
     with _steer_lock:
         _steer.setdefault(session_id, []).append({"blocks": blocks, "meta": meta})
@@ -1286,6 +1321,12 @@ def _user_steer_waiting(session_id: str) -> bool:
     """排隊裡有要馬上打斷的插話（內部通知、不急的插話不算，那些等這一步寫完再送）。"""
     with _steer_lock:
         return any(_urgent(it) for it in _steer.get(session_id, ()))
+
+
+def _soft_steer_waiting(session_id: str) -> bool:
+    """排隊裡有不急的插話：手上這個工具做完就送。"""
+    with _steer_lock:
+        return any((it.get("meta") or {}).get("soft") for it in _steer.get(session_id, ()))
 
 
 async def flush_steer(session_id: str, emit) -> bool:

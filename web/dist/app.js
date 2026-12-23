@@ -1257,7 +1257,7 @@ function onEvent(ev) {
     }
     case 'tool_end': {
       const t = S.tools[ev.id] || (S.tools[ev.id] = { sid, name: ev.name });
-      Object.assign(t, { running: false, ms: ev.ms, is_error: ev.is_error, output: ev.output, images: ev.images });
+      Object.assign(t, { running: false, ms: ev.ms, is_error: ev.is_error, skipped: ev.skipped, output: ev.output, images: ev.images });
       // 工具跑完到下一步送出之間：從現在起算，不把剛才模型輸出、工具執行的時間算成「沒回應」
       S.prep[sid] = Date.now();
       if (S.wait[sid]) Object.assign(S.wait[sid], { t0: Date.now(), seen: Date.now(), got: false, first: 0 });
@@ -2288,14 +2288,15 @@ function toolCard(call, result) {
   const live = S.tools[call.id] || {};
   const running = !result && live.running;
   const out = result ? result.output : live.output != null ? live.output : live.out || '';
-  const isErr = result ? result.is_error : live.is_error;
+  const isErr = result ? result.is_error && !result.skipped : live.is_error && !live.skipped;
   let st;
   if (!result && S.approvals[call.id]) st = '<span class="st-run">等你確認</span>';
   else if (running) st = `<span class="st-run"><span class="spin"></span>執行中<span class="el" data-t0="${live.t0 || Date.now()}"></span></span>`;
   else if (!result && !live.output && live.stopped) st = '<span class="st-dim">已停止</span>';
+  else if (result ? result.skipped : live.skipped) st = '<span class="st-dim">先不跑，看你的插話</span>';
   else if (isErr) st = `<span class="st-bad">失敗${live.ms != null ? ' · ' + fmtMs(live.ms) : ''}</span>`;
   else if (result || live.output != null) st = `<span class="st-ok">${ico('check')}${live.ms != null ? fmtMs(live.ms) : ''}</span>`;
-  else st = `<span class="st-dim">${S.running.has(S.sid) ? '—' : '中斷，沒有結果'}</span>`;
+  else st = `<span class="st-dim">${S.running.has(S.sid) ? '還沒開始，等前面的做完' : '中斷，沒有結果'}</span>`;
   const el = document.createElement('div');
   el.className = `tool${running ? ' open' : ''}${isErr ? ' err' : ''}`;
   el.dataset.id = call.id;
@@ -3802,12 +3803,12 @@ const I18N = {
   en: { ph: 'Message… Enter to send, Shift+Enter for newline', busy: 'Running · Enter redirects · Ctrl+Enter queues · Esc stops' },
 };
 // 執行中送出：設定頁選 Enter 的預設動作；另外兩個動作在輸入框右下角以圖示鍵出現
-//   steer＝插話（等這一步寫完、工具跑完就插，什麼都不丟）、now＝立刻插（馬上停下這一步）、queue＝排隊（整個任務做完才送）、interrupt＝重新導向（停掉再送）
+//   steer＝插話（等模型寫完、手上的工具做完就插）、now＝立刻插（馬上停下這一步）、queue＝排隊（整個任務做完才送）、interrupt＝重新導向（停掉再送）
 // 插話還在等的時候再按一次 Enter（輸入框空的）＝立刻插；Ctrl+Enter 一律排隊。
 const BUSY_KEYS = ['steer', 'now', 'queue', 'interrupt'];
 const BUSY_LABEL = { steer: '插話', now: '立刻插', queue: '排隊', interrupt: '重新導向' };
 const BUSY_SEND = { steer: '插話：這一步做完就插', now: '立刻插：打斷這一步', queue: '排隊訊息', interrupt: '重新導向目前的執行' };
-const BUSY_HINT = { steer: '等模型這一步寫完、工具跑完就插進去，不打斷；急的話再按一次 Enter', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
+const BUSY_HINT = { steer: '手上這個工具做完就插進去，不打斷；後面還沒開始的指令先不跑。急的話再按一次 Enter', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
 function busyMode() { const v = localStorage.getItem('woof.busy'); return BUSY_KEYS.includes(v) ? v : 'steer'; }
 const busyAction = busyMode;
 // 立刻插：還在等這一步的話，不等了。剛送出、排隊列還沒回來的那一瞬間也算
@@ -4012,7 +4013,7 @@ function renderQueue() {
     if (it.qid) {
       return `<div class="qitem"><span class="qt" title="${esc(it.text || '')}">${esc(it.text || '（圖片）')}</span>`
         + `<span class="qhint">${it.now ? '馬上插進去' : run ? '這一步做完就插' : '還沒送出'}</span>`
-        + (it.now ? '' : `<span class="btn" data-qnow title="${run ? '不等了，馬上打斷這一步（輸入框空的時候按 Enter 也可以）' : '現在送出'}">${run ? '立刻插' : '送出'}</span>`
+        + (it.now ? '' : `<span class="btn" data-qnow title="${run ? '不等了，馬上插進去；正在跑的指令會轉到背景繼續跑（輸入框空的時候按 Enter 也可以）' : '現在送出'}">${run ? '立刻插' : '送出'}</span>`
           + (it.plain ? `<span class="ib" data-sedit="${it.qid}" title="編輯（放回輸入框）">${ico('edit')}</span>` : '')
           + `<span class="ib" data-sdel="${it.qid}" title="刪除">${ico('trash')}</span>`) + '</div>';
     }

@@ -3918,14 +3918,25 @@ class SteerCutsStep(unittest.TestCase):
         self.assertIn("沒有執行", tool[1]["output"])
         self.assertIn("先別做了", json.dumps(self.calls[1], ensure_ascii=False))
 
-    def test_soft_waits_for_step_and_tools(self):
-        """等這一步做完再插：同一步的工具照樣全部跑完，下一步就看到。"""
+    def test_soft_goes_in_between_tools(self):
+        """不急的插話：手上這個工具做完就插，後面還沒開始的先不跑。"""
         self.extra = {"soft": True, "qid": "q1"}
         sid, _ = self._run("tools", False)
-        self.assertEqual(self.ran, [1, 2])
+        self.assertEqual(self.ran, [1])
         self.assertIn("先別做了", json.dumps(self.calls[1], ensure_ascii=False))
-        said = [m for m in store.get_messages(sid) if m["meta"].get("steer")]
-        self.assertEqual([m["meta"] for m in said], [{"steer": True}] * 2)   # 排隊用的記號不留在對話裡
+        msgs = store.get_messages(sid)
+        self.assertTrue([m for m in msgs if m["role"] == "tool"][0]["content"][1]["skipped"])
+        self.assertEqual([m["meta"] for m in msgs if m["meta"].get("steer")], [{"steer": True}])   # 排隊用的記號不留在對話裡
+
+    def test_soft_stop_picks(self):
+        """很快就好的、參數很長的照跑；要跑久的先不跑，它後面的也一起等。"""
+        from woof.agent.loop import _soft_stop
+
+        c = lambda n, size=1: {"name": n, "args": {"a": "x" * size}}
+        self.assertEqual(_soft_stop([c("terminal"), c("todo"), c("write_file")], 1), 3)
+        self.assertEqual(_soft_stop([c("read_file"), c("terminal"), c("todo")], 0), 1)
+        self.assertEqual(_soft_stop([c("terminal"), c("write_file", 5000), c("terminal"), c("todo")], 0), 2)
+        self.assertEqual(_soft_stop([c("terminal", 5000)], 0), 1)
 
     def _think(self, act, think_s=30):
         from woof.agent import loop as lp
