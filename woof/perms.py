@@ -559,7 +559,7 @@ SECRET_FILES = [
 ]
 # 只是「用」私鑰不是讀出來：ssh -i、ssh-add、改權限、看在不在
 _SECRET_USE = {"ssh", "ssh-add", "ssh-keygen", "chmod", "icacls", "ls", "dir", "stat", "test", "test-path", "["}
-_CONTENT_ARGS = {"content", "new_string", "old_string", "text", "prompt", "message", "query", "question", "description", "summary",
+_CONTENT_ARGS = {"content", "new_string", "old_string", "text", "prompt", "message", "query", "queries", "question", "description", "summary",
                  "task", "goal", "context", "note", "body"}
 
 

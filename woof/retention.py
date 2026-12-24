@@ -112,11 +112,13 @@ def stats() -> dict:
     with store._lock:
         usage = store._db.execute("SELECT COUNT(*) FROM usage_log").fetchone()[0]
         oldest = store._db.execute("SELECT MIN(ts) FROM usage_log").fetchone()[0]
+    from woof import viewed
     from woof.config import DATA
 
+    pics = viewed.sizes()
     db_size = sum((DATA / n).stat().st_size for n in ("woof.db", "woof.db-wal") if (DATA / n).exists())
     return {"files": len(paths), "bytes": size, "usage_rows": usage, "usage_oldest": oldest,
-            "db_bytes": db_size, "temp_days": TEMP_DAYS, "usage_days": USAGE_DAYS}
+            "image_bytes": sum(pics.values()), "image_top": max(pics.values(), default=0), "db_bytes": db_size, "temp_days": TEMP_DAYS, "usage_days": USAGE_DAYS}
 
 
 def purge_all(live: set[str]) -> dict:

@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import re
 import time
 from types import SimpleNamespace
@@ -875,7 +876,7 @@ def register(woof):
         _start_bg(ctx)
 
     # 同一個對話一次只壓一個：手動、回合中、背景共用一把鎖。
-    # 鎖用 async with，成功、失敗、被叫停都會放掉；手動和背景另有時間上限，卡住也不會永遠鎖死
+    # 鎖用 async with，成功、失敗、被叫停都會放掉；另有時間上限，卡住也不會永遠鎖死
     _locks: dict[str, asyncio.Lock] = {}
     _last_done: dict[str, float] = {}
     GUARD_TIMEOUT = 1800
@@ -960,28 +961,40 @@ def register(woof):
                 # 這一步結束後（after_turn）或下一步再在背景壓縮，吃得到快取，同一份內容不會付兩次原價
                 return None
             if running:
-                await pending_bg
+                await asyncio.shield(pending_bg)
                 if _paused(sid):
                     return None
                 if _used_ratio(sid, ctx.model_cfg) < _wait_at():
                     return True
         elif force and not manual and running:
-            await pending_bg   # 上下文已經爆了，背景那份正在寫：等它好就用，不重複壓縮
+            await asyncio.shield(pending_bg)   # 上下文已經爆了，背景那份正在寫：等它好就用，不重複壓縮
             return None if _paused(sid) else True
         if manual and sid in COMPACTING:
             ctx.compact_reason = "這個對話正在壓縮，等這次做完；不會重複壓縮"
             return
+        if manual or getattr(ctx, "is_bg", False):
+            return await _locked(ctx)
+        # 回合停下來等的這份也放在背景寫：回合被停掉（停止、重新導向、切到方案模式），摘要照樣寫完，下一則直接用，不重壓。
+        # 用一份副本：回合先結束、把 mid_turn 等狀態收回去時，不影響還在寫的這份
+        t = _bg[sid] = asyncio.create_task(_locked(copy.copy(ctx)))
+        t.add_done_callback(lambda x: x.cancelled() or x.exception())   # 沒人等了也把錯誤收掉（提示已經送過）
+        return await asyncio.shield(t)
+
+    async def _locked(ctx):
+        """排隊拿鎖、寫一份摘要"""
+        sid = ctx.session_id
+        manual = bool(getattr(ctx, "manual", False))
         lk = _locks.setdefault(sid, asyncio.Lock())
         async with lk:
             if manual and time.time() - _last_done.get(sid, 0) < RECENT_SEC:
                 ctx.compact_reason = "剛壓縮完，不用再壓一次"
                 return
             try:
-                # 寫摘要放在自己的 task：按「停止」只取消它，回合（或手動壓縮的請求）照常往下；回合本身被停就一起停
+                # 寫摘要放在自己的 task：按「停止壓縮」只取消它，回合（或手動壓縮的請求）照常往下
                 job = asyncio.create_task(_compact(ctx))
                 _jobs[sid] = (job, str(ctx.model_cfg.get("id") or ""), asyncio.current_task())
                 try:
-                    await asyncio.wait({job}, timeout=GUARD_TIMEOUT if manual or getattr(ctx, "is_bg", False) else None)
+                    await asyncio.wait({job}, timeout=GUARD_TIMEOUT)
                 except asyncio.CancelledError:
                     job.cancel()
                     raise

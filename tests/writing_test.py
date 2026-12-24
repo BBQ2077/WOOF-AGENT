@@ -182,6 +182,7 @@ class Socket(unittest.TestCase):
                 asked.append(str(messages))
                 if len(asked) == 1:
                     yield {"type": "thinking_delta", "text": "先想到這裡"}
+                    yield {"type": "alive", "writing": {"n": 1, "name": "write_file", "path": "", "chars": 0}}
                     started.set()
                     await asyncio.sleep(30)
                 yield {"type": "message", "content": [{"type": "text", "text": "好"}]}

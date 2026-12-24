@@ -364,6 +364,9 @@ def register(woof):
                 if not path.is_absolute():
                     path = Path(cwd or ".") / path
                 if not path.is_file():
+                    from woof import viewed
+                    path = viewed.stand_in(path) or path   # 以前看過的圖：暫存檔收掉了，用留下的那份
+                if not path.is_file():
                     raise ValueError(f"找不到圖片：{path}")
                 if path.suffix.lower() not in _IMAGE_EXTS:
                     raise ValueError(f"不支援的格式：{path.suffix}")
@@ -435,7 +438,7 @@ def register(woof):
             for _, p in pics:
                 pic = DIR / f"{uuid.uuid4().hex[:12]}.png"
                 pic.write_bytes(base64.b64decode(p["data"]))
-                imgs.append({"type": "image", "path": str(pic), "media_type": p["media"]})
+                imgs.append({"type": "image", "path": str(pic), "media_type": p["media"], "temp": True})
             head = f"{len(imgs)} 張圖已依序放進你的上下文。" if multi else "圖片已放進你的上下文。"
             return {"output": f"{head}\n{info}\n直接用你自己的視覺看圖回答：{question}", "images": imgs}
         from woof.agent.loop import vision_chain
@@ -482,7 +485,7 @@ def register(woof):
             for r in pics:
                 pic = DIR / f"{uuid.uuid4().hex[:12]}.png"
                 pic.write_bytes(base64.b64decode(r["png"]))
-                imgs.append({"type": "image", "path": str(pic), "media_type": r["media"]})
+                imgs.append({"type": "image", "path": str(pic), "media_type": r["media"], "temp": True})
             return {"output": f"{lead}{info}\n{hint}直接用你自己的視覺看圖回答：{question}", "images": imgs}
         from woof.agent.loop import complete, vision_chain
         from woof.config import DATA

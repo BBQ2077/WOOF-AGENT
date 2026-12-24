@@ -1089,6 +1089,9 @@ async def _run_tool(call: dict, ctx: TurnContext) -> dict:
     else:
         fails.pop(fp, None)
     ms = int((time.time() - t0) * 1000)
+    if images:
+        from woof import viewed
+        images = [viewed.settle(snapshot_image(i, ctx.session_id)) for i in images]
     await ctx.emit({"type": "tool_end", "session_id": ctx.session_id, "id": cid, "name": name,
                     "output": output, "is_error": is_error, "ms": ms, **({"images": images} if images else {})})
     try:
@@ -1097,7 +1100,7 @@ async def _run_tool(call: dict, ctx: TurnContext) -> dict:
         pass
     res = {"type": "tool_result", "id": cid, "name": name, "output": output, "is_error": is_error}
     if images:
-        res["images"] = [snapshot_image(i, ctx.session_id) for i in images]
+        res["images"] = images
     return res
 
 
@@ -1149,7 +1152,7 @@ def restore_steer() -> list[str]:
 
 def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) -> None:
     """執行中排隊的訊息：使用者插話，或內部通知（例如背景指令結束，meta 帶 internal）。
-    meta 帶 soft＝不打斷，等這一步寫完、手上的工具做完再送；沒帶＝馬上收掉這一步。
+    meta 帶 soft＝模型只是在想就馬上送（想到一半的一起交還），已經在寫、工具在跑就等手上的做完；沒帶＝馬上收掉這一步。
     這一步結束後才寫進資料庫，順序才對；排隊期間同步存在磁碟。"""
     with _steer_lock:
         _steer.setdefault(session_id, []).append({"blocks": blocks, "meta": meta})
@@ -1157,8 +1160,7 @@ def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) ->
     m = meta or {}
     if m.get("internal"):
         return
-    if not m.get("soft"):
-        _cut_now(session_id)
+    _cut_now(session_id, bool(m.get("soft")))
     _wake(session_id, bool(m.get("soft")))
 
 
@@ -1269,18 +1271,18 @@ class steer_bell:
                     _WAKE.pop(self.sid, None)
 
 
-# 正在等模型回應的步驟：session_id →｛task, cut｝。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），
+# 正在等模型回應的步驟：session_id →｛task, cut, busy｝，busy＝開始寫回覆或工具內容了，不急的插話就不收。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），
 # 不等它寫完；HTTP 連線跟著關掉，伺服器那邊也停下。內部通知不收，照樣等這一步寫完
 _CUT: dict[str, dict] = {}
 
 
-def _cut_now(session_id: str) -> None:
+def _cut_now(session_id: str, soft: bool = False) -> None:
     it = _CUT.get(session_id)
     if not it:
         return
 
     def go() -> None:
-        if _CUT.get(session_id) is it and not it["cut"]:
+        if _CUT.get(session_id) is it and not it["cut"] and not (soft and it["busy"]):
             it["cut"] = True
             it["task"].cancel()
 
@@ -1727,8 +1729,8 @@ async def run_model_loop(ctx: TurnContext) -> None:
         got = False   # 收到過模型的資料了沒（服務商自己的提示不算）
         sdk_tok = SDK_RETRIES.set(0)
         cut = False
-        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False}
-        if _user_steer_waiting(ctx.session_id):
+        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False, "busy": False}
+        if _user_steer_waiting(ctx.session_id) or _soft_steer_waiting(ctx.session_id):
             _cut_now(ctx.session_id)
         try:
             # 卡住偵測：開始回應前等 first_s 秒，之後每收到一筆資料就重新算 idle_s 秒；逾時丟 StallTimeout 走下面的重試
@@ -1746,6 +1748,8 @@ async def run_model_loop(ctx: TurnContext) -> None:
                     # 有任何資料（含 alive：工具參數之類不會變成字的）就重新起算；服務商在限流等待、換 key 時多給 60 秒
                     tmo.reschedule(now + lim + (60 if t == "notice" else 0) if lim else None)
                     w, writer = ev.get("writing"), ev.get("writer") or writer
+                    if w or t in ("text_delta", "message"):
+                        cut_it["busy"] = True
                     key = (w["n"], w["path"]) if w else w_key
                     if t not in ("text_delta", "thinking_delta", "usage", "notice") and (now - t_data >= 2 or key != w_key):
                         t_data, w_key = now, key
@@ -2134,7 +2138,7 @@ async def _prepare_subagent(parent: TurnContext, goal: str, context: str = "", m
             activity(ev)
         if progress and ev.get("type") == "tool_start":
             a = ev.get("args") or {}
-            brief = a.get("command") or a.get("path") or a.get("query") or a.get("url") or ""
+            brief = a.get("command") or a.get("path") or a.get("query") or "、".join(map(str, a.get("queries") or [])) or a.get("url") or ""
             await progress(f"{label}{ev.get('name')} {str(brief)[:120]}".rstrip())
 
     ctx = TurnContext(child, model_cfg, effort, emit)

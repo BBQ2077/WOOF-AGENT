@@ -924,6 +924,79 @@ class Background(unittest.TestCase):
         self.assertEqual(len(n), 1)                               # 只寫一次摘要
         self.assertEqual(store.get_session(self.sid)["engine_state"]["compress_count"], 1)
 
+    def send_while_compacting(self, used, first, disturb):
+        """壓縮寫到一半時做 disturb，再傳一則新訊息；回傳總共請模型寫了幾次摘要"""
+        self.set_used(used)
+        n = []
+
+        async def main():
+            gate = asyncio.Event()
+
+            async def complete(model, system, messages, *a, **k):
+                n.append(1)
+                await gate.wait()
+                return "@@ 插 5\n3. 背景寫的摘要"
+
+            with unittest.mock.patch.object(loop, "complete", complete):
+                turn = asyncio.create_task(first())
+                await asyncio.sleep(0.05)
+                self.assertEqual(len(n), 1)
+                await disturb(turn)
+                store.add_message(self.sid, "user", [{"type": "text", "text": "壓到一半傳的新訊息"}])
+                self.ctx.manual = self.ctx.force_compact = self.ctx.mid_turn = False
+                nxt = asyncio.create_task(self.hooks["prepare_turn"](self.ctx))
+                await asyncio.sleep(0.05)
+                gate.set()
+                await asyncio.wait_for(asyncio.gather(turn, nxt, return_exceptions=True), 5)
+                if C._bg.get(self.sid):
+                    await asyncio.wait_for(C._bg[self.sid], 5)
+        asyncio.run(main())
+        self.assertIn("背景寫的摘要", self.summ()["text"])
+        self.assertEqual(store.get_session(self.sid)["engine_state"]["compress_count"], 1)
+        self.assertGreater(store.get_messages(self.sid)[-1]["id"], self.summ()["through"])   # 新訊息原樣接在摘要後面
+        return len(n)
+
+    async def nothing(self, turn):
+        pass
+
+    async def steer(self, turn):
+        loop.push_steer(self.sid, [{"type": "text", "text": "插話"}], {"steer": True, "soft": True, "qid": "q"})
+        loop.hurry_steer(self.sid)                               # 再按一次 Enter：立刻插
+        await asyncio.sleep(0.05)
+        self.assertFalse(turn.done())
+        loop.pop_steer(self.sid)
+
+    async def stop_turn(self, turn):
+        turn.cancel()                                            # 停止、重新導向、切到方案模式都是取消回合
+        await asyncio.wait({turn}, timeout=2)
+        self.assertTrue(turn.cancelled())
+
+    def test_send_during_background(self):
+        self.assertEqual(self.send_while_compacting(60000, lambda: self.hooks["mid_turn"](self.ctx), self.nothing), 1)
+
+    def test_send_during_manual(self):
+        self.assertEqual(self.send_while_compacting(60000, lambda: self.hooks["force_compact"](self.ctx), self.nothing), 1)
+
+    def test_send_during_manual_near_full(self):
+        self.assertEqual(self.send_while_compacting(95000, lambda: self.hooks["force_compact"](self.ctx), self.nothing), 1)
+
+    def test_steer_while_waiting(self):
+        self.assertEqual(self.send_while_compacting(95000, lambda: self.hooks["mid_turn"](self.ctx), self.steer), 1)
+
+    def test_stop_turn_while_waiting_keeps_summary(self):
+        self.assertEqual(self.send_while_compacting(95000, lambda: self.hooks["mid_turn"](self.ctx), self.stop_turn), 1)
+
+    def test_stop_turn_on_overflow_keeps_summary(self):
+        self.ctx.force_compact = True
+        self.assertEqual(self.send_while_compacting(95000, lambda: self.hooks["mid_turn"](self.ctx), self.stop_turn), 1)
+
+    def test_stop_turn_waiting_on_background_keeps_summary(self):
+        async def first():
+            await self.hooks["mid_turn"](self.ctx)               # 先在背景開始寫
+            self.set_used(95000)
+            await self.hooks["mid_turn"](self.ctx)               # 到等待線：停下來等背景那份
+        self.assertEqual(self.send_while_compacting(60000, first, self.stop_turn), 1)
+
     def test_under_trigger_nothing(self):
         out = self.run_bg(30000)
         self.assertFalse(out["result"])

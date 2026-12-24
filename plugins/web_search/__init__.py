@@ -20,9 +20,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote_to_bytes, urlparse
 
 import httpx
 
@@ -34,6 +35,7 @@ _CLEAN_VER = hashlib.sha1(Path(page.__file__).read_bytes()).hexdigest()[:8]   # 
 
 _PAGE_SEC = 10   # 每頁擷取上限：正常 1–3 秒，大頁約 8 秒；超過就換下一家
 _TIMEOUT = httpx.Timeout(8.0, read=_PAGE_SEC + 5)
+MAX_Q = 5          # web_search 一次最多查幾件事
 CACHE_TTL = 3600   # 同一網址一小時內再擷取直接讀存檔
 # Firecrawl 抓取時先排除的頁面外框：導覽、側欄、最外層頁首頁尾、維基導覽框與語言清單、Sphinx 側欄
 _EXCLUDE = ["nav", "aside", "body > header", "body > footer", "[role=navigation]", "[role=banner]",
@@ -65,6 +67,23 @@ def _next_reset(now: float, day: int = 1) -> float:
         if ts > now:
             return ts
     return ts
+
+
+def _short_url(url: str) -> str:
+    """網址裡的 %E5%9C%A8 還原成中文（一個字從 9 個字元變 1 個）；%20、%2F 這類有作用的符號不動。"""
+    def back(m):
+        try:
+            s = unquote_to_bytes(m.group()).decode("utf-8")
+        except UnicodeDecodeError:
+            return m.group()
+        return s if s.isprintable() and not any(c.isspace() for c in s) else m.group()
+    return re.sub(r"(?:%[89A-Fa-f][0-9A-Fa-f])+", back, url or "")
+
+
+def _wire_url(url: str) -> str:
+    """送出去抓之前，把網址路徑裡的中文換回 % 編碼。"""
+    m = re.match(r"(https?://[^/?#]*)(.*)", url, re.S)
+    return m.group(1) + quote(m.group(2), safe="!#$%&'()*+,/:;=?@[]~") if m else url
 
 
 def _clip(text: str, n: int) -> str:
@@ -155,27 +174,17 @@ def register(woof):
             raise httpx.HTTPStatusError(r.text[:300], request=r.request, response=r)
         return r.json()
 
-    async def _search_firecrawl(client, key: str, query: str) -> str:
+    async def _search_firecrawl(client, key: str, query: str) -> list[tuple]:
         data = await _post(client, "https://api.firecrawl.dev/v2/search", key,
                            {"query": query, "limit": limit()})
         rows = (data.get("data") or {}).get("web") or []
-        if not rows:
-            return "沒有找到結果。"
-        out = []
-        for i, it in enumerate(rows, 1):
-            out.append(f"{i}. {it.get('title') or '（無標題）'}\n   {it.get('url', '')}\n   {_clip(it.get('description') or '', snip())}")
-        return "\n\n".join(out)
+        return [(it.get("title"), it.get("url") or "", it.get("description")) for it in rows]
 
-    async def _search_tavily(client, key: str, query: str) -> str:
+    async def _search_tavily(client, key: str, query: str) -> list[tuple]:
         data = await _post(client, "https://api.tavily.com/search", key,
                            {"query": query, "max_results": limit(), "search_depth": "basic"})
         rows = data.get("results") or []
-        if not rows:
-            return "沒有找到結果。"
-        out = []
-        for i, it in enumerate(rows, 1):
-            out.append(f"{i}. {it.get('title') or '（無標題）'}\n   {it.get('url', '')}\n   {_clip(it.get('content') or '', snip())}")
-        return "\n\n".join(out)
+        return [(it.get("title"), it.get("url") or "", it.get("content")) for it in rows]
 
     def _why(r: httpx.Response) -> str:
         """單一網址抓取失敗的原因（不是整個服務限流）。"""
@@ -277,7 +286,7 @@ def register(woof):
             return "invalid", now + 86400 * 365
         return None
 
-    async def _search(query: str) -> str | None:
+    async def _search(query: str) -> list[tuple] | None:
         """依 order 逐家試，key 用完、限流、出錯都自動換下一家／下一把；全部不行回 None。"""
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             for name in providers():
@@ -346,18 +355,35 @@ def register(woof):
         return got, why
 
     async def web_search(args: dict, ctx) -> dict:
-        q = (args.get("query") or "").strip()
-        if not q:
-            return {"output": "query 不能是空的", "is_error": True}
-        res = await _search(q)
-        if res is None:
-            return {"output": "這次搜尋沒有結果回來（服務暫時忙），稍後再搜一次或換個關鍵字。"}
-        return {"output": res}
+        # 每筆各搜各的、同時進行。query 是舊對話固定住的寫法，照樣收
+        raw = args.get("queries") or args.get("query") or []
+        qs = [" ".join(q.split()) for q in ([raw] if isinstance(raw, str) else raw) if isinstance(q, str)]
+        qs = list(dict.fromkeys(q for q in qs if q))
+        if not qs:
+            return {"output": "queries 不能是空的", "is_error": True}
+        more, qs = qs[MAX_Q:], qs[:MAX_Q]
+        top = max(min(3, limit()), min(limit(), 15 // len(qs)))   # 查越多件，每件列少一點，合計約 15 筆
+        seen, parts = set(), []
+        for q, rows in zip(qs, await asyncio.gather(*(_search(q) for q in qs))):
+            if rows is None:
+                body = "這次搜尋沒有結果回來（服務暫時忙），稍後再搜一次或換個關鍵字。"
+            elif not rows:
+                body = "沒有找到結果。"
+            else:
+                new = [r for r in rows if r[1] not in seen][:top]
+                seen.update(r[1] for r in new)
+                body = "\n\n".join(f"{i}. {t or '（無標題）'}\n   {_short_url(u)}\n   {_clip(d or '', snip())}"
+                                   for i, (t, u, d) in enumerate(new, 1)) or "找到的網頁上面都列過了。"
+            parts.append(f"## {q}\n\n{body}" if len(qs) > 1 else body)
+        if more:
+            parts.append(f"一次最多 {MAX_Q} 筆，這些還沒搜：" + "、".join(more))
+        return {"output": "\n\n".join(parts)}
 
     async def web_extract(args: dict, ctx) -> dict:
         urls = [u.strip() for u in (args.get("urls") or []) if isinstance(u, str) and u.strip()][:5]
         if not urls:
             return {"output": "urls 不能是空的", "is_error": True}
+        urls = list(dict.fromkeys(_wire_url(u) for u in urls))
         bad = [u for u in urls if not u.startswith(("http://", "https://"))]
         if bad:
             return {"output": "網址必須以 http:// 或 https:// 開頭：" + ", ".join(bad), "is_error": True}
@@ -385,13 +411,17 @@ def register(woof):
                 cause = "頁面內容要登入或靠 JS 才顯示"
             else:
                 cause = "這次沒抓到，稍後同網址可以再試"
-            return f"## {u}\n\n這頁沒抓到：{cause}。其他網址不受影響；要這頁的內容，可以用 web_search 搜它的標題看摘要。"
-        blocks = [render(done[u], keys, full, len(done)) if u in done else fail(u) for u in urls]
+            return f"## {_short_url(u)}\n\n這頁沒抓到：{cause}。其他網址不受影響；要這頁的內容，可以用 web_search 搜它的標題看摘要。"
+        blocks = [render({**done[u], "url": _short_url(u)}, keys, full, len(done)) if u in done else fail(u) for u in urls]
         return {"output": "\n\n".join(blocks)}
 
-    woof.add_tool("web_search", "搜尋網路，回傳標題、網址和摘要。需要網頁全文時再用 web_extract。",
-                  {"type": "object", "properties": {"query": {"type": "string", "description": "搜尋關鍵字"}},
-                   "required": ["query"]}, web_search)
+    woof.add_tool("web_search", "搜尋網路，回傳標題、網址和摘要。queries 每一筆會各自搜尋：一筆只查一件事，要查幾件事就分幾筆，"
+                  "不要把幾個主題的關鍵字串成一行。需要網頁全文時再用 web_extract。",
+                  {"type": "object", "properties": {
+                      "queries": {"type": "array", "items": {"type": "string"},
+                                  "description": f"1～{MAX_Q} 筆，每筆寫成一句短問句或幾個詞，人名、作品名、產品名要寫進去。"
+                                                 "例：[\"綠角 指數化投資 什麼時候該賣出\", \"資產配置 再平衡 多久一次\"]"}},
+                   "required": ["queries"]}, web_search)
     woof.add_tool("web_extract", "擷取最多 5 個網頁。短的直接給全文；長的先給預覽：標題、摘要、標題目錄（附存檔行號）、開頭，"
                   "以及 find 關鍵字命中的段落和前後文。一次讀越多頁，每頁預覽越短；要細節就挑一頁用 find 或 full。"
                   "全文都會存檔：要整篇設 full=true，要某一節用 read_file 加目錄行號；"

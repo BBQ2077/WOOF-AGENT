@@ -24,7 +24,7 @@ from . import cron, keypool, openai_oauth, procs, remote, store
 from .agent.loop import (AGENT_RUNS, COMPACTING, all_queues, drop_steer, sub_alive, flush_steer, hold_steer, hurry_steer, mark_interrupted, peek_steer,
                          pending_approvals, pop_steer, push_steer, queue_items, requeue_steer, reset_allow_all,
                          resolve_approval, resume_session, run_turn)
-from . import config
+from . import config, viewed
 from .config import DATA, PLUGINS, WEB_DIST, load_config, load_keys, save_config, save_keys
 from .loader import REG, tool_desc
 from .prompts import get as _prompt_get
@@ -326,17 +326,18 @@ async def budget_save(body: dict):
 
 @app.get("/api/quota")
 async def quota_api(force: int = 0):
-    """各商剩餘額度（只列有 key 的商）。帳單日取 config 的 billing_day，有提供實際重置日的以商家為準。"""
+    """各商與工具的剩餘額度（只列有 key 的）。帳單日取 config 的 billing_day，有提供實際重置日的以商家為準。"""
     from woof import config as wcfg, keypool, quota
     cfg = wcfg.load_config()
-    rows = []
-    seen = set()
-    for v in cfg.get("vendors", []) or []:
+    todo, seen = [], set()
+    for v in [*(cfg.get("vendors", []) or []), *({"id": p, "label": n, "key_pool": p} for p, n in quota.TOOLS.items())]:
         pool_name = v.get("key_pool")
         if not pool_name or pool_name in seen or not keypool.pool(pool_name).entries:
             continue
         seen.add(pool_name)
-        r = await quota.query(pool_name, force=bool(force))
+        todo.append((v, pool_name))
+    rows = []
+    for (v, pool_name), r in zip(todo, await asyncio.gather(*(quota.query(p, force=bool(force)) for _, p in todo))):
         row = {"vendor": v.get("id"), "label": v.get("label", v.get("id")), "pool": pool_name, **r}
         if v.get("billing_day"):
             row["billing_day"] = int(v["billing_day"])
@@ -1131,6 +1132,7 @@ async def get_settings():
     return {
         "workdir": cfg.get("workdir") or "",
         "terminal_shell": cfg.get("terminal_shell") or "auto",
+        "image_cap_gb": viewed.clean_cap(cfg.get("image_cap_gb", viewed.CAP_GB)),
         "api_retries": _api_retries_cfg(cfg),
         "first_timeout": _clamp_int(cfg.get("first_timeout", 60), 0, 3600, 60),
         "retry_extra": _clamp_int(cfg.get("retry_extra", 60), 0, 3600, 60),
@@ -1182,6 +1184,8 @@ async def put_settings(body: dict):
         cfg["workdir"] = str(body["workdir"]).strip()
     if "redact_secrets" in body:
         cfg["redact_secrets"] = bool(body["redact_secrets"])
+    if "image_cap_gb" in body:
+        cfg["image_cap_gb"] = viewed.clean_cap(body["image_cap_gb"])
     if "terminal_shell" in body:
         sh = str(body["terminal_shell"] or "auto")
         cfg["terminal_shell"] = sh if sh in ("auto", "bash", "powershell", "pwsh", "cmd") else "auto"
@@ -1741,6 +1745,15 @@ async def _snapshot_housekeeping():
                 logging.getLogger("woof").info("回收沒人用的貼圖 %d 張（%.1f MB）", n, size / 1e6)
         except Exception:
             logging.getLogger("woof").exception("整理快照失敗")
+        try:
+            from . import viewed
+
+            r = await asyncio.to_thread(viewed.tidy)
+            if r["dup"] or r["old"]:
+                logging.getLogger("woof").info("看過的圖：收掉重複的 %d 張（%.1f MB）、超過上限的舊圖 %d 張（%.1f MB）",
+                                               r["dup"], r["dup_bytes"] / 1e6, r["old"], r["old_bytes"] / 1e6)
+        except Exception:
+            logging.getLogger("woof").exception("整理看過的圖失敗")
         try:
             from . import retention
 
@@ -2314,6 +2327,9 @@ async def pty_ws(ws: WebSocket, tid: str):
 @app.get("/api/file")
 async def get_file(path: str):
     p = Path(path)
+    if not p.is_file():
+        from . import viewed
+        p = await asyncio.to_thread(viewed.stand_in, p) or p
     if not p.is_file():
         raise HTTPException(404, "檔案不存在")
     if not _allowed(p):

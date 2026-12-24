@@ -1,8 +1,9 @@
 """各家剩餘額度查詢（只讀端點，不呼叫模型、不花錢）。
 
 支援：DeepSeek（餘額）、OpenRouter（金鑰額度）、CommandCode（訂閱的 5 小時／每週／每月用量）、
-OpenCode Go（訂閱的 5 小時／每週／每月用量；和 Zen 共用同一把 key，Zen 餘額沒有查詢端點）、Tavily（用量）、Firecrawl（點數）。
-沒有餘額端點的商（NVIDIA NIM、Ollama 等）回傳 supported=False。
+OpenCode Go（訂閱的 5 小時／每週／每月用量；和 Zen 共用同一把 key，Zen 餘額沒有查詢端點）、
+Ollama Cloud（方案額度與加購）、Vercel AI Gateway（餘額與 Token Pass）、Tavily（用量）、Firecrawl（點數）。
+沒有餘額端點的商（NVIDIA NIM 等）回傳 supported=False；沒訂閱、已過期又沒剩額度的回傳 gone=True。兩種畫面都不顯示。
 結果快取 120 秒，避免每次開面板都打一次。
 """
 from __future__ import annotations
@@ -17,10 +18,10 @@ from datetime import datetime, timedelta
 from woof import keypool
 
 CACHE_TTL = 120
-_cache: dict[str, tuple[float, dict]] = {}
+_cache: dict[str, tuple[float, str, dict]] = {}   # 池名 → (時間, 用哪把 key 查的, 結果)
 
 # 依 key_pool 名稱對應查詢函式
-SUPPORTED = {"deepseek", "openrouter", "commandcode", "opencode-zen", "opencode-go", "tavily", "firecrawl"}
+TOOLS = {"tavily": "Tavily", "firecrawl": "Firecrawl"}   # 不是模型商、但查得到額度的工具
 
 
 class HTTPFail(RuntimeError):
@@ -86,14 +87,14 @@ def _fetch_openrouter(key: str) -> dict:
     limit = d.get("limit")
     rem = d.get("limit_remaining")
     if limit is not None:
-        items.append({"label": "金鑰額度", "value": f"{_money(rem)} / {_money(limit)}", "unit": "USD",
+        items.append({"label": "金鑰額度", "value": f"剩 {_money(rem)} / {_money(limit)}", "unit": "USD",
                       "pct": None if not limit else max(0.0, min(100.0, (1 - float(rem or 0) / float(limit)) * 100))})
     else:
         items.append({"label": "金鑰額度", "value": "無上限", "unit": ""})
     items.append({"label": "本月已用", "value": _money(d.get("usage_monthly", d.get("usage"))), "unit": "USD"})
     items.append({"label": "今天已用", "value": _money(d.get("usage_daily")), "unit": "USD"})
-    if d.get("is_free_tier") is not None:
-        items.append({"label": "免費層", "value": "是" if d.get("is_free_tier") else "否", "unit": ""})
+    if d.get("is_free_tier"):
+        items.append({"label": "免費層", "value": "是", "unit": ""})
     return {"items": items}
 
 
@@ -102,6 +103,22 @@ def _pct(used, cap) -> float | None:
         return max(0.0, min(100.0, float(used) / float(cap) * 100)) if float(cap) > 0 else None
     except (TypeError, ValueError):
         return None
+
+
+def _num(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _past(when) -> bool:
+    """這個時間（ISO 字串或毫秒）已經過了；看不懂就當作還沒過。"""
+    try:
+        t = float(when) / 1000 if isinstance(when, (int, float)) else datetime.fromisoformat(str(when).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return False
+    return t < time.time()
 
 
 def _fetch_commandcode(key: str) -> dict:
@@ -114,17 +131,25 @@ def _fetch_commandcode(key: str) -> dict:
         w = wl.get(k) or {}
         if w.get("cap") is None:
             continue
-        items.append({"label": label, "value": f"{_money(w.get('used'))} / {_money(w.get('cap'))}", "unit": "USD",
+        items.append({"label": label, "value": f"已用 {_money(w.get('used') or 0)} / {_money(w.get('cap'))}", "unit": "USD",
                       "pct": 100.0 if w.get("exceeded") else _pct(w.get("used"), w.get("cap")), "reset_ms": w.get("resetAt")})
     c = d.get("credits") or {}
-    period_end, plan, ending = None, "", False
+    period_end, plan, ending, active = None, "", False, False
     try:
         s = (_get(f"{base}/billing/subscriptions", key).get("data") or {})
         period_end, plan = s.get("currentPeriodEnd"), s.get("planId") or ""
         ending = bool(s.get("cancelAtPeriodEnd") or s.get("cancelAt"))
+        active = (bool(plan or period_end) and str(s.get("status") or "active").lower() in ("active", "trialing", "past_due")
+                  and not (period_end and _past(period_end)))
     except RuntimeError:
         pass
     left = c.get("monthlyCredits")
+    if not active:
+        if not any(_num(c.get(k)) > 0 for k in ("monthlyCredits", "purchasedCredits", "freeCredits")):
+            return {"items": [], "gone": True}   # 訂閱過期、也沒剩額度：官方仍會回上個月的數字，不能當成現在的
+        items, plan, period_end = [], "", None
+        if _num(left) <= 0:
+            left = None
     used = None
     try:
         used = _get(f"{base}/usage/summary", key).get("totalMonthlyCredits")
@@ -151,9 +176,8 @@ def _fetch_opencode(key: str) -> dict:
     try:
         d = _get("https://opencode.ai/zen/go/v1/usage", key)
     except HTTPFail as e:
-        if e.code == 403 and "subscription required" in e.body.lower():
-            return {"items": [{"label": "Go 訂閱", "value": "未訂閱", "unit": ""}],
-                    "note": "訂閱 OpenCode Go 後，這裡會顯示 5 小時、每週、每月用量；Zen 餘額沒有查詢端點"}
+        if e.code == 403:
+            return {"items": [], "gone": True}
         raise
     now_ms = time.time() * 1000
     items = []
@@ -165,26 +189,69 @@ def _fetch_opencode(key: str) -> dict:
         if str(w.get("status") or "ok").lower() != "ok":
             pct = 100.0
         reset = now_ms + float(w["resetInSec"]) * 1000 if w.get("resetInSec") is not None else None
-        items.append({"label": label, "value": f"已用 {pct:.0f}%", "unit": "", "pct": pct, "reset_ms": reset})
+        items.append({"label": label, "value": "", "unit": "", "pct": pct, "reset_ms": reset})
     if "useBalance" in d:
         items.append({"label": "用完改扣餘額", "value": "開" if d.get("useBalance") else "關", "unit": ""})
     return {"items": items, "plan": "OpenCode Go"}
+
+
+def _fetch_ollama(key: str) -> dict:
+    """Ollama Cloud：官方 GET /api/balance。新方案給金額，舊方案給 5 小時和每週剩餘百分比。"""
+    d = _get("https://ollama.com/api/balance", key)
+    inc = d.get("included") or {}
+    items = []
+    if inc.get("allowance_usd") is not None:
+        left, cap = _num(inc.get("balance_usd")), _num(inc.get("allowance_usd"))
+        if cap > 0 or left > 0:
+            items.append({"label": "本月額度", "value": f"剩 {_money(left)} / {_money(cap)}", "unit": "USD",
+                          "pct": _pct(cap - left, cap), "reset_ms": (inc.get("period") or {}).get("until")})
+    for k, label in (("session", "5 小時"), ("weekly", "每週")):
+        w = inc.get(k) or {}
+        if w.get("remaining_percent") is None:
+            continue
+        left = max(0.0, min(100.0, _num(w["remaining_percent"])))
+        items.append({"label": label, "value": "", "unit": "", "pct": 100 - left, "reset_ms": w.get("resets_at")})
+    bought = _num((d.get("purchased") or {}).get("balance_usd"))
+    if bought:
+        items.append({"label": "加購額度", "value": _money(bought), "unit": "USD"})
+    return {"items": items, "gone": not items}
+
+
+def _fetch_vercel(key: str) -> dict:
+    """Vercel AI Gateway：官方 GET /v1/credits。"""
+    d = _get("https://ai-gateway.vercel.sh/v1/credits", key)
+    items = [{"label": "餘額", "value": _amount(d.get("balance") or 0), "unit": "USD"}]
+    if _num(d.get("total_used")):
+        items.append({"label": "累計已用", "value": _money(d["total_used"]), "unit": "USD"})
+    tp = d.get("token_pass") or {}
+    w = tp.get("window") or {}
+    if w.get("limit") is not None:
+        items.append({"label": "5 小時", "value": f"已用 {_money(w.get('used') or 0)} / {_money(w['limit'])}", "unit": "USD",
+                      "pct": _pct(w.get("used") or 0, w["limit"]), "reset_ms": w.get("resets_at")})
+    if tp.get("remaining") is not None:
+        items.append({"label": "Token Pass 剩餘", "value": _money(tp["remaining"]), "unit": "USD", "reset_ms": tp.get("resets_at")})
+    return {"items": items}
 
 
 def _fetch_tavily(key: str) -> dict:
     d = _get("https://api.tavily.com/usage", key)
     k = d.get("key") or {}
     a = d.get("account") or {}
-    items = [{"label": "本金鑰用量", "value": f"{k.get('usage', 0)} / {k.get('limit') or '無上限'}", "unit": "次"}]
-    if a:
-        items.append({"label": "方案", "value": str(a.get("current_plan", "—")), "unit": ""})
-        items.append({"label": "方案用量", "value": f"{a.get('plan_usage', 0)} / {a.get('plan_limit') or '—'}", "unit": "次"})
-    return {"items": items}
+    items = []
+    if a.get("plan_limit"):
+        items.append({"label": "本月額度", "value": f"已用 {a.get('plan_usage') or 0} / {a['plan_limit']}", "unit": "點",
+                      "pct": _pct(a.get("plan_usage") or 0, a["plan_limit"])})
+    if k.get("limit") or not items:
+        items.append({"label": "這把 key", "value": f"已用 {k.get('usage') or 0} / {k.get('limit') or '無上限'}", "unit": "點",
+                      "pct": _pct(k.get("usage") or 0, k.get("limit"))})
+    return {"items": items, "plan": str(a.get("current_plan") or "")}
 
 
 def _fetch_firecrawl(key: str) -> dict:
     d = (_get("https://api.firecrawl.dev/v2/team/credit-usage", key).get("data") or {})
-    items = [{"label": "剩餘點數", "value": f"{d.get('remainingCredits', '—')} / {d.get('planCredits', '—')}", "unit": "點"}]
+    left, cap = d.get("remainingCredits"), d.get("planCredits")
+    items = [{"label": "本月點數", "value": f"剩 {'—' if left is None else left} / {'—' if cap is None else cap}", "unit": "點",
+              "pct": None if left is None else _pct(_num(cap) - _num(left), cap)}]
     reset = None
     if d.get("billingPeriodEnd"):
         try:
@@ -196,6 +263,7 @@ def _fetch_firecrawl(key: str) -> dict:
 
 FETCH = {"deepseek": _fetch_deepseek, "openrouter": _fetch_openrouter, "commandcode": _fetch_commandcode,
          "opencode-zen": _fetch_opencode, "opencode-go": _fetch_opencode,
+         "ollama": _fetch_ollama, "vercel": _fetch_vercel,
          "tavily": _fetch_tavily, "firecrawl": _fetch_firecrawl}
 
 
@@ -219,33 +287,31 @@ def next_billing_day(day: int, now: datetime | None = None) -> str | None:
 
 
 def _key_for(pool_name: str) -> str | None:
-    e = keypool.pool(pool_name).get()
+    """拿來查額度的 key：優先用目前可用的；都用完或限流中就拿第一把沒停用的，用完了更需要看額度。"""
+    p = keypool.pool(pool_name)
+    e = p.get() or next((x for x in p.entries if x.status != "disabled"), None)
     return e.key if e else None
 
 
-def _query_one(pool_name: str) -> dict:
-    fn = FETCH.get(pool_name)
-    key = _key_for(pool_name)
-    if not key:
-        return {"supported": True, "ok": False, "error": "沒有可用的金鑰"}
-    if fn is None:
-        return {"supported": False}
+def _query_one(pool_name: str, key: str) -> dict:
     try:
-        out = fn(key)
-        return {"supported": True, "ok": True, **out}
-    except RuntimeError as e:
-        return {"supported": True, "ok": False, "error": str(e)}
+        return {"supported": True, "ok": True, **FETCH[pool_name](key)}
+    except HTTPFail as e:
+        return {"supported": True, "ok": False, "error": "key 無效或已過期" if e.code == 401 else str(e)}
+    except Exception as e:   # 一家的回應格式變了，不能讓整欄都讀不到
+        return {"supported": True, "ok": False, "error": str(e) if isinstance(e, RuntimeError) else "回應格式看不懂"}
 
 
 async def query(pool_name: str, force: bool = False) -> dict:
     now = time.time()
+    if pool_name not in FETCH:
+        return {"supported": False}
+    key = _key_for(pool_name)
+    if not key:
+        return {"supported": True, "gone": True}
     hit = _cache.get(pool_name)
-    if hit and not force and now - hit[0] < CACHE_TTL:
-        return hit[1]
-    if pool_name not in SUPPORTED:
-        res = {"supported": False}
-    else:
-        res = await asyncio.to_thread(_query_one, pool_name)
-    res["at"] = int(now)
-    _cache[pool_name] = (now, res)
+    if hit and not force and now - hit[0] < CACHE_TTL and hit[1] == key:
+        return hit[2]
+    res = {**await asyncio.to_thread(_query_one, pool_name, key), "at": int(now)}
+    _cache[pool_name] = (now, key, res)
     return res

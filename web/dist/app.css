@@ -108,7 +108,7 @@ kbd{font-family:var(--mono);font-size:10px;color:var(--faint);border:1px solid v
 .msg.user{display:flex;flex-direction:column;align-items:flex-end;gap:6px}
 .bubble{background:var(--bubble);padding:9px 14px;border-radius:16px 16px 4px 16px;max-width:80%;white-space:pre-wrap;word-break:break-word;line-height:1.6}
 .msg.user.pending .bubble{opacity:.55;border:1px dashed var(--line2)}
-.thumbs{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.thumbs{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start}
 .thumbs img{max-width:220px;max-height:160px;border-radius:var(--r);cursor:zoom-in;border:1px solid var(--line)}
 .who{font-size:11.5px;color:var(--faint);margin-bottom:3px;font-weight:600}
 .md{line-height:1.6;word-break:break-word}
@@ -1951,7 +1951,8 @@ body.pane2 #paneA{padding:0}
 .cp-tool .cp-sw{display:inline-block;vertical-align:middle;margin-left:10px;overflow:visible}
 .cp-tool .cp-sw.pend{background:var(--warn)}
 .cp-tool .cp-sw.dis{opacity:.35;cursor:not-allowed}
-.tool .timgs{display:flex;gap:6px;padding:6px 10px 8px;flex-wrap:wrap}
+.tool .timgs{display:flex;gap:6px;padding:6px 10px 8px;flex-wrap:wrap;align-items:flex-start}
+.tool .timgs .tgone{padding:8px 12px;border:1px dashed var(--line);border-radius:6px;color:var(--muted);font-size:12px}
 .tool .timgs img{max-height:120px;max-width:220px;border-radius:6px;border:1px solid var(--line);cursor:zoom-in;object-fit:contain;background:var(--panel)}
 
 /* 丟給寵物的附件：輸入框上方待送的、紀錄裡已送的 */
@@ -1968,7 +1969,7 @@ body.pane2 #paneA{padding:0}
 .petatts .pa.doc small{color:var(--faint)}
 .petatts .pa span{position:absolute;top:-6px;right:-6px;width:16px;height:16px;border-radius:50%;background:var(--text);color:var(--bg);
   font-size:11px;line-height:16px;text-align:center;cursor:pointer}
-.pmsg.u .patt{display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;margin-bottom:3px}
+.pmsg.u .patt{display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;align-items:flex-start;margin-bottom:3px}
 .pmsg.u .patt img{max-width:120px;max-height:120px;border-radius:8px;cursor:zoom-in;display:block}
 .pmsg.u .patt .pdoc{font-size:11.5px;padding:3px 8px;border-radius:8px;background:var(--panel2);border:1px solid var(--line2);cursor:pointer}
 #panePet.drop .petwrap{outline:2px dashed var(--acc);outline-offset:-6px;border-radius:10px}
@@ -2039,8 +2040,9 @@ body.pane2 #paneA{padding:0}
 .chips[hidden],.fld[hidden],.frow2[hidden],.acct[hidden]{display:none}
 
 /* 窄側欄與多動作對話框 */
-.right .tabs{overflow-x:auto;scrollbar-width:thin;align-items:center}
-.right .tabs div{white-space:nowrap;flex:1 0 auto;justify-content:center;padding:0 3px}
+.right .tabs{overflow-x:auto;overflow-y:hidden;scrollbar-width:none;align-items:center}
+.right .tabs::-webkit-scrollbar{display:none}
+.right .tabs div{white-space:nowrap;flex:1 0 auto;justify-content:center;padding:0 3px;margin-bottom:0}
 .mft{flex-wrap:wrap;flex-shrink:0}
 .mft .btn{height:auto;min-height:32px;max-width:100%;padding-block:5px;white-space:normal;overflow-wrap:anywhere;justify-content:center;text-align:center}
 .mft:has([data-x]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
@@ -2050,13 +2052,15 @@ body.pane2 #paneA{padding:0}
 .acct-row select{max-width:100%}
 @media(max-width:480px){.mft:has([data-x]){grid-template-columns:1fr}.pickhd{flex-wrap:wrap}.pickhd input{min-width:100%}.picker label small{max-width:48%;overflow-wrap:anywhere}}
 #cgptQuota .qhd small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#cgptQuota .qbody{gap:10px;padding-block:12px}
-#cgptQuota .qmuted{margin:0;line-height:1.5;font-size:11px}
+#cgptQuota .qbody,#quotaBox .qbody{gap:10px;padding-block:12px}
+#quotaBox .qbody>small{margin:0}
+.cg-window .qmuted{margin:0;line-height:1.5;font-size:11px}
 .cg-window{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 6px;align-items:baseline;font-size:12px;font-variant-numeric:tabular-nums}
 .cg-window .ubar,.cg-window small{grid-column:1/-1}
 .cg-window .ubar{height:5px;margin:0}
 .cg-window .ubar i{background:var(--text)}
-.cg-window b{font-weight:600}
+.cg-window .ubar i.warn{background:var(--warn)}.cg-window .ubar i.bad{background:var(--bad)}
+.cg-window b{font-weight:600}.cg-window b.bad{color:var(--bad)}
 .cg-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;font-size:12px}
 .cg-actions a{color:var(--acc);text-decoration:none}
 .cg-actions a:hover{text-decoration:underline}

@@ -763,12 +763,19 @@ document.addEventListener('toggle', (e) => {
 const MEDIA_RE = /(?:(?<![\w:/.])MEDIA:|(?<![\w:/.]))(?:[A-Za-z]:[\\/]|\/)[^\s`"'<>|*?]+?\.(png|jpe?g|gif|webp|bmp|mp4|webm|mov|mp3|wav|m4a|ogg)(?![\w])/gi;
 const IMG_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i, VID_EXT = /\.(mp4|webm|mov)$/i;
 // 訊息文字裡的本機圖片／影片／音訊路徑 → 直接預覽（檔案不存在或不在允許清單時自動隱藏）
-function attachMedia(box, text) {
-  const seen = new Set(); const found = [];
-  for (const m of String(text || '').matchAll(MEDIA_RE)) {
-    const p = m[0].replace(/^MEDIA:/, ''); if (seen.has(p)) continue; seen.add(p); found.push(p);
-    if (found.length >= 6) break;
+// 寫了 MEDIA: 的是指定要給使用者看的，全部顯示；只是順便提到的路徑最多預覽 6 個（路徑本身照樣能點開）
+function mediaPaths(text) {
+  const found = new Set(); let loose = 0;
+  for (const [s] of String(text || '').matchAll(MEDIA_RE)) {
+    const p = s.replace(/^MEDIA:/i, '');
+    if (found.has(p) || (p === s && loose >= 6)) continue;
+    if (p === s) loose++;
+    found.add(p);
   }
+  return [...found];
+}
+function attachMedia(box, text) {
+  const found = mediaPaths(text);
   if (!found.length) return;
   const wrap = document.createElement('div'); wrap.className = 'mprev';
   for (const p of found) {
@@ -1072,7 +1079,7 @@ function wsSend(obj) {
 // 每個對話最近一次有動靜的時間與內容：背景子代理、審核在跑但畫面沒在閃時，用它告訴使用者「還在動」
 function actText(ev) {
   const a = ev.args || {};
-  const brief = String(a.command || a.path || a.query || a.url || a.goal || '').replace(/\s+/g, ' ').slice(0, 60);
+  const brief = String(a.command || a.path || a.query || (Array.isArray(a.queries) && a.queries.join('、')) || a.url || a.goal || '').replace(/\s+/g, ' ').slice(0, 60);
   switch (ev.type) {
     case 'run_start': return '開始';
     case 'delta': return ev.kind === 'thinking' || ev.thinking ? '思考中' : '寫回覆中';
@@ -2213,7 +2220,7 @@ function toolArgSummary(name, a) {
   if (!a) return '';
   // 工具延遲載入的橋接：直接顯示真正要用的工具
   if (name === 'tool_call' && Array.isArray(a.calls)) return '→ ' + a.calls.map((c) => (c && c.name) || '?').join('、');
-  if (name === 'tool_search' && Array.isArray(a.queries)) return a.queries.join('、').slice(0, 160);
+  if ((name === 'tool_search' || name === 'web_search') && Array.isArray(a.queries)) return a.queries.join('、').slice(0, 160);
   if (name === 'tool_describe' && Array.isArray(a.names)) return a.names.join('、').slice(0, 160);
   if (name === 'vision_analyze' && Array.isArray(a.images)) {
     const ps = a.images.map((x) => x && (x.path || x.url) ? String(x.path || x.url).split(/[\\/]/).pop() + (x.region ? '[' + x.region + ']' : '') : '?');
@@ -2251,7 +2258,8 @@ function fmtArgs(a) {
     if (typeof v === 'string') {
       if (v.includes(NL) || v.length > 120) lines.push(`${k}:`, ...v.split(NL).map((l) => '  ' + l));
       else lines.push(`${k}: ${v}`);
-    } else lines.push(`${k}: ${JSON.stringify(v)}`);
+    } else if (Array.isArray(v) && v.length > 1 && v.every((x) => typeof x === 'string')) lines.push(`${k}:`, ...v.map((x) => '  ' + x));
+    else lines.push(`${k}: ${JSON.stringify(v)}`);
   }
   return lines.join(NL);
 }
@@ -2337,7 +2345,12 @@ function toolCard(call, result) {
     box.className = 'timgs';
     for (const p of imgs) {
       const im = document.createElement('img');
-      im.src = fileUrl(p.path); im.loading = 'lazy'; im.title = p.path;
+      im.src = fileUrl(p.snap || p.path); im.loading = 'lazy'; im.title = p.path;
+      im.onerror = () => {
+        const gone = document.createElement('span');
+        gone.className = 'tgone'; gone.textContent = '圖片已清理'; gone.title = p.path;
+        im.replaceWith(gone);
+      };
       im.onclick = (ev) => { ev.stopPropagation(); openViewer(im, [...box.querySelectorAll('img')].map((x) => x.src)); };
       box.appendChild(im);
     }
@@ -3808,7 +3821,7 @@ const I18N = {
 const BUSY_KEYS = ['steer', 'now', 'queue', 'interrupt'];
 const BUSY_LABEL = { steer: '插話', now: '立刻插', queue: '排隊', interrupt: '重新導向' };
 const BUSY_SEND = { steer: '插話：這一步做完就插', now: '立刻插：打斷這一步', queue: '排隊訊息', interrupt: '重新導向目前的執行' };
-const BUSY_HINT = { steer: '手上這個工具做完就插進去，不打斷；後面還沒開始的指令先不跑。急的話再按一次 Enter', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
+const BUSY_HINT = { steer: '模型還在想就馬上插進去；已經在寫、工具在跑，就等手上這個做完，後面還沒開始的指令先不跑。急的話再按一次 Enter', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
 function busyMode() { const v = localStorage.getItem('woof.busy'); return BUSY_KEYS.includes(v) ? v : 'steer'; }
 const busyAction = busyMode;
 // 立刻插：還在等這一步的話，不等了。剛送出、排隊列還沒回來的那一瞬間也算
@@ -5151,30 +5164,15 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// ---- 額度：模型商與工具 API 分開
+// ---- 額度：只列查得到額度的；金鑰狀態在「設定 → API 金鑰」看
 const KEY_TAG = { ok: ['t-ok', '可用'], exhausted: ['t-ex', '額度用完'], rate_limited: ['t-rl', '限流中'], invalid: ['t-ex', '無效'], disabled: ['t-off', '停用'] };
-function llmPools() {
-  const map = new Map();
-  for (const v of S.vendors) if (v.key_pool) { if (!map.has(v.key_pool)) map.set(v.key_pool, []); map.get(v.key_pool).push(v.label || v.id); }
-  for (const m of S.models) if (m.key_pool && !map.has(m.key_pool)) map.set(m.key_pool, [m.vendor_label]);
-  return map;
-}
-function keyRows(list) {
-  if (!list || !list.length) return '<div class="qempty">還沒有 key · <a data-goset="keys">去新增</a></div>';
-  return list.map((k, i) => {
-    const [cls, txt] = KEY_TAG[k.status] || ['t-off', k.status];
-    const until = k.until ? `${new Date(k.until * 1000).toLocaleString('zh-TW', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 恢復` : '';
-    return `<div class="qrow"><span class="ql">${esc(k.label || '第 ' + (i + 1) + ' 把')}</span><span class="tag ${cls}">${txt}</span>`
-      + `<span class="qh">${esc(k.hint)}${until ? ' · ' + esc(until) : ''}${k.note ? ' · ' + esc(k.note) : ''}</span></div>`;
-  }).join('');
-}
 // 額度分頁哪些卡片要隱藏（存本機，勾掉就不顯示也不查詢）
 let QHIDE = new Set();
 try { QHIDE = new Set(JSON.parse(localStorage.getItem('woof.quotaHide') || '[]')); } catch { QHIDE = new Set(); }
 const qShown = (id) => !QHIDE.has(id);
 function quotaCfgHtml() {
   const list = [['usage', '用量（本機紀錄）'], ...(S.quotaExtra || []),
-    ...(S.quotaList || []).map((v) => [v.pool, v.label]), ['keys_llm', '模型商金鑰'], ['keys_tool', '搜尋與工具 API']];
+    ...(S.quotaList || []).map((v) => [v.pool, v.label])];
   return '<div class="qcard qcfg"><div class="qbody">' + list.map(([id, label]) =>
     `<label class="qrow"><span class="ql">${esc(label)}</span><input type="checkbox" data-qshow="${esc(id)}"${qShown(id) ? ' checked' : ''}></label>`).join('') + '</div></div>';
 }
@@ -5284,33 +5282,15 @@ setInterval(() => {
 }, 30000);
 function renderKeys(fetchUsage) {
   const pane = $('#paneKeys');
-  const llm = llmPools();
-  const all = S.keys || {};
-  let html = '<div class="sec">模型商</div>';
   const chat = S.vendors.some((v) => v.auth === 'chatgpt_plan');
   S.quotaExtra = chat ? [['chatgpt_plan', 'ChatGPT 訂閱']] : [];
-  if (!qShown('keys_llm')) html = '';
-  let shown = 0;
-  for (const [pool, names] of llm) {
-    if (!qShown('keys_llm')) break;
-    if (!(all[pool] || []).length) continue;
-    shown += 1;
-    html += `<div class="qcard"><div class="qtop">${avatar(names[0])}<div class="qhd"><b>${esc(names.join('、'))}</b><small>金鑰池 ${esc(pool)} · ${(all[pool] || []).length} 把</small></div></div>`
-      + `<div class="qbody">${keyRows(all[pool])}</div></div>`;
-  }
-  if (!shown && qShown('keys_llm')) html += '<div class="qempty">目前沒有已設好 key 的 API 模型商；設定好 key 後才會出現額度。</div>';
-  const tools = Object.keys(all).filter((p) => !llm.has(p));
-  if (qShown('keys_tool')) html += '<div class="sec">搜尋與工具 API</div>';
-  if (qShown('keys_tool')) html += tools.length ? tools.map((pool) => `<div class="qcard"><div class="qtop">${avatar(TOOL_POOL_LABEL[pool] || pool)}<div class="qhd"><b>${esc(TOOL_POOL_LABEL[pool] || pool)}</b><small>${esc(TOOL_POOL_DESC[pool] || '金鑰池 ' + pool)} · ${all[pool].length} 把</small></div></div>`
-    + `<div class="qbody">${keyRows(all[pool])}</div></div>`).join('') : '<div class="qempty">沒有工具類的 key</div>';
-  html += '<p class="foot">同一池的 key 用完一把才換下一把。重置日：商家有提供的以商家為準，其餘依 config 的 billing_day（沒設就不顯示）。</p>';
   // 重畫時先放回上一次的內容、捲回原位：之前先換成「讀取中…」，內容一下變短，捲動位置就被推走（看起來像跳到中段）
   const keep = Object.fromEntries(['usageBox', 'budgetBox', 'quotaBox'].map((id) => [id, ($('#' + id, pane) || {}).innerHTML]));
   const top = pane.scrollTop;
   pane.innerHTML = (qShown('usage') ? usageCardHtml() : '<div id="budgetBox"></div>')
     + '<div class="sec">剩餘額度 <span class="ib" data-quota-refresh title="重新查詢">' + ico('refresh') + '</span>'
     + '<span class="ib" data-quota-cfg title="選擇要顯示哪些卡片">' + ico('more') + '</span></div>'
-    + (S.quotaCfgOpen ? quotaCfgHtml() : '') + (chat && qShown('chatgpt_plan') ? '<div id="cgptQuota" class="qcard"></div>' : '') + '<div id="quotaBox">讀取中…</div>' + html;
+    + (S.quotaCfgOpen ? quotaCfgHtml() : '') + (chat && qShown('chatgpt_plan') ? '<div id="cgptQuota" class="qcard"></div>' : '') + '<div id="quotaBox">讀取中…</div>';
   for (const [id, h] of Object.entries(keep)) { const el = $('#' + id, pane); if (el && h) el.innerHTML = h; }
   drawPlan();
   if (fetchUsage || (!S.chatgptStatus && pane.classList.contains('on'))) loadPlan();
@@ -5318,36 +5298,39 @@ function renderKeys(fetchUsage) {
   loadUsage();
   loadQuota();
 }
+// 額度的一列。進度條跟訂閱卡一樣畫「剩下多少」，用完就是空的；pct＝已用百分比
+function quotaRow(it) {
+  const val = it.value === '' || it.value == null ? '' : it.value + (it.unit ? ' ' + it.unit : ''), now = Date.now();
+  const t = it.reset_ms == null ? NaN : typeof it.reset_ms === 'number' ? (it.reset_ms < 1e12 ? it.reset_ms * 1000 : it.reset_ms) : Date.parse(it.reset_ms);
+  const rs = t > now ? planCountdown((t - now) / 1000) : '', tip = t > now ? ` title="${esc(planTime(t / 1000))}"` : '';
+  if (it.pct == null) {
+    return `<div class="cg-window"><span>${esc(it.label)}</span><b${/^欠費/.test(val) ? ' class="bad"' : ''}>${esc(val)}</b>${rs ? `<small class="qmuted"${tip}>${rs}</small>` : ''}</div>`;
+  }
+  const left = Math.max(0, Math.min(100, 100 - it.pct)), sub = [esc(val), rs].filter(Boolean).join(' · ');
+  return `<div class="cg-window"><span>${esc(it.label)}</span><b>剩餘 ${Math.round(left)}%</b>`
+    + `<div class="ubar"><i style="width:${left.toFixed(1)}%" class="${left <= 10 ? 'bad' : left <= 30 ? 'warn' : ''}"></i></div>${sub ? `<small class="qmuted"${tip}>${sub}</small>` : ''}</div>`;
+}
 // 每次都重新抓 #quotaBox：分頁可能被重新渲染，舊節點已脫離 DOM，不能寫進舊的 box
 async function loadQuota(force) {
   try {
     const r = await api('GET', `/api/quota${force ? '?force=1' : ''}`);
     const first = !S.quotaList;
-    S.quotaList = (r.vendors || []).map((v) => ({ pool: v.pool, label: v.label }));
+    // 沒提供查詢、沒訂閱、過期又沒剩的都不列；自己填了帳單日的還是要看得到日期
+    const list = (r.vendors || []).filter((v) => (v.supported && !v.gone) || v.next_billing);
+    S.quotaList = list.map((v) => ({ pool: v.pool, label: v.label }));
     if (first && S.quotaCfgOpen) { const c = $('#paneKeys .qcfg'); if (c) c.outerHTML = quotaCfgHtml(); }
-    const rows = (r.vendors || []).filter((v) => qShown(v.pool)).map((v) => {
-      const head = `<div class="qcard"><div class="qtop">${avatar(v.label)}<div class="qhd"><b>${esc(v.label)}</b><small>金鑰池 ${esc(v.pool)}</small></div></div>`;
-      if (!v.supported) return head + '<div class="qbody"><small class="qmuted">這家沒有提供餘額查詢端點</small></div></div>';
-      if (!v.ok) return head + `<div class="qbody"><small class="qerr">查詢失敗：${esc(v.error || '未知')}</small></div></div>`;
-      const items = (v.items || []).map((it) => {
-        const bar = it.pct == null ? '' : `<div class="ubar"><i style="width:${it.pct.toFixed(1)}%" class="${it.pct >= 90 ? 'bad' : it.pct >= 70 ? 'warn' : ''}"></i></div>`;
-        const neg = /^欠費/.test(String(it.value));
-        let rs = '';
-        if (it.reset_ms != null) {
-          const t = typeof it.reset_ms === 'number' ? (it.reset_ms < 1e12 ? it.reset_ms * 1000 : it.reset_ms) : Date.parse(it.reset_ms);
-          if (Number.isFinite(t)) rs = `<small class="qmuted">${esc(new Date(t).toLocaleString('zh-TW', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} 重置</small>`;
-        }
-        return `<div class="qrow"><span class="ql">${esc(it.label)}</span><span class="qh${neg ? ' qerr' : ''}">${esc(it.value)}${it.unit ? ' ' + esc(it.unit) : ''}</span></div>${bar}${rs}`;
-      }).join('');
+    const rows = list.filter((v) => qShown(v.pool)).map((v) => {
+      const head = `<div class="qcard"><div class="qtop">${avatar(v.label)}<div class="qhd"><b>${esc(v.label)}</b>${v.plan ? `<small>方案 ${esc(v.plan)}</small>` : ''}</div></div>`;
+      if (v.ok === false) return head + `<div class="qbody"><small class="qerr">查詢失敗：${esc(v.error || '未知')}</small></div></div>`;
+      const items = (v.items || []).map(quotaRow).join('');
       let reset = '';
       if (v.reset_at) reset = `<small class="qmuted">重置：${esc(new Date(v.reset_at).toLocaleDateString('zh-TW'))}</small>`;
       else if (v.next_billing) reset = `<small class="qmuted">帳單日每月 ${v.billing_day} 日 · 下次 ${esc(v.next_billing)}</small>`;
       const warn = v.available === false ? '<small class="qerr">商家回報目前不可用（餘額不足？）</small>' : '';
-      const plan = v.plan ? `<small class="qmuted">方案 ${esc(v.plan)}</small>` : '';
       const note = v.note ? `<small class="qmuted">${esc(v.note)}</small>` : '';
-      return head + `<div class="qbody">${items}${reset}${plan}${note}${warn}</div></div>`;
+      return head + `<div class="qbody">${items}${reset}${note}${warn}</div></div>`;
     }).join('');
-    const bx = $('#quotaBox'); if (bx) bx.innerHTML = rows || ((r.vendors || []).length ? '' : '<div class="qempty">沒有可查詢的 key</div>');
+    const bx = $('#quotaBox'); if (bx) bx.innerHTML = rows || (list.length || S.quotaExtra.length ? '' : '<div class="qempty">目前沒有查得到額度的服務</div>');
   } catch (e) { const bx = $('#quotaBox'); if (bx) bx.innerHTML = `<div class="qempty">讀取失敗：${esc(e.message)}</div>`; }
 }
 $('#paneKeys').addEventListener('click', (e) => {
@@ -6745,7 +6728,7 @@ async function loadCfg() {
   const c = await api('GET', '/api/settings');
   if (S.cfg && (S.savingP || S.dirty || (S.saveRev || 0) !== rev)) return;
   S.cfg = {
-    workdir: c.workdir || '', allowed_dirs: c.allowed_dirs || [], terminal_shell: c.terminal_shell || 'auto',
+    workdir: c.workdir || '', allowed_dirs: c.allowed_dirs || [], terminal_shell: c.terminal_shell || 'auto', image_cap_gb: c.image_cap_gb,
     api_retries: c.api_retries, cmd_timeout: c.cmd_timeout, first_timeout: c.first_timeout, idle_timeout: c.idle_timeout, retry_extra: c.retry_extra,
     vendors: (c.vendors || []).map((v) => ({ ...v })), models: (c.models || []).map((m) => ({ ...m })),
     keys: (c.keys || []).map((k) => ({ ...k, key: '', orig: k.label })),
@@ -7559,6 +7542,7 @@ function renderGeneral(box) {
   </div>
   <div class="card">
     <div class="card-hd" data-f="gRetention"><b>暫存與紀錄</b><small>工具長輸出的全文、背景指令紀錄、通知放 7 天就自動刪；用量紀錄（模型、token 數、時間）放 30 天就刪。開程式時整理一次，之後每 6 小時一次。對話本身不受影響，刪對話時它的資料會一起刪。</small></div>
+    <div class="frow" data-f="gImageCap"><div><b>看過的圖上限</b><small>每個對話裡，模型看過的圖和截圖最多留這麼多，超過就從最舊的開始刪。還在上下文裡的、你貼的、生成的圖都不會刪。0＝不限。</small></div><div class="fctl"><input data-g="image_cap_gb" type="number" min="0" max="1000" step="0.5" value="${esc(String(S.cfg.image_cap_gb ?? 2))}" class="num"><span class="unit">GB</span></div></div>
     <div class="frow"><div><b>現在留著的</b><small id="retInfo">讀取中…</small></div><div class="fctl"><span class="btn danger" id="retPurge">一鍵清除</span></div></div>
   </div>
   <div class="card">
@@ -7576,7 +7560,8 @@ function renderGeneral(box) {
     try {
       const r = await api('GET', '/api/retention');
       const old = r.usage_oldest ? `，最早 ${new Date(r.usage_oldest * 1000).toLocaleDateString()}` : '';
-      el.textContent = `暫存檔 ${r.files} 個（${mb(r.bytes)}）、用量紀錄 ${r.usage_rows} 筆${old}、通知 ${NLOG.items.length} 則。資料庫 ${mb(r.db_bytes)}`;
+      el.textContent = `暫存檔 ${r.files} 個（${mb(r.bytes)}）、用量紀錄 ${r.usage_rows} 筆${old}、通知 ${NLOG.items.length} 則。資料庫 ${mb(r.db_bytes)}`
+        + (r.image_bytes === undefined ? '' : `。看過的圖 ${mb(r.image_bytes)}（最多的對話 ${mb(r.image_top)}）`);
     } catch (e) { el.textContent = '讀取失敗：' + e.message; }
   };
   showRet();
@@ -8645,7 +8630,7 @@ async function saveSettings(opt = {}) {
   setSaveState('busy');
   const run = (async () => {
     const r = await api('POST', '/api/settings', {
-      workdir: cfg.workdir, allowed_dirs: cfg.allowed_dirs, terminal_shell: cfg.terminal_shell || 'auto', default_model: cfg.default_model || '',
+      workdir: cfg.workdir, allowed_dirs: cfg.allowed_dirs, terminal_shell: cfg.terminal_shell || 'auto', image_cap_gb: cfg.image_cap_gb, default_model: cfg.default_model || '',
       api_retries: cfg.api_retries, cmd_timeout: cfg.cmd_timeout, first_timeout: cfg.first_timeout, idle_timeout: cfg.idle_timeout, retry_extra: cfg.retry_extra,
       vendors: vendors.map(clean), models: ready, aux: cfg.aux, prompts: cfg.prompts, flow: cfg.flow, redact_secrets: cfg.redact_secrets !== false,
       vision_route: cfg.vision_route === 'aux' ? 'aux' : 'native',

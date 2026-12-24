@@ -151,6 +151,50 @@ class Extract(unittest.TestCase):
         self.assertLess(len(five), 11000)          # 合計 6000 平分，不會頂到工具輸出上限被截
         self.assertEqual(five.count("### 開頭"), 5)
 
+    def test_search_each_query_on_its_own(self):
+        asked = []
+
+        async def h(req):
+            q = json.loads(req.content)["query"]
+            asked.append(q)
+            await asyncio.sleep(0.2)
+            return httpx.Response(200, json={"data": {"web": [
+                {"title": "共同", "url": "https://same.example/", "description": "x"},
+                {"title": q, "url": f"https://{len(asked)}.example/{q}", "description": "y"}]}})
+        mod, run = load("firecrawl_keyless", h)
+        t = time.time()
+        out = run({"_tool": "web_search", "queries": ["甲 賣出", "乙 再平衡", "甲  賣出", "丙"]})["output"]
+        self.assertLess(time.time() - t, 0.55)
+        self.assertEqual(sorted(asked), sorted(["甲 賣出", "乙 再平衡", "丙"]))
+        self.assertEqual(out.count("https://same.example/"), 1)
+        for q in ("甲 賣出", "乙 再平衡", "丙"):
+            self.assertIn(f"## {q}\n\n1. ", out)
+        asked.clear()
+        self.assertNotIn("## ", run({"_tool": "web_search", "query": "舊 寫法"})["output"])
+        self.assertEqual(asked, ["舊 寫法"])
+        asked.clear()
+        self.assertIn("還沒搜：f、g", run({"_tool": "web_search", "queries": list("abcdefg")})["output"])
+        self.assertEqual(len(asked), 5)
+        self.assertTrue(run({"_tool": "web_search", "queries": [" "]})["is_error"])
+
+    def test_chinese_url_short_for_model_and_encoded_on_wire(self):
+        from urllib.parse import quote
+        full = "https://z.example/" + quote("綠角") + "/a%20b?x=%2F1"
+        got = []
+
+        def h(req):
+            body = json.loads(req.content)
+            if "query" in body:
+                return httpx.Response(200, json={"data": {"web": [{"title": "t", "url": full, "description": "d"}]}})
+            got.append(body["url"])
+            return fc_ok(req)
+        mod, run = load("firecrawl_keyless", h)
+        short = "https://z.example/綠角/a%20b?x=%2F1"
+        self.assertIn(short, run({"_tool": "web_search", "queries": ["x"]})["output"])
+        self.assertIn(short, run({"urls": [short]})["output"])
+        self.assertEqual(got, [full])
+        self.assertEqual(mod._short_url("https://z.example/%E5%9C"), "https://z.example/%E5%9C")
+
     def test_search_snippet_short(self):
         def h(req):
             return httpx.Response(200, json={"data": {"web": [{"title": f"t{i}", "url": f"https://s{i}.example/",

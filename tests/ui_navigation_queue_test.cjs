@@ -265,3 +265,14 @@ test('重開立即顯示已存用量，切換對話、壓縮及重連時保留�
   response.resolve([saved]); await second;
   assert.equal(el['#meterTxt'].textContent,'上下文 30% · 壓縮 11 次');
 });
+
+test('MEDIA: 指定的圖全部顯示，順便提到的路徑最多預覽 6 個', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(block('const MEDIA_RE =', 'const IMG_EXT') + block('function mediaPaths(', 'function attachMedia('), ctx);
+  const list = (n, head, name) => Array.from({length:n}, (_, i) => `${head}C:/x/${name}${i}.png`).join('\n');
+  assert.equal(ctx.mediaPaths(list(12, 'MEDIA:', 'a')).length, 12);
+  assert.equal(ctx.mediaPaths(list(20, '', 'b')).length, 6);
+  const mixed = ctx.mediaPaths(list(8, '', 'b') + '\n' + list(9, 'MEDIA:', 'a') + '\nMEDIA:C:/x/b7.png\nMEDIA:C:/x/a0.png');
+  assert.equal(mixed.length, 16);
+  assert.ok(mixed.includes('C:/x/b7.png'));
+});

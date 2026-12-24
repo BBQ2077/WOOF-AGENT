@@ -3837,6 +3837,7 @@ class SteerCutsStep(unittest.TestCase):
         class Slow:
             mode = ""
             started = None
+            writes = True   # think：想完已經開始寫工具內容
 
             async def stream(self, model, system, messages, tools, effort):
                 calls.append(messages)
@@ -3851,6 +3852,8 @@ class SteerCutsStep(unittest.TestCase):
                     return
                 if Slow.mode == "think" and n == 1:
                     yield {"type": "thinking_delta", "text": "想到一半的內容"}
+                    if Slow.writes:
+                        yield {"type": "alive", "writing": {"n": 1, "name": "write_file", "path": "", "chars": 0}}
                     Slow.started.set()
                     await asyncio.sleep(Slow.think_s)
                     yield {"type": "text_delta", "text": "寫完了"}
@@ -3878,7 +3881,7 @@ class SteerCutsStep(unittest.TestCase):
         REG.tools["echo"] = types.SimpleNamespace(name="echo", plugin="t", handler=echo, description="echo",
                                                   schema={"type": "object"}, bridge=False)
 
-    def _run(self, mode, push_after_start):
+    def _run(self, mode, push_after_start, meta=None):
         from woof.agent import loop as lp
 
         self.Slow.mode = mode
@@ -3893,7 +3896,7 @@ class SteerCutsStep(unittest.TestCase):
             turn = asyncio.create_task(lp.run_turn(sid, [{"type": "text", "text": "做事"}], emit))
             if push_after_start:
                 await asyncio.wait_for(self.Slow.started.wait(), 5)
-                lp.push_steer(sid, [{"type": "text", "text": "改做別的"}], {"steer": True})
+                lp.push_steer(sid, [{"type": "text", "text": "改做別的"}], {"steer": True} | (meta or {}))
             await asyncio.wait_for(turn, 10)
 
         t0 = time.time()
@@ -3963,7 +3966,20 @@ class SteerCutsStep(unittest.TestCase):
         self.assertLess(time.time() - t0, 8)
         return sid
 
-    def test_soft_does_not_cut(self):
+    def test_soft_goes_in_while_only_thinking(self):
+        """不急的插話：模型還沒出字、或只是在想，馬上帶進去，不等它想完、跑完工具。"""
+        soft = {"soft": True, "qid": "q1"}
+        self.Slow.writes, self.Slow.think_s = False, 30
+        for mode in ("prefill", "think"):
+            self.calls.clear()
+            sid, took = self._run(mode, True, soft)
+            self.assertLess(took, 5)
+            sent = json.dumps(self.calls[1], ensure_ascii=False)
+            self.assertIn("改做別的", sent)
+            self.assertEqual("想到一半的內容" in sent, mode == "think")
+            self.assertEqual([m["meta"] for m in store.get_messages(sid) if m["meta"].get("steer")], [{"steer": True}])
+
+    def test_soft_does_not_cut_writing(self):
         sid = self._think(lambda lp, sid, turn: None, .6)
         got = [(m["role"], m["content"][-1]["text"]) for m in store.get_messages(sid)]
         self.assertEqual(got, [("user", "做事"), ("assistant", "寫完了"), ("user", "改做別的"), ("assistant", "收到")])
