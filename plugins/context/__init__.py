@@ -549,7 +549,7 @@ def register(woof):
             snap = loop.LAST_REQ.get(sid)
             fresh = bool(snap) and snap["model"] == model.get("id") and snap.get("sig") == loop.req_sig(sid)
         if fresh:
-            new = [m for m in loop.history(sid) if int(m.get("id") or 0) > int(snap["through"] or 0)]
+            new = [m for m in await asyncio.to_thread(loop.history, sid) if int(m.get("id") or 0) > int(snap["through"] or 0)]
             new = loop._drop_hollow_replies(loop._drop_missing_images(new))
             tail_new = [m for m in new if int(m["id"]) >= first_kept]
             if tail_new and tokens.estimate_messages(tail_new) > UNSENT_MAX:
@@ -608,7 +608,7 @@ def register(woof):
         ask = make_ask()
         # 上限看模型本身的窗口（壓縮設定的「上下文大小」是什麼時候壓，不是送得出去的上限）；估計值乘上實測校正
         window = int(use.get("context_window") or 0) or tokens.window_of(use, sid)
-        k = tokens.calib(sid)
+        k = await asyncio.to_thread(tokens.calib, sid)
         fixed = (tokens.estimate_text(system) + tokens.estimate_tools(specs) + tokens.estimate_messages([ask])) * k \
             + target / CHARS_PER_TOK
         sizes = [tokens.estimate_messages([m]) * k for m in msgs]
@@ -897,7 +897,7 @@ def register(woof):
     def _last_user(sid: str) -> int:
         from woof import store
 
-        for m in reversed(store.get_messages(sid)):
+        for m in store.messages_back(sid):
             if m["role"] == "user" and not (m.get("meta") or {}).get("internal"):
                 return int(m["id"])
         return 0
@@ -1057,7 +1057,6 @@ def register(woof):
             trigger = _auto_at(model, window, (st.get("engine_state") or {}).get("usage") or {})
 
         mid = bool(getattr(ctx, "mid_turn", False))
-        msgs = store.get_messages(ctx.session_id)
         es = dict(st.get("engine_state") or {})
         summary = tokens.summary_of(es)  # 讀取時的摘要，寫回前會重新讀取
         manual = bool(getattr(ctx, "manual", False))
@@ -1072,6 +1071,7 @@ def register(woof):
         redo_only = bool(redo) and not force and not manual and (not used or used / window < trigger)
         if not force and not redo and (not used or used / window < trigger):
             return
+        msgs = await asyncio.to_thread(store.get_messages, ctx.session_id)   # 確定要壓縮才讀整段對話：每一步都會走到上面
         through = int(summary.get("through") or 0)
         from woof.agent.loop import visible_images, image_overflow
         pending = visible_images([m for m in msgs if m['id'] > through], es)
@@ -1081,7 +1081,7 @@ def register(woof):
                   if m["role"] == "user" and not (m.get("meta") or {}).get("internal")]
         req = starts[-1] if starts else None
         # 估計值照這個模型的實際算法校正（上次實際回報 ÷ 同一段的估計）
-        k = tokens.calib(ctx.session_id)
+        k = await asyncio.to_thread(tokens.calib, ctx.session_id)
         # 原樣保留：從最新往舊收，收到設定的 token 量為止（最多上下文的 25%）。之後不送的思考不算；
         # 開頭是工具結果就往後挪，不拆開呼叫和結果；至少留最後一步
         budget = _tail_tok() / k
@@ -1153,7 +1153,7 @@ def register(woof):
                 await ctx.emit({"type": "notice", "session_id": ctx.session_id,
                                 "text": f"上下文已用 {used / window:.0%}：先清掉 {n_res} 個較早的工具輸出（約省 {saved:,} token），"
                                         "這次不用寫摘要；全文仍在資料庫"})
-                u = tokens.reestimate(ctx.session_id, window or None)
+                u = await tokens.reestimate_bg(ctx.session_id, window or None)
                 await ctx.emit({"type": "usage", "session_id": ctx.session_id, **u})
                 return True
 
@@ -1290,7 +1290,7 @@ def register(woof):
                                  f"使用者這次的要求會在摘要後面重述，模型接著做{hit}") if inflight else
                                 f"已把較早的 {len(older)} 則摘要成 {len(text)} 字，最近 {len(recent_ids)} 則保持原樣{hit}"})
         # 舊的用量回報不算數了：先換成估計值，下一次模型回報再更新（避免剛壓縮完又被判定要壓縮）
-        u = tokens.reestimate(ctx.session_id, window or None)
+        u = await tokens.reestimate_bg(ctx.session_id, window or None)
         await ctx.emit({"type": "usage", "session_id": ctx.session_id, **u})
         return True
 

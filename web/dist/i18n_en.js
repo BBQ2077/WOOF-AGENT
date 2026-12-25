@@ -539,7 +539,7 @@ window.WOOF_EN = {
 "插話：這一步做完就插": "Add after this step",
 "立刻插：打斷這一步": "Interrupt this step now",
 "插話：這一步做完就插，不打斷": "Add after this step, without interrupting",
-"模型還在想就馬上插進去；已經在寫、工具在跑，就等手上這個做完，後面還沒開始的指令先不跑。急的話再按一次 Enter": "Added right away while the model is only thinking; if it is writing or running a tool, added when that finishes, and commands that have not started are held. Press Enter again to interrupt",
+"等手上這一步做完再插，後面還沒開始的指令先不跑；模型還沒開始，或思考有完整傳回來，就馬上插。急的話再按一次 Enter（Claude、GPT 正在想的會作廢）": "Added after the current step, and commands that have not started are held; added right away if the model has not started or its full thinking is streamed back. Press Enter again to interrupt (Claude and GPT lose the thinking in progress)",
 "模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它": "Stops this step right away and continues with your message; unfinished thinking and drafts are handed back",
 "整個任務做完才送出": "Sent after the whole task finishes",
 "想到一半的思考": "Unfinished thinking",

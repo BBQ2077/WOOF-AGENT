@@ -350,6 +350,36 @@ def get_messages(sid: str, after: int = 0) -> list[dict]:
     return out
 
 
+def messages_json(sid: str) -> bytes:
+    """整段對話直接拼成 JSON（內容同 get_messages）：資料庫存的就是 JSON，不用拆開再包一次。"""
+    with _lock:
+        rows = _db.execute("SELECT * FROM messages WHERE session_id=? ORDER BY id", (sid,)).fetchall()
+    return ("[" + ",".join(
+        f'{{"id":{r["id"]},"session_id":{json.dumps(r["session_id"])},"role":{json.dumps(r["role"])},'
+        f'"content":{r["content"]},"meta":{r["meta"] or "{}"},"created":{json.dumps(r["created"])}}}' for r in rows
+    ) + "]").encode("utf-8", "replace")
+
+
+def messages_back(sid: str, size: int = 200):
+    """從最新的訊息往回一批一批拿，找到要的就可以停，不用把整段對話讀完。"""
+    before = 1 << 62
+    while True:
+        with _lock:
+            rows = _db.execute("SELECT id, role, content, meta FROM messages WHERE session_id=? AND id<? ORDER BY id DESC LIMIT ?",
+                               (sid, before, size)).fetchall()
+        for r in rows:
+            yield {"id": r["id"], "role": r["role"], "content": json.loads(r["content"]), "meta": json.loads(r["meta"] or "{}")}
+        if len(rows) < size:
+            return
+        before = rows[-1]["id"]
+
+
+def last_user_id(sid: str) -> int:
+    with _lock:
+        r = _db.execute("SELECT id FROM messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+    return int(r["id"]) if r else 0
+
+
 def delete_messages_after(sid: str, mid: int) -> int:
     """回溯用：刪掉 session 內 id > mid 的訊息（不含 mid 本身）與其後的計時紀錄。回傳刪掉的訊息數。"""
     with _lock:

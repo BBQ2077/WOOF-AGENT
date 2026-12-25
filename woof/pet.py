@@ -335,13 +335,13 @@ def peek(session_id: str, c: dict | None = None) -> str:
 
     c = c or cfg()
     budget = int(c["peek"])
-    msgs = [m for m in store.get_messages(session_id)
+    msgs = (m for m in store.messages_back(session_id)
             if m.get("role") in ("user", "assistant")
             and _text_of(m).strip()
             and not (m.get("meta") or {}).get("internal")
-            and not (m.get("meta") or {}).get("pet")]
+            and not (m.get("meta") or {}).get("pet"))
     picked, used = [], 0
-    for m in reversed(msgs):
+    for m in msgs:
         body = re.sub(r"\s+", " ", _text_of(m)).strip()[:700]
         t = est_tokens(body)
         if used + t > budget and picked:
@@ -362,7 +362,7 @@ WHO_NOTE = "（「他：」是他本人打的字；「AI 助手：」是幫他�
 def _fingerprint(session_id: str) -> str:
     from . import store
 
-    last = next((m for m in reversed(store.get_messages(session_id) or [])
+    last = next((m for m in store.messages_back(session_id)
                  if m.get("role") == "assistant"), None)
     if not last:
         return ""

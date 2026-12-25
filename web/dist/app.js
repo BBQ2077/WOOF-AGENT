@@ -809,17 +809,24 @@ async function resolveRels(box) {
   const as = $$('a.flink[data-rel]', box).filter((a) => !a.dataset.path);
   if (!sid || !as.length) return;
   const key = (r) => sid + '|' + r;
-  const fresh = (r) => { const c = REL_CACHE.get(key(r)); return c && (c.p || Date.now() - c.t < 30000); };
-  const need = [...new Set(as.map((a) => a.dataset.rel))].filter((r) => !fresh(r));
-  if (need.length) {
-    try {
-      const d = await api('POST', `/api/sessions/${sid}/resolve`, { rels: need });
-      for (const r of need) REL_CACHE.set(key(r), { p: (d.paths || {})[r] || '', t: Date.now() });
-    } catch { return; }
+  // 問過還沒回來的（w）一起等，不重問：畫面一直重畫時，同一個檔名會疊成好幾個請求
+  const need = [], wait = new Set();
+  for (const r of new Set(as.map((a) => a.dataset.rel))) {
+    const c = REL_CACHE.get(key(r));
+    if (c && c.w) wait.add(c.w);
+    else if (!c || !(c.p || Date.now() - c.t < 30000)) need.push(r);
   }
+  if (need.length) {
+    const w = api('POST', `/api/sessions/${sid}/resolve`, { rels: need }).then(
+      (d) => { for (const r of need) REL_CACHE.set(key(r), { p: (d.paths || {})[r] || '', t: Date.now() }); },
+      () => { for (const r of need) REL_CACHE.delete(key(r)); });
+    for (const r of need) REL_CACHE.set(key(r), { w });
+    wait.add(w);
+  }
+  await Promise.all(wait);
   for (const a of as) {
     const c = REL_CACHE.get(key(a.dataset.rel));
-    if (!c) continue;
+    if (!c || c.w) continue;
     if (c.p) { a.dataset.path = c.p; a.title = c.p + '\n點一下預覽；右鍵有更多'; a.classList.remove('missing'); }
     else { a.classList.add('missing'); a.title = '找不到這個檔案（工作目錄和這個對話用過的資料夾裡都沒有）'; }
   }
@@ -3821,7 +3828,7 @@ const I18N = {
 const BUSY_KEYS = ['steer', 'now', 'queue', 'interrupt'];
 const BUSY_LABEL = { steer: '插話', now: '立刻插', queue: '排隊', interrupt: '重新導向' };
 const BUSY_SEND = { steer: '插話：這一步做完就插', now: '立刻插：打斷這一步', queue: '排隊訊息', interrupt: '重新導向目前的執行' };
-const BUSY_HINT = { steer: '模型還在想就馬上插進去；已經在寫、工具在跑，就等手上這個做完，後面還沒開始的指令先不跑。急的話再按一次 Enter', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
+const BUSY_HINT = { steer: '等手上這一步做完再插，後面還沒開始的指令先不跑；模型還沒開始，或思考有完整傳回來，就馬上插。急的話再按一次 Enter（Claude、GPT 正在想的會作廢）', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
 function busyMode() { const v = localStorage.getItem('woof.busy'); return BUSY_KEYS.includes(v) ? v : 'steer'; }
 const busyAction = busyMode;
 // 立刻插：還在等這一步的話，不等了。剛送出、排隊列還沒回來的那一瞬間也算

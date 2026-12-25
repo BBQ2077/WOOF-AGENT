@@ -17,7 +17,7 @@ from pathlib import Path
 import httpx
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import cron, keypool, openai_oauth, procs, remote, store
@@ -442,7 +442,7 @@ async def get_session_stats(sid: str):
     """對話統計：回合、模型呼叫、工具呼叫（含失敗）、用量。"""
     if store.get_session(sid) is None:
         raise HTTPException(404)
-    return store.session_stats(sid)
+    return await asyncio.to_thread(store.session_stats, sid)
 
 
 
@@ -481,7 +481,7 @@ async def session_snapshots(sid: str):
     """工作區快照：每則使用者訊息之前，模型改過的檔原本的樣子。"""
     from . import snapshot
     cps = snapshot.checkpoints(sid)
-    msgs = {m["id"]: m for m in store.get_messages(sid) if m["role"] == "user"}
+    msgs = {m["id"]: m for m in await asyncio.to_thread(store.get_messages, sid) if m["role"] == "user"}
     for c in cps:
         m = msgs.get(c["mid"]) if isinstance(c["mid"], int) else None
         c["text"] = "".join(b.get("text", "") for b in (m or {}).get("content", []) if b.get("type") == "text")[:80]
@@ -1051,7 +1051,7 @@ async def messages(sid: str):
     from . import pet
 
     pet.watching(sid)
-    return store.get_messages(sid)
+    return Response(await asyncio.to_thread(store.messages_json, sid), media_type="application/json")
 
 
 @app.get("/api/sessions/{sid}/export")
@@ -1637,7 +1637,7 @@ async def _mcp_run(sid: str, text: str) -> str:
     async with TURN_LOCK:
         RUNS[sid] = asyncio.create_task(_turn(sid, [{"type": "text", "text": text}]))
     await RUNS[sid]
-    last = next((m for m in reversed(store.get_messages(sid)) if m["role"] == "assistant"), None)
+    last = next((m for m in store.messages_back(sid) if m["role"] == "assistant"), None)
     return "".join(b.get("text", "") for b in (last or {}).get("content", []) if b.get("type") == "text")
 
 
@@ -2094,28 +2094,39 @@ def _resolve_rel(workdir: str, rel: str, known: list[str]) -> str | None:
     return None
 
 
+def _known_paths(sid: str, most: int = 3000) -> list[str]:
+    """這個對話工具用過的路徑，舊的在前、最多留最新的 most 個。從最新的訊息往回找，夠了就停。"""
+    import json
+
+    got, n = [], 0
+    for m in store.messages_back(sid):
+        if m["role"] not in ("assistant", "tool"):
+            continue
+        one: list[str] = []
+        for b in m["content"] or []:
+            t = b.get("type")
+            src = json.dumps(b.get("args") or {}, ensure_ascii=False) if t == "tool_call" else \
+                str(b.get("output") or "") if t == "tool_result" else ""
+            if src:
+                one += [x.rstrip(".,;:!?)]}\\") for x in _ABS_RE.findall(src.replace("\\\\", "/"))]
+        got.append(one)
+        n += len(one)
+        if n >= most:
+            break
+    known = [k for one in reversed(got) for k in one][-most:]
+    return [("%s:/%s" % (k[1].upper(), k[3:]) if re.match(r"/[a-z]/", k) else k) for k in known]
+
+
 @app.post("/api/sessions/{sid}/resolve")
 async def resolve_paths(sid: str, body: dict):
     """回覆裡的相對檔名換成實際路徑（點連結、開資料夾、用預設程式開都要真的路徑）。找不到回 null。"""
-    import json
-
     from . import workspace
 
     s = store.get_session(sid)
     if s is None:
         raise HTTPException(404)
     rels = [str(r) for r in (body.get("rels") or []) if str(r).strip()][:60]
-    known: list[str] = []
-    for m in store.get_messages(sid):
-        if m["role"] not in ("assistant", "tool"):
-            continue
-        for b in m.get("content") or []:
-            t = b.get("type")
-            src = json.dumps(b.get("args") or {}, ensure_ascii=False) if t == "tool_call" else \
-                str(b.get("output") or "") if t == "tool_result" else ""
-            if src:
-                known += [x.rstrip(".,;:!?)]}\\") for x in _ABS_RE.findall(src.replace("\\\\", "/"))]
-    known = [("%s:/%s" % (k[1].upper(), k[3:]) if re.match(r"/[a-z]/", k) else k) for k in known][-3000:]
+    known = await asyncio.to_thread(_known_paths, sid)   # 對話長的時候要掃一陣子：放旁邊跑，不卡住圖片和其他畫面
     wd = workspace.of_session(s)
     return {"paths": {r: await asyncio.to_thread(_resolve_rel, wd, r, known) for r in rels}}
 

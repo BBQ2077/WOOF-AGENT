@@ -182,5 +182,72 @@ class Wire(unittest.TestCase):
         self.assertEqual(got, {"category": "cyber", "explanation": "Blocked."})
 
 
+class HiddenThinking(Wire):
+    """思考看不到全文時要告訴上層（插話先不打斷）；有完整傳回來的不用。"""
+    test_chat = test_responses = test_anthropic = None
+
+    @staticmethod
+    def flags(evs):
+        return [e["hidden"] for e in evs if "hidden" in e]
+
+    def feed(self, events, responses):
+        with patch.object(refusal, "of_meta", lambda m: m):
+            seen = []
+            real = self.oa.OpenAICompat._once_responses if responses else self.oa.OpenAICompat._once_chat
+
+            async def spy(engine, *a, **k):
+                async for ev in real(engine, *a, **k):
+                    seen.append(ev)
+                    yield ev
+
+            with patch.object(self.oa.OpenAICompat, real.__name__, spy):
+                self.run_once(events, responses)
+        return self.flags(seen)
+
+    def chat(self, **extra):
+        c = self.chunk()
+        c.choices[0].delta.model_extra = extra
+        return c
+
+    def test_deepseek_full_thinking(self):
+        self.assertEqual(self.feed([self.chat(), self.chat(reasoning_content=""), self.chat(reasoning_content="想"), self.chunk("stop")], False), [])
+        full = self.chat(reasoning="想", reasoning_details=[{"type": "reasoning.text", "text": "想", "index": 0}])
+        self.assertEqual(self.feed([full, self.chunk("stop")], False), [])
+
+    def test_router_summary_or_encrypted(self):
+        for d in ({"type": "reasoning.summary", "summary": "摘要", "index": 0}, {"type": "reasoning.encrypted", "data": "x", "index": 0}):
+            self.assertEqual(self.feed([self.chat(reasoning="摘要", reasoning_details=[d]), self.chunk("stop")], False), [True])
+
+    def test_gpt_summary(self):
+        item = {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "r", "summary": []}}
+        done = {"type": "response.completed", "response": {"status": "completed", "output": []}}
+        say = lambda k: {"type": f"response.{k}.delta", "item_id": "r", "delta": "想"}
+        self.assertEqual(self.feed([item, say("reasoning_summary_text"), done], True), [True])
+        self.assertEqual(self.feed([item, say("reasoning_text"), done], True), [True, False])
+
+    def test_claude(self):
+        an = importlib.import_module("plugins.anthropic")
+        usage = NS(input_tokens=1, output_tokens=0, cache_read_input_tokens=0, cache_creation_input_tokens=0)
+        final = NS(content=[], usage=usage, stop_reason="end_turn")
+        evs = [NS(type="message_start"), NS(type="content_block_start", index=0, content_block=NS(type="thinking")),
+               NS(type="content_block_delta", index=0, delta=NS(type="thinking_delta", thinking=""))]
+
+        class Stream:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def __aiter__(self):
+                for e in evs:
+                    yield e
+            async def get_final_message(self): return final
+
+        p = an.AnthropicProvider(NS(settings={}))
+
+        async def go():
+            return [e async for e in p._once("k", {"id": "c", "model": "c"}, "s", [{"role": "user", "content": [TEXT("x")]}], [], None)]
+
+        with patch.object(p, "_make_client", return_value=NS(messages=NS(stream=lambda **k: Stream()))):
+            self.assertEqual(self.flags(asyncio.run(go())), [True])
+
+
 if __name__ == "__main__":
     unittest.main()

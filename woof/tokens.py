@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
@@ -159,19 +160,37 @@ def reestimate(session_id: str, window: int | None = None) -> dict:
     """壓縮、清空、回溯之後，舊的回報不再準：改成整段估計（照 calib 校正過），
     標成 estimated，下一次模型回報再換成實際數字。"""
     from woof import store
+
+    es = dict((store.get_session(session_id) or {}).get("engine_state") or {})
+    es["usage"] = usage = _whole(session_id, es, window)
+    store.update_session(session_id, engine_state=es)
+    return usage
+
+
+async def reestimate_bg(session_id: str, window: int | None = None) -> dict:
+    """同 reestimate，整段估計放旁邊跑：長對話要算一陣子，不卡住圖片和其他畫面。"""
+    from woof import store
+
+    state = lambda: dict((store.get_session(session_id) or {}).get("engine_state") or {})
+    es = state()
+    usage = await asyncio.to_thread(_whole, session_id, es, window)
+    cur = state()
+    if cur.get("usage") != es.get("usage") or cur.get("summary") != es.get("summary"):
+        return reestimate(session_id, window)   # 估計途中狀態變了：照最新的重算
+    cur["usage"] = usage
+    store.update_session(session_id, engine_state=cur)
+    return usage
+
+
+def _whole(session_id: str, es: dict, window: int | None = None) -> dict:
     from woof.agent.loop import history
 
-    st = store.get_session(session_id) or {}
-    es = dict(st.get("engine_state") or {})
     hist = history(session_id)
     n = int(_estimate_all(session_id, es) * float(es.get("tok_k") or 1.0))
     old = es.get("usage") or {}
-    usage = {"input_tokens": n, "output_tokens": 0, "cache_read": None, "cache_write": None,
-             "context_window": window or old.get("context_window"), "context_used": n,
-             "through": hist[-1]["id"] if hist else 0, "estimated": True}
-    es["usage"] = usage
-    store.update_session(session_id, engine_state=es)
-    return usage
+    return {"input_tokens": n, "output_tokens": 0, "cache_read": None, "cache_write": None,
+            "context_window": window or old.get("context_window"), "context_used": n,
+            "through": hist[-1]["id"] if hist else 0, "estimated": True}
 
 
 def session_window(session_id: str | None) -> int:

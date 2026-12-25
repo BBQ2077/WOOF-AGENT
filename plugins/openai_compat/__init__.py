@@ -753,7 +753,7 @@ class OpenAICompat:
         usage = None
         finish = native = refused = ""
         resp = await client.chat.completions.create(**kw)
-        alive, writing = 0.0, Writing()
+        alive, writing, hidden = 0.0, Writing(), False
         try:
             async for chunk in resp:
                 if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
@@ -768,12 +768,19 @@ class OpenAICompat:
                     native = (getattr(chunk.choices[0], "model_extra", None) or {}).get("native_finish_reason") or ""
                 d = chunk.choices[0].delta
                 extra_fields = getattr(d, "model_extra", None) or {}
+                kinds = set()
                 said_no = getattr(d, "refusal", None)
                 if isinstance(said_no, str):
                     refused += said_no
                 for item in extra_fields.get("reasoning_details") or []:
                     _merge_detail(details, item)
+                    kinds.add(_get(item, "type"))
                 r = getattr(d, "reasoning_content", None) or extra_fields.get("reasoning_content") or extra_fields.get("reasoning")
+                if r or kinds:   # 只給摘要或加密的思考：打斷就白想了，告訴上層先別收
+                    now_hidden = not r or bool(kinds & {"reasoning.summary", "reasoning.encrypted"})
+                    if now_hidden != hidden:
+                        hidden = now_hidden
+                        yield {"type": "alive", "hidden": hidden}
                 if r:
                     thinking += r
                     yield {"type": "thinking_delta", "text": r}
@@ -912,12 +919,16 @@ class OpenAICompat:
                 elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
                     d = _get(ev, "delta") or ""
                     if d:
+                        if kind == "response.reasoning_text.delta":   # 思考原文有傳回來：打斷也能交還
+                            yield {"type": "alive", "hidden": False}
                         key = "summary_delta" if kind == "response.reasoning_summary_text.delta" else "content_delta"
                         iid = _get(ev, "item_id") or "reasoning"
                         it = items.setdefault(iid, {"type": "reasoning"})
                         it[key] = it.get(key, "") + d
                         yield {"type": "thinking_delta", "text": d}
                 elif kind in ("response.output_item.added", "response.output_item.done"):
+                    if kind.endswith(".added") and _get(_get(ev, "item"), "type") == "reasoning":
+                        yield {"type": "alive", "hidden": True}   # 開始想了，只會給摘要：打斷就白想了
                     _merge_response_item(items, _as_dict(_get(ev, "item")), _get(ev, "output_index", len(items)))
                 elif kind in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
                     it = items.get(_get(ev, "item_id") or "")

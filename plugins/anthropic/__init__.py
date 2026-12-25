@@ -149,7 +149,9 @@ class AnthropicProvider:
                 if time.monotonic() - alive > 1:   # 有資料在流（含工具參數這種不會變成字的）：讓上層的卡住偵測知道還活著
                     alive = time.monotonic()
                     yield writing.event()
-                if ev.type == "content_block_start" and ev.content_block.type == "tool_use":
+                if ev.type == "content_block_start" and ev.content_block.type in ("thinking", "redacted_thinking"):
+                    yield {"type": "alive", "hidden": True}   # Claude 只給思考摘要（新模型整段想完才給），打斷就白想了
+                elif ev.type == "content_block_start" and ev.content_block.type == "tool_use":
                     writing.feed(ev.index, ev.content_block.name)
                     yield writing.event()
                 elif ev.type == "content_block_delta":

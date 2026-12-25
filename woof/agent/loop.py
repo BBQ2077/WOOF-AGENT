@@ -1152,7 +1152,7 @@ def restore_steer() -> list[str]:
 
 def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) -> None:
     """執行中排隊的訊息：使用者插話，或內部通知（例如背景指令結束，meta 帶 internal）。
-    meta 帶 soft＝模型只是在想就馬上送（想到一半的一起交還），已經在寫、工具在跑就等手上的做完；沒帶＝馬上收掉這一步。
+    meta 帶 soft＝模型還沒開始，或思考有完整傳回來，就馬上送（想到一半的一起交還）；思考看不到全文、已經在寫、工具在跑就等手上的做完；沒帶＝馬上收掉這一步。
     這一步結束後才寫進資料庫，順序才對；排隊期間同步存在磁碟。"""
     with _steer_lock:
         _steer.setdefault(session_id, []).append({"blocks": blocks, "meta": meta})
@@ -1271,7 +1271,7 @@ class steer_bell:
                     _WAKE.pop(self.sid, None)
 
 
-# 正在等模型回應的步驟：session_id →｛task, cut, busy｝，busy＝開始寫回覆或工具內容了，不急的插話就不收。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），
+# 正在等模型回應的步驟：session_id →｛task, cut, busy, hidden｝，busy＝開始寫回覆或工具內容了，hidden＝在想、但思考不會完整傳回來（只給摘要或整段想完才給），打斷就白想了：這兩種不急的插話都不收。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），
 # 不等它寫完；HTTP 連線跟著關掉，伺服器那邊也停下。內部通知不收，照樣等這一步寫完
 _CUT: dict[str, dict] = {}
 
@@ -1282,7 +1282,7 @@ def _cut_now(session_id: str, soft: bool = False) -> None:
         return
 
     def go() -> None:
-        if _CUT.get(session_id) is it and not it["cut"] and not (soft and it["busy"]):
+        if _CUT.get(session_id) is it and not it["cut"] and not (soft and (it["busy"] or it["hidden"])):
             it["cut"] = True
             it["task"].cancel()
 
@@ -1665,9 +1665,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
     ctx.cont_counts = getattr(ctx, "cont_counts", None) or {}
     if not ctx.session.get("parent"):
         # 一回合＝最近一則使用者訊息起算（方案模式每做一項 TODO 是一回合）；子代理每回合上限、改檔快照都靠它
-        last_user = next((x for x in reversed(store.get_messages(ctx.session_id)) if x["role"] == "user"), None)
-        if last_user:
-            ctx.turn_mid = last_user["id"]
+        ctx.turn_mid = store.last_user_id(ctx.session_id) or ctx.turn_mid
     max_steps = MAX_STEPS
     for p in await REG.events.collect("max_steps", ctx):
         max_steps = int(p) if int(p) > 0 else 0  # 0＝不限
@@ -1684,7 +1682,9 @@ async def run_model_loop(ctx: TurnContext) -> None:
             await flush_steer(ctx.session_id, ctx.emit)
         system = await system_for(ctx)
         sig0 = req_sig(ctx.session_id)
-        hist = history(ctx.session_id)
+        hist = await asyncio.to_thread(history, ctx.session_id)   # 長對話要讀一陣子：放旁邊跑，不卡住圖片和其他畫面
+        if getattr(ctx, "_call_ids", None) is None:
+            ctx._call_ids = _call_ids(hist)
         through = hist[-1]["id"] if hist else 0
         messages = await REG.events.pipe("before_request", hist, ctx)
         messages = trim_images(ctx.session_id, messages)
@@ -1693,7 +1693,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
                 raise RuntimeError('工具圖片已達上限，請在上下文面板完成壓縮後繼續。')
             system = await system_for(ctx)
             sig0 = req_sig(ctx.session_id)
-            hist = history(ctx.session_id)
+            hist = await asyncio.to_thread(history, ctx.session_id)
             through = hist[-1]['id'] if hist else 0
             messages = trim_images(ctx.session_id, await REG.events.pipe('before_request', hist, ctx))
             if image_overflow(messages):
@@ -1729,7 +1729,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
         got = False   # 收到過模型的資料了沒（服務商自己的提示不算）
         sdk_tok = SDK_RETRIES.set(0)
         cut = False
-        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False, "busy": False}
+        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False, "busy": False, "hidden": False}
         if _user_steer_waiting(ctx.session_id) or _soft_steer_waiting(ctx.session_id):
             _cut_now(ctx.session_id)
         try:
@@ -1750,6 +1750,8 @@ async def run_model_loop(ctx: TurnContext) -> None:
                     w, writer = ev.get("writing"), ev.get("writer") or writer
                     if w or t in ("text_delta", "message"):
                         cut_it["busy"] = True
+                    if "hidden" in ev:
+                        cut_it["hidden"] = ev["hidden"]
                     key = (w["n"], w["path"]) if w else w_key
                     if t not in ("text_delta", "thinking_delta", "usage", "notice") and (now - t_data >= 2 or key != w_key):
                         t_data, w_key = now, key
@@ -2051,7 +2053,7 @@ async def run_turn(session_id: str, blocks: list[dict], emit: Emit) -> None:
         except Exception as e:
             # 主要模型一開始就失敗（還沒產生任何回覆）時，改用備用模型重跑一次
             fb = aux_model("fallback", None)
-            produced = any(x["id"] > before for x in store.get_messages(session_id))
+            produced = bool(store.get_messages(session_id, before))
             if getattr(ctx, "fell_back", False) or not fb or fb["id"] == model_cfg["id"] or produced or fb.get("provider") not in REG.providers:
                 raise
             await emit({"type": "notice", "session_id": session_id,
@@ -2481,8 +2483,7 @@ async def resume_session(session_id: str, emit: Emit) -> None:
     if s_clr:
         await emit({"type": "session_updated", "session": s_clr})
     ctx = TurnContext(session, model_cfg, effort, emit)
-    last_user = next((m for m in reversed(store.get_messages(session_id)) if m["role"] == "user"), None)
-    ctx.turn_mid = last_user["id"] if last_user else 0
+    ctx.turn_mid = store.last_user_id(session_id)
     backend = model_cfg.get("provider")
     if backend in REG.engines:
         msgs = store.get_messages(session_id)
@@ -2497,14 +2498,17 @@ def new_call_id() -> str:
     return "call_" + uuid.uuid4().hex[:16]
 
 
+def _call_ids(rows: list[dict]) -> set:
+    return {b.get("id") for x in rows if x["role"] == "assistant" for b in x["content"] if b.get("type") == "tool_call"}
+
+
 def _unique_call_ids(ctx, content: list[dict]) -> None:
     """有些模型的工具呼叫 id 是照順序編的（call_0、functions.terminal:0…），每一步都重複。
     確認列、工具卡、工具結果都靠 id 對應，重複了會把「要確認」掛到舊的、早就跑完的那張卡上，
     兩個對話同時等確認也會互相蓋掉。這裡在存檔、送出任何事件之前，把重複的換成新的。"""
     seen = getattr(ctx, "_call_ids", None)
     if seen is None:
-        seen = {b.get("id") for x in store.get_messages(ctx.session_id) if x["role"] == "assistant"
-                for b in x["content"] if b.get("type") == "tool_call"}
+        seen = _call_ids(store.get_messages(ctx.session_id))
         try:
             ctx._call_ids = seen
         except AttributeError:
@@ -2528,7 +2532,7 @@ async def rebuild_request(session_id: str, model_cfg: dict, turn: "TurnContext |
     from woof.effort import resolve as _resolve_effort
 
     session = store.get_session(session_id)
-    hist = history(session_id) if session else []
+    hist = await asyncio.to_thread(history, session_id) if session else []
     if not hist:
         return None
     if isinstance(turn, TurnContext):

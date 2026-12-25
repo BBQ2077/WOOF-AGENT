@@ -3825,6 +3825,35 @@ class AllowAllCoversDanger(unittest.TestCase):
             store.delete_session(sid)
 
 
+class LongChat(unittest.TestCase):
+    """長對話：讀整段的工作放旁邊跑，結果跟原本一樣。"""
+
+    def setUp(self):
+        self.sid = store.create_session("S", None, "長對話")["id"]
+        call = lambda i: {"type": "tool_call", "id": f"c{i}", "name": "write_file", "args": {"path": f"C:/proj/sub{i}/a.txt"}}
+        for i in range(450):
+            store.add_message(self.sid, "user", [{"type": "text", "text": f'第 {i} 句 "引號"\n換行 😀'}], {"note": "n"} if i % 2 else None)
+            store.add_message(self.sid, "assistant", [call(i)])
+            store.add_message(self.sid, "tool", [{"type": "tool_result", "id": f"c{i}", "output": f"寫好 /c/proj/out{i}/b.txt。"}])
+
+    def test_messages_json_same(self):
+        self.assertEqual(json.loads(store.messages_json(self.sid)), store.get_messages(self.sid))
+        self.assertEqual(json.loads(store.messages_json("沒有這個")), [])
+
+    def test_last_user(self):
+        want = [m["id"] for m in store.get_messages(self.sid) if m["role"] == "user"][-1]
+        self.assertEqual(store.last_user_id(self.sid), want)
+        self.assertEqual(store.last_user_id("沒有這個"), 0)
+
+    def test_known_paths(self):
+        from woof import server
+
+        got = server._known_paths(self.sid)
+        self.assertEqual(len(got), 900)
+        self.assertEqual(got[:2] + got[-2:], ["C:/proj/sub0/a.txt", "C:/proj/out0/b.txt", "C:/proj/sub449/a.txt", "C:/proj/out449/b.txt"])
+        self.assertEqual(server._known_paths(self.sid, 10), got[-10:])
+
+
 class SteerCutsStep(unittest.TestCase):
     """插話：模型這一步馬上停下（還沒出字也一樣），連線關掉；還沒開始的工具不跑；模型帶著插話接著想。"""
 
@@ -3838,6 +3867,7 @@ class SteerCutsStep(unittest.TestCase):
             mode = ""
             started = None
             writes = True   # think：想完已經開始寫工具內容
+            hidden = False  # think：在想，但看不到內容
 
             async def stream(self, model, system, messages, tools, effort):
                 calls.append(messages)
@@ -3851,7 +3881,10 @@ class SteerCutsStep(unittest.TestCase):
                         closed.append(n)
                     return
                 if Slow.mode == "think" and n == 1:
-                    yield {"type": "thinking_delta", "text": "想到一半的內容"}
+                    if Slow.hidden:
+                        yield {"type": "alive", "hidden": True}
+                    else:
+                        yield {"type": "thinking_delta", "text": "想到一半的內容"}
                     if Slow.writes:
                         yield {"type": "alive", "writing": {"n": 1, "name": "write_file", "path": "", "chars": 0}}
                     Slow.started.set()
@@ -3983,6 +4016,16 @@ class SteerCutsStep(unittest.TestCase):
         sid = self._think(lambda lp, sid, turn: None, .6)
         got = [(m["role"], m["content"][-1]["text"]) for m in store.get_messages(sid)]
         self.assertEqual(got, [("user", "做事"), ("assistant", "寫完了"), ("user", "改做別的"), ("assistant", "收到")])
+
+    def test_soft_does_not_cut_hidden_thinking(self):
+        """思考看不到全文（Claude、GPT）：打斷就白想了，等這一步做完再插；立刻插照樣打斷。"""
+        self.Slow.writes, self.Slow.hidden = False, True
+        sid = self._think(lambda lp, sid, turn: None, .6)
+        got = [(m["role"], m["content"][-1]["text"]) for m in store.get_messages(sid)]
+        self.assertEqual(got, [("user", "做事"), ("assistant", "寫完了"), ("user", "改做別的"), ("assistant", "收到")])
+        self.calls.clear()
+        self._think(lambda lp, sid, turn: self.assertTrue(lp.hurry_steer(sid)))
+        self.assertIn("改做別的", json.dumps(self.calls[1], ensure_ascii=False))
 
     def test_steer_now_keeps_thinking(self):
         """立刻插：馬上打斷，想到一半的思考用文字交給模型，排在插話前面。"""
