@@ -3892,6 +3892,16 @@ class SteerCutsStep(unittest.TestCase):
                     yield {"type": "text_delta", "text": "寫完了"}
                     yield {"type": "message", "content": [{"type": "text", "text": "寫完了"}]}
                     return
+                if Slow.mode == "write" and n == 1:
+                    for i in range(1, Slow.at + 1):
+                        yield {"type": "alive", "writing": {"n": i, "name": "echo", "path": "", "chars": 9}}
+                    if not Slow.at:
+                        yield {"type": "alive", "hidden": True}
+                    Slow.started.set()
+                    await asyncio.sleep(.2)
+                    yield {"type": "message", "content": [
+                        {"type": "tool_call", "id": f"a{i}", "name": "echo", "args": {"x": i}} for i in (1, 2, 3)]}
+                    return
                 if Slow.mode == "tools" and n == 1:
                     yield {"type": "message", "content": [
                         {"type": "tool_call", "id": "a1", "name": "echo", "args": {"x": 1}},
@@ -3906,6 +3916,8 @@ class SteerCutsStep(unittest.TestCase):
             from woof.agent import loop as lp
 
             ran.append(args["x"])
+            if Slow.mode == "write":
+                return {"output": "echo ok"}
             lp.push_steer(ctx.session_id, [{"type": "text", "text": "先別做了"}], {"steer": True} | self.extra)
             return {"output": "echo ok"}
 
@@ -3963,6 +3975,20 @@ class SteerCutsStep(unittest.TestCase):
         msgs = store.get_messages(sid)
         self.assertTrue([m for m in msgs if m["role"] == "tool"][0]["content"][1]["skipped"])
         self.assertEqual([m["meta"] for m in msgs if m["meta"].get("steer")], [{"steer": True}])   # 排隊用的記號不留在對話裡
+
+    def test_soft_while_writing_runs_it(self):
+        """模型正在寫第幾個工具時按 Enter：不打斷，寫到那個為止都照跑，後面的才不跑；還在想就先跑完第一個。"""
+        for at, ran in ((0, [1]), (1, [1]), (2, [1, 2]), (3, [1, 2, 3])):
+            self.calls.clear(), self.ran.clear()
+            self.Slow.at = at
+            sid, _ = self._run("write", True, {"soft": True, "qid": "q1"})
+            self.assertEqual(self.ran, ran, at)
+            msgs = store.get_messages(sid)
+            self.assertFalse([m for m in msgs if m["meta"].get("steered")])
+            out = [m for m in msgs if m["role"] == "tool"][0]["content"]
+            self.assertEqual([bool(b.get("skipped")) for b in out], [i not in ran for i in (1, 2, 3)])
+            self.assertEqual([m["meta"] for m in msgs if m["meta"].get("steer")], [{"steer": True}])
+            self.assertIn("改做別的", json.dumps(self.calls[1], ensure_ascii=False))
 
     def test_soft_stop_picks(self):
         """很快就好的、參數很長的照跑；要跑久的先不跑，它後面的也一起等。"""

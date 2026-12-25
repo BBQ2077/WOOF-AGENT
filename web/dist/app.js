@@ -3843,7 +3843,7 @@ function busySubmit(ctrl) {
   // 有待答的提問也算忙碌：方案／目標流程在等回答時不會進 S.running
   const ask = pendingAsk();
   const busy = !!(S.sid && (S.running.has(S.sid) || ask));
-  if (!busy) return send();
+  if (!busy) return send(busyAction() !== 'now');   // 畫面以為沒在跑、其實還在跑時，照樣先排著，不會打斷；真的沒在跑就直接開始
   // 有 ask_user 在等：這一則就是那一題的回答。不用先點選項、也不會卡在排隊等一個永遠不會結束的回合
   const typed = input.value.trim();
   if (ask && typed) {

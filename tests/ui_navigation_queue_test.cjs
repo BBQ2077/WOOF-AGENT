@@ -94,6 +94,11 @@ test('執行中：Enter 等這一步做完就插，再按一次立刻插，Ctrl+
   h.ctx.api=async()=>({ok:true}); await h.ctx.softDrop('a','q1',true); assert.equal(h.input.value,'補充一句');
   h.ctx.api=async()=>({ok:false}); await h.ctx.softDrop('a','q1',true); assert.equal(h.input.value,'補充一句');
 });
+test('畫面以為沒在跑時送出，也不會變成立刻插', () => {
+  const h=harness(); h.wsOnline();
+  h.input.value='補充一句'; h.ctx.busySubmit(false);
+  assert.deepEqual([h.sent[0].type,h.sent[0].soft],['send',true]);
+});
 test('插話失敗與編輯佇列項目時保留附件和草稿', () => {
   const h=harness(); h.st.queue.a=[{text:'rendered',draft:'queued draft',images:[{data:'image'}],
     draftFiles:[{name:'notes.txt',path:'notes.txt',paste:true}]}];

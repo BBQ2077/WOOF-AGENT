@@ -882,6 +882,7 @@ def _soft_stop(calls: list[dict], start: int) -> int:
 async def run_tool_batch(calls: list[dict], ctx: TurnContext) -> list[dict]:
     """一般呼叫和延遲載入的工具共用排程，結果照呼叫順序回傳。"""
     results: list = [None] * len(calls)
+    keep = _soft_keep(ctx.session_id)
     stop = len(calls)   # 從這個開始都不跑；跳過一個之後，後面的也不再跑
 
     def check(i: int) -> None:
@@ -892,7 +893,7 @@ async def run_tool_batch(calls: list[dict], ctx: TurnContext) -> list[dict]:
         if _user_steer_waiting(ctx.session_id):
             stop = i
         elif _soft_steer_waiting(ctx.session_id):
-            stop = _soft_stop(calls, i)
+            stop = _soft_stop(calls, max(i, keep))
         else:
             stop = len(calls)   # 還沒跳過任何一個，那句話就被刪掉了
 
@@ -1152,8 +1153,11 @@ def restore_steer() -> list[str]:
 
 def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) -> None:
     """執行中排隊的訊息：使用者插話，或內部通知（例如背景指令結束，meta 帶 internal）。
+    soft 的記下送出時模型寫到第幾個工具（at）：寫到那個為止的照跑，見 _soft_keep。
     meta 帶 soft＝模型還沒開始，或思考有完整傳回來，就馬上送（想到一半的一起交還）；思考看不到全文、已經在寫、工具在跑就等手上的做完；沒帶＝馬上收掉這一步。
     這一步結束後才寫進資料庫，順序才對；排隊期間同步存在磁碟。"""
+    if (meta or {}).get("soft"):
+        meta = {**meta, "at": (_CUT.get(session_id) or {}).get("n", 0)}
     with _steer_lock:
         _steer.setdefault(session_id, []).append({"blocks": blocks, "meta": meta})
         _save_steer()
@@ -1195,7 +1199,7 @@ def hurry_steer(session_id: str) -> bool:
     with _steer_lock:
         hit = [it for it in _steer.get(session_id, []) if (it.get("meta") or {}).get("soft")]
         for it in hit:
-            it["meta"] = {k: v for k, v in it["meta"].items() if k not in ("soft", "held")}
+            it["meta"] = {k: v for k, v in it["meta"].items() if k not in ("soft", "held")} | {"hurried": True}
         if hit:
             _save_steer()
     if hit:
@@ -1271,7 +1275,7 @@ class steer_bell:
                     _WAKE.pop(self.sid, None)
 
 
-# 正在等模型回應的步驟：session_id →｛task, cut, busy, hidden｝，busy＝開始寫回覆或工具內容了，hidden＝在想、但思考不會完整傳回來（只給摘要或整段想完才給），打斷就白想了：這兩種不急的插話都不收。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），
+# 正在等模型回應的步驟：session_id →｛task, cut, busy, hidden, n｝，n＝寫到第幾個工具，busy＝開始寫回覆或工具內容了，hidden＝在想、但思考不會完整傳回來（只給摘要或整段想完才給），打斷就白想了：這兩種不急的插話都不收。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），
 # 不等它寫完；HTTP 連線跟著關掉，伺服器那邊也停下。內部通知不收，照樣等這一步寫完
 _CUT: dict[str, dict] = {}
 
@@ -1315,7 +1319,7 @@ def pop_steer(session_id: str) -> list[dict]:
             _save_steer()
         for it in out:   # 排隊用的記號不寫進對話
             if it.get("meta"):
-                it["meta"] = {k: v for k, v in it["meta"].items() if k not in ("soft", "qid", "held")}
+                it["meta"] = {k: v for k, v in it["meta"].items() if k not in ("soft", "qid", "held", "at")}
         return out
 
 
@@ -1329,6 +1333,13 @@ def _soft_steer_waiting(session_id: str) -> bool:
     """排隊裡有不急的插話：手上這個工具做完就送。"""
     with _steer_lock:
         return any((it.get("meta") or {}).get("soft") for it in _steer.get(session_id, ()))
+
+
+def _soft_keep(session_id: str) -> int:
+    """工具開跑前就在等的不急插話：這一步的前幾個工具照跑。送出時模型正在寫的那個（和它前面的）做完才插，至少一個，寫好的不白寫。"""
+    with _steer_lock:
+        at = [int(m.get("at") or 0) for it in _steer.get(session_id, ()) if (m := it.get("meta") or {}).get("soft")]
+    return max(1, min(at)) if at else 0
 
 
 async def flush_steer(session_id: str, emit) -> bool:
@@ -1729,7 +1740,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
         got = False   # 收到過模型的資料了沒（服務商自己的提示不算）
         sdk_tok = SDK_RETRIES.set(0)
         cut = False
-        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False, "busy": False, "hidden": False}
+        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False, "busy": False, "hidden": False, "n": 0}
         if _user_steer_waiting(ctx.session_id) or _soft_steer_waiting(ctx.session_id):
             _cut_now(ctx.session_id)
         try:
@@ -1750,6 +1761,8 @@ async def run_model_loop(ctx: TurnContext) -> None:
                     w, writer = ev.get("writing"), ev.get("writer") or writer
                     if w or t in ("text_delta", "message"):
                         cut_it["busy"] = True
+                    if w:
+                        cut_it["n"] = w["n"]
                     if "hidden" in ev:
                         cut_it["hidden"] = ev["hidden"]
                     key = (w["n"], w["path"]) if w else w_key
