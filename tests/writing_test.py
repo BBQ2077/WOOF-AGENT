@@ -1,6 +1,7 @@
 """模型在寫檔案內容時，畫面要知道在寫哪個檔、寫了多少；Claude 的思考用量要記下來。全部用假的服務商，不連網。"""
 import asyncio
 import importlib
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -220,6 +221,63 @@ class Socket(unittest.TestCase):
         self.assertIn("先想到這裡", asked[1])
         self.assertIn("改這個", asked[1])
         self.assertNotIn("不要了", asked[1])
+
+
+class Screen(unittest.TestCase):
+    """開真的伺服器和連線：測試用的假連線沒有「線路塞住」這回事。"""
+    def play(self, act):
+        import random
+        import socket
+
+        import uvicorn
+        import websockets
+        from woof import server
+        words = [chr(c) for c in range(0x4e00, 0x9fa5)]
+        text = lambda: "".join(random.choices(words, k=10000))   # 每則都不同：重複的會被連線壓縮掉，線路塞不住
+
+        async def go():
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            srv = uvicorn.Server(uvicorn.Config(server.app, log_level="error", ws="websockets", lifespan="off"))
+            task = asyncio.create_task(srv.serve([s]))
+            try:
+                async with websockets.connect(f"ws://127.0.0.1:{s.getsockname()[1]}/ws?token={server.TOKEN or ''}",
+                                              max_size=None, max_queue=1) as ws:
+                    while not server.CLIENTS:
+                        await asyncio.sleep(0.02)
+                    return await asyncio.wait_for(act(server, ws, text), 20)
+            finally:
+                srv.should_exit = True
+                await task
+        return asyncio.run(go())
+
+    def test_很多工具同時做完一則都不漏(self):
+        async def act(server, ws, text):
+            jobs = [asyncio.create_task(server.broadcast({"type": "tool_end", "id": i, "output": text()}))
+                    for i in range(60)]
+            await asyncio.sleep(0.5)   # 畫面忙著，先不收
+            got = [json.loads(await asyncio.wait_for(ws.recv(), 5))["id"] for _ in jobs]
+            await asyncio.gather(*jobs)
+            await server.broadcast({"type": "tool_end", "id": "後面的"})
+            return got, json.loads(await asyncio.wait_for(ws.recv(), 5))["id"]
+        self.assertEqual(self.play(act), (list(range(60)), "後面的"))
+
+    def test_送失敗就斷線讓畫面重連_內容有問題只丟那一則(self):
+        async def act(server, ws, text):
+            await server.broadcast({"type": "notice", "bad": {1, 2}})
+            await server.broadcast({"type": "notice", "id": "還在"})
+            first = json.loads(await asyncio.wait_for(ws.recv(), 5))["id"]
+            one = next(iter(server.CLIENTS))
+
+            async def broken(ev):
+                raise AssertionError
+            one.send_json = broken
+            await server.broadcast({"type": "notice"})
+            await asyncio.wait_for(ws.wait_closed(), 5)
+            return first, ws.close_code, one in server.CLIENTS
+        with self.assertLogs("woof.server", "WARNING") as logs:
+            self.assertEqual(self.play(act), ("還在", 1011, False))
+        self.assertEqual(len(logs.output), 2)
 
 
 if __name__ == "__main__":

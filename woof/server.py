@@ -124,14 +124,41 @@ async def broadcast(ev: dict) -> None:
         ev["flow"] = _flow(sid)
     if sid and "compacting" not in ev:
         ev["compacting"] = sid in COMPACTING
-    dead = []
     for ws in list(CLIENTS):
         try:
             await ws.send_json(ev)
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        CLIENTS.discard(ws)
+        except (TypeError, ValueError) as e:   # 這一則內容轉不成 JSON：只丟這一則，連線是好的
+            log.warning("事件 %s 送不出去：%r", ev.get("type"), e)
+        except Exception as e:
+            # 不再送給這個視窗，就一定要把連線關掉：連線還開著的話，畫面不知道漏了東西、不會重連，會一直停在「執行中」
+            if ws in CLIENTS:
+                CLIENTS.discard(ws)
+                log.warning("事件 %s 送到畫面失敗，關掉連線讓它重連：%r", ev.get("type"), e)
+                t = asyncio.create_task(_hang_up(ws))
+                _HANGUPS.add(t)
+                t.add_done_callback(_HANGUPS.discard)
+
+
+_HANGUPS: set[asyncio.Task] = set()
+
+
+async def _hang_up(ws: WebSocket) -> None:
+    try:
+        await ws.close(code=1011)
+    except Exception:
+        pass   # 視窗早就關了
+
+
+def _one_by_one(ws: WebSocket) -> None:
+    """同一條連線一次只送一則。好幾個工具同時做完時會同時送，線路一塞住，
+    底層只准一個在等，第二個就丟 AssertionError（資料其實有送到）。"""
+    lock, send = asyncio.Lock(), ws.send_json
+
+    async def send_json(ev, *a, **k):
+        async with lock:
+            await send(ev, *a, **k)
+
+    ws.send_json = send_json
 
 
 # ---------------------------------------------------------------- REST
@@ -3280,6 +3307,7 @@ async def ws_endpoint(ws: WebSocket):
         await ws.close(code=4401)
         return
     await ws.accept()
+    _one_by_one(ws)
     CLIENTS.add(ws)
     try:
         while True:
