@@ -536,7 +536,7 @@ input[readonly]{background:var(--panel);color:var(--dim)}
 .vnav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:64px;display:grid;place-items:center;font-size:34px;color:#ddd;border-radius:10px;cursor:pointer;background:rgb(30 30 32 / .5)}
 .vnav:hover{background:rgb(30 30 32 / .85)}
 .vnav.prev{left:16px}.vnav.next{right:16px}
-.viewer:not(.multi) .vnav{display:none}
+.viewer:not(.multi) .vnav,.viewer.first .vnav.prev,.viewer.last .vnav.next{display:none}
 
 /* 程式碼高亮（淺色）；深色沿用 vendor/hljs.css */
 html:not(.dark) .hljs{color:#1f2328;background:transparent}

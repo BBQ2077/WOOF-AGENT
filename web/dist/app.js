@@ -2435,10 +2435,14 @@ const vImg = $('#viewerImg'), vStage = $('#vStage');
 function openViewer(img, list) {
   // 寵物欄的圖：左右切換只在寵物送過的圖之間，不混進主對話的圖
   const pet = img && img.closest && img.closest('#panePet');
-  const all = (pet ? [...$('#petHist').querySelectorAll('.patt img')] : [...$('#chat').querySelectorAll('.thumbs img, .md img, .bubble img')]).filter((x) => x.src);
+  // 主對話：只在這一則（這次回覆，或自己送的那句）的圖之間切換，不翻到別則。點路徑開的圖，用最後貼出它的那一則
+  const SEL = '.thumbs img, .md img, .bubble img';
+  const at = img.closest ? img : [...$('#chat').querySelectorAll(SEL)].reverse().find((x) => x.src === img.src);
+  const msg = at && at.closest('.msg');
+  const all = (pet ? [...$('#petHist').querySelectorAll('.patt img')] : msg ? [...msg.querySelectorAll(SEL)] : []).filter((x) => x.src);
   if (list && list.length) { V.list = [...new Set(list)]; V.i = V.list.indexOf(img.src); }
   else {
-    // 照畫面的排列一張接一張：同一張圖前面貼過也留在原位，從點的那一張開始算；緊鄰的重複才併成一張
+    // 照畫面的排列一張接一張：同一張圖貼了兩次也各留在原位，從點的那一張開始算；緊鄰的重複才併成一張
     V.list = []; V.i = -1;
     for (const x of all) {
       if (V.list[V.list.length - 1] !== x.src) V.list.push(x.src);
@@ -2457,6 +2461,8 @@ function showViewerImg() {
   const src = V.list[V.i]; const p = viewerPath(src);
   $('#vName').textContent = (p ? p.split(/[\\/]/).pop() : '圖片') + (V.list.length > 1 ? `　${V.i + 1} / ${V.list.length}` : '');
   $('#vFolder').hidden = !(p && D && D.showItem);
+  $('#viewer').classList.toggle('first', V.i === 0);
+  $('#viewer').classList.toggle('last', V.i === V.list.length - 1);
   V.rot = 0;
   vImg.onload = () => { viewerFit(false); };
   vImg.src = src;
@@ -2482,7 +2488,7 @@ function viewerZoom(to, cx, cy, anim) {
   V.x = ox - (ox - V.x) * (s2 / V.s); V.y = oy - (oy - V.y) * (s2 / V.s); V.s = s2;
   viewerApply(anim);
 }
-function viewerStep(d) { if (V.list.length < 2) return; V.i = (V.i + d + V.list.length) % V.list.length; showViewerImg(); }
+function viewerStep(d) { if (!V.list[V.i + d]) return; V.i += d; showViewerImg(); }   // 到頭、到尾就停，不繞回去
 function viewerAct(a) {
   if (a === 'in') viewerZoom(V.s * 1.25, null, null, true);
   else if (a === 'out') viewerZoom(V.s / 1.25, null, null, true);

@@ -281,15 +281,22 @@ test('MEDIA: 指定的圖全部顯示，順便提到的路徑最多預覽 6 個'
   assert.equal(mixed.length, 16);
   assert.ok(mixed.includes('C:/x/b7.png'));
 });
-test('看大圖照畫面排列切換，前面貼過的圖不會跳掉', () => {
-  const imgs=['c','d','a','b','c','d','e'].map(src=>({src}));
-  const node={querySelectorAll:()=>imgs,classList:{add(){},toggle(){}}};
+test('看大圖只在這一則的圖之間照排列切換，到頭到尾就停', () => {
+  const reply=(...names)=>{ const box={querySelectorAll:()=>box.imgs};
+    box.imgs=names.map(src=>({src,closest:s=>s==='.msg'?box:null})); return box; };
+  const old=reply('c','d'), now=reply('a','b','c','d','e');
+  const node={querySelectorAll:()=>[...old.imgs,...now.imgs],classList:{add(){},toggle(){}}};
   const ctx=vm.createContext({$:()=>node,V:{list:[],i:0},showViewerImg(){}});
-  vm.runInContext(block('function openViewer(','function closeViewer('),ctx);
+  vm.runInContext(block('function openViewer(','function closeViewer(')+block('function viewerStep(','function viewerAct('),ctx);
   const V=ctx.V;
-  ctx.openViewer(imgs[3]);
-  assert.equal(V.list[V.i],'b'); assert.deepEqual([...V.list.slice(V.i+1)],['c','d','e']);
-  ctx.openViewer(imgs[4]); assert.equal(V.i,4);
+  ctx.openViewer(now.imgs[1]);
+  assert.deepEqual([...V.list],['a','b','c','d','e']); assert.equal(V.i,1);
+  for(let k=0;k<9;k++) ctx.viewerStep(1);
+  assert.equal(V.list[V.i],'e');
+  for(let k=0;k<9;k++) ctx.viewerStep(-1);
+  assert.equal(V.list[V.i],'a');
+  ctx.openViewer(old.imgs[0]); assert.deepEqual([...V.list],['c','d']);
+  ctx.openViewer({src:'d'}); assert.equal(V.list.length,5); assert.equal(V.i,3);
   ctx.openViewer({src:'x'}); assert.deepEqual([...V.list],['x']); assert.equal(V.i,0);
   ctx.openViewer({src:'n'},['m','n']); assert.equal(V.i,1);
 });
