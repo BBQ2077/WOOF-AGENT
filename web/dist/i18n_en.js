@@ -777,6 +777,7 @@ window.WOOF_EN = {
 "執行中": "Running",
 "正在寫 {0} · {1} 秒": "Writing {0} · {1}s",
 "處理中 · {0} 秒": "Working · {0}s",
+"上下文快滿了，先等壓縮寫完再送出，模型還沒開始想 · {0} 秒": "Context is almost full: waiting for compaction before sending, the model has not started thinking · {0}s",
 "模型在想，文字還沒送來 · {0} 秒": "Model is thinking, no text yet · {0}s",
 "模型在回應，文字還沒送來 · {0} 秒": "Model is responding, no new text yet · {0}s",
 "正在寫 {0} · 約 {1} 字 · {2} 秒": "Writing {0} · about {1} chars · {2}s",

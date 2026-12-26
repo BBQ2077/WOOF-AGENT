@@ -2436,8 +2436,16 @@ function openViewer(img, list) {
   // 寵物欄的圖：左右切換只在寵物送過的圖之間，不混進主對話的圖
   const pet = img && img.closest && img.closest('#panePet');
   const all = (pet ? [...$('#petHist').querySelectorAll('.patt img')] : [...$('#chat').querySelectorAll('.thumbs img, .md img, .bubble img')]).filter((x) => x.src);
-  V.list = list && list.length ? [...new Set(list)] : [...new Set(all.map((x) => x.src))];
-  V.i = V.list.indexOf(img.src);
+  if (list && list.length) { V.list = [...new Set(list)]; V.i = V.list.indexOf(img.src); }
+  else {
+    // 照畫面的排列一張接一張：同一張圖前面貼過也留在原位，從點的那一張開始算；緊鄰的重複才併成一張
+    V.list = []; V.i = -1;
+    for (const x of all) {
+      if (V.list[V.list.length - 1] !== x.src) V.list.push(x.src);
+      if (x === img) V.i = V.list.length - 1;
+    }
+    if (V.i < 0) V.i = V.list.indexOf(img.src);
+  }
   if (V.i < 0) { V.list = [img.src]; V.i = 0; }   // 不在對話裡的圖（檔案、產物）只看那一張，不會跳成別張
   $('#viewer').classList.add('on');
   $('#viewer').classList.toggle('multi', V.list.length > 1);

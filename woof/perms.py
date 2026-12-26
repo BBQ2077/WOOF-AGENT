@@ -141,8 +141,31 @@ def _protected(t: str, home: str) -> bool:
     return bool(re.fullmatch(r"/[a-z]/(users(/[^/*]+)?|windows(/system32)?|program files( \(x86\))?|programdata)", base))
 
 
-def _expand(s: str, home: str) -> str:
-    """把常見的家目錄、系統磁碟寫法換成實際路徑，同一串指令裡 X=/c 這種簡單指定也代進去。"""
+_OWN_HOME = re.compile(r"""(?<![\w$.:-])home=("[^"]*"|'[^']*'|[^\s;&|)]+)""")
+
+
+def _own_home(text: str) -> bool:
+    """bash 分大小寫：自己指定過 home=build/x 的小寫 $home 是一般變數，不是家目錄 $HOME。
+    沒指定過、指定的值就是家目錄或看不出來、PowerShell（不分大小寫，$home 就是家目錄）都回 False"""
+    vals = _OWN_HOME.findall(text)
+    if not vals or re.search(r"(?i)\b(?:powershell|pwsh|remove-item)\b|\$env:", text):
+        return False
+    home = _home()
+    for v in vals:
+        if (re.search(r"\$\(|`", v) and "mktemp" not in v) or re.search(r"(?i)userprofile|homepath", v):
+            return False
+        x = _expand(v, home)
+        if _protected(_norm_path(x), home) or re.search(r"(?:<home>|" + re.escape(home) + r")(?![\w/.-])", x):
+            return False
+    return True
+
+
+def _expand(s: str, home: str, own: bool = False) -> str:
+    """把常見的家目錄、系統磁碟寫法換成實際路徑，同一串指令裡 X=/c 這種簡單指定也代進去。
+    own：小寫 $home 是這段自己的變數（_own_home）"""
+    if own:
+        s = re.sub(r"\$home\b|\$\{home\}", "${own_dir}", s)
+        s = re.sub(r"(?<![\w$.:-])home=", "own_dir=", s)
     s = s.lower()
     for k in ("$env:userprofile", "%userprofile%", "${home}", "$home", "%homepath%", "path.home()", "expanduser('~')", 'expanduser("~")',
               "os.homedir()", "$env:home"):
@@ -177,9 +200,9 @@ def _decoded(cmd: str) -> list[str]:
     return out
 
 
-def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
+def _hard_delete(cmd: str, cwd: str = "", depth: int = 0, own: bool | None = None) -> bool:
     home = _home()
-    s = _expand(cmd, home)
+    s = _expand(cmd, home, _own_home(cmd) if own is None else own)
     here = _norm_path(_expand(cwd, home)) if cwd else ""
     for seg in _SEG.split(s):
         mcd = _CWD_VERB.search(seg)
@@ -207,7 +230,7 @@ def _hard_delete(cmd: str, cwd: str = "", depth: int = 0) -> bool:
             if raw in _HERE and here and _protected(here, home):
                 return True
     if depth == 0:
-        return any(_hard_delete(x, cwd, 1) for x in _decoded(cmd))
+        return any(_hard_delete(x, cwd, 1, False) for x in _decoded(cmd))
     return False
 
 
@@ -539,7 +562,8 @@ def hard_block(cmd: str, cwd: str = "") -> str:
     for path, body in _script_of(outer, cwd):
         hit = _py_hard(body) if path.lower().endswith((".py", ".pyw")) else None
         if hit is None:   # 其他腳本、解析不了的 Python：逐行看
-            hit = bool(_match(HARDLINE, body)) or any(_hard_delete(line, "") for line in body.splitlines() if _DEL_VERB.search(line.lower()))
+            own = not path.lower().endswith((".ps1", ".psm1")) and _own_home(body)
+            hit = bool(_match(HARDLINE, body)) or any(_hard_delete(line, "", own=own) for line in body.splitlines() if _DEL_VERB.search(line.lower()))
         if hit:
             return HARD_DEL + "（在執行的腳本裡）"
     return ""

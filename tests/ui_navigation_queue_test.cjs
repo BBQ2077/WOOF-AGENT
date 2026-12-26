@@ -281,3 +281,15 @@ test('MEDIA: 指定的圖全部顯示，順便提到的路徑最多預覽 6 個'
   assert.equal(mixed.length, 16);
   assert.ok(mixed.includes('C:/x/b7.png'));
 });
+test('看大圖照畫面排列切換，前面貼過的圖不會跳掉', () => {
+  const imgs=['c','d','a','b','c','d','e'].map(src=>({src}));
+  const node={querySelectorAll:()=>imgs,classList:{add(){},toggle(){}}};
+  const ctx=vm.createContext({$:()=>node,V:{list:[],i:0},showViewerImg(){}});
+  vm.runInContext(block('function openViewer(','function closeViewer('),ctx);
+  const V=ctx.V;
+  ctx.openViewer(imgs[3]);
+  assert.equal(V.list[V.i],'b'); assert.deepEqual([...V.list.slice(V.i+1)],['c','d','e']);
+  ctx.openViewer(imgs[4]); assert.equal(V.i,4);
+  ctx.openViewer({src:'x'}); assert.deepEqual([...V.list],['x']); assert.equal(V.i,0);
+  ctx.openViewer({src:'n'},['m','n']); assert.equal(V.i,1);
+});

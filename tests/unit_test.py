@@ -96,6 +96,30 @@ class Perms(unittest.TestCase):
         for c in ("format C:", "format c: /q", "format d:/fs:ntfs"):
             self.assertTrue(perms._match(perms.HARDLINE, c), c)
 
+    def test_own_home_variable(self):
+        """bash 腳本自己的 home=build/x 不是家目錄；真的家目錄、沒指定過、PowerShell 照樣擋（只判斷，不執行）"""
+        d = Path(tempfile.mkdtemp(prefix="woof_home_"))
+        p = d.as_posix()
+
+        def dec(c):
+            return perms.decide("auto", "terminal", {"command": c}, cwd=str(ROOT))["decision"]
+
+        def script(body, name="x.sh", run="bash"):
+            (d / name).write_text(body, encoding="utf-8")
+            return dec(f"cd {p} && {run} {name}")
+        for b in ('home="build/scratch/walk$n"\nmkdir -p "$home"\nrm -rf "$home"\n', 'home=$(mktemp -d)\nrm -rf "${home}"\n',
+                  'home="$HOME/work/proj/tmp"\nrm -rf "$home"\n',
+                  "sed -i 's#home=\"build/x\"#copy=\"build/x\"#; s#rm -rf \"$home\"#rm -rf \"$copy\"#' a.sh"):
+            self.assertNotEqual(script(b), "deny", b)
+            self.assertNotEqual(dec(b), "deny", b)
+        for b in ('rm -rf "$home"\n', 'home=build/x\nrm -rf "$HOME"\n', 'home=~\nrm -rf "$home"\n', 'home="$HOME"\nrm -rf "$home"\n',
+                  'home="${X:-$HOME}"\nrm -rf "$home"\n', 'home=$(cygpath "$USERPROFILE")\nrm -rf "$home"\n', 'home=/c\nrm -rf "$home"\n',
+                  'home=build/x\nhome=~\nrm -rf "$home"\n', 'home=build/x\nrm -rf "$home"/*\n'):
+            self.assertEqual(script(b), "deny", b)
+            self.assertEqual(dec(b), "deny", b)
+        self.assertEqual(script('$home = "build"\nRemove-Item -Recurse $home\n', "x.ps1", "powershell -File"), "deny")
+        self.assertEqual(dec("home=build/x; powershell -c 'rm -r $home'"), "deny")
+
     def test_script_only_when_run(self):
         """只有真的執行的腳本才看內容：ls、grep、cp、diff 提到檔名不算；程式碼裡的 lambda f: 不是 F 槽（只判斷，不執行）"""
         d = Path(tempfile.mkdtemp(prefix="woof_scr_"))
@@ -3989,6 +4013,28 @@ class SteerCutsStep(unittest.TestCase):
             self.assertEqual([bool(b.get("skipped")) for b in out], [i not in ran for i in (1, 2, 3)])
             self.assertEqual([m["meta"] for m in msgs if m["meta"].get("steer")], [{"steer": True}])
             self.assertIn("改做別的", json.dumps(self.calls[1], ensure_ascii=False))
+
+    def test_soft_keeps_whole_parallel_group(self):
+        """正在寫一批可以同時跑的工具時插話：整批一起跑完才插，不從中間切開"""
+        from woof.agent import loop as lp
+
+        self.Slow.at = 1
+        with unittest.mock.patch.object(lp, "PARALLEL_SAFE", lp.PARALLEL_SAFE | {"echo"}):
+            self._run("write", True, {"soft": True})
+            self.assertEqual(sorted(self.ran), [1, 2, 3])
+            self.assertEqual(len(self.calls), 2)
+
+    def test_soft_stop_groups(self):
+        from woof.agent.loop import _soft_stop
+
+        def c(name, n=10):
+            return {"name": name, "args": {"x": "a" * n}}
+        pics = [c("terminal")] + [c("image_generate_gpt", 300) for _ in range(15)] + [c("terminal")]
+        g = [list(range(1, 16))]
+        self.assertEqual(_soft_stop(pics, 5, g), 16)      # 寫到第 4 張時插話：這批跑完，後面的指令不跑
+        self.assertEqual(_soft_stop(pics, 1, g), 16)      # 還在寫前面的指令：一整批寫好的提示詞也不白寫
+        short = [c("terminal"), c("image_generate_gpt"), c("image_generate_gpt")]
+        self.assertEqual(_soft_stop(short, 1, [[1, 2]]), 1)
 
     def test_soft_stop_picks(self):
         """很快就好的、參數很長的照跑；要跑久的先不跑，它後面的也一起等。"""

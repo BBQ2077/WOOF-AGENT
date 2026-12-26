@@ -895,6 +895,22 @@ class Background(unittest.TestCase):
         asyncio.run(after())
         self.assertIn("背景寫的摘要", self.summ()["text"])
 
+    def test_wait_is_shown(self):
+        """停下來等摘要時畫面寫明在等壓縮，寫完就收掉；背景壓縮、照常送的時候不顯示"""
+        got, emit = [], self.ctx.emit
+
+        async def spy(ev):
+            if ev.get("type") == "flow_stage":
+                got.append(ev["text"])
+            await emit(ev)
+        self.ctx.emit = spy
+        self.run_bg(60000)
+        self.assertEqual(got, [])
+        self.run_bg(95000)
+        self.assertEqual(len(got), 2)
+        self.assertIn("等壓縮寫完", got[0])
+        self.assertEqual(got[1], "")
+
     def test_over_wait_line_waits(self):
         out = self.run_bg(95000)
         self.assertFalse(out["returned_before_summary"])     # 快爆了：停下來等

@@ -869,13 +869,18 @@ _QUICK = _SCOPED_READERS | _SCOPED_WRITERS | {
 _LONG_ARGS = 2000
 
 
-def _soft_stop(calls: list[dict], start: int) -> int:
+def _soft_stop(calls: list[dict], start: int, groups=()) -> int:
     """不急的插話在等：從第幾個工具起先不跑。會跑比較久的先不跑，它後面的可能要用到它的結果，也一起不跑；
-    參數很長的（模型花很久寫出來的）照跑，不然要整份重寫。"""
+    參數很長的（模型花很久寫出來的）照跑，不然要整份重寫。
+    groups：可以同時跑的每一批（例如一次十幾張圖）。插話時正在寫的落在某一批裡，就整批一起跑；參數長度也是整批加起來算。"""
+    size = [len(json.dumps(c.get("args"), ensure_ascii=False, default=str)) for c in calls]
+    group = {i: g for g in groups for i in g}
     for i in range(len(calls) - 1, start - 1, -1):
-        if len(json.dumps(calls[i].get("args"), ensure_ascii=False, default=str)) > _LONG_ARGS:
+        if sum(size[j] for j in group.get(i, (i,))) > _LONG_ARGS:
             start = i + 1
             break
+    if start - 1 in group:
+        start = group[start - 1][-1] + 1
     return next((i for i in range(start, len(calls)) if calls[i].get("name") not in _QUICK), len(calls))
 
 
@@ -883,6 +888,8 @@ async def run_tool_batch(calls: list[dict], ctx: TurnContext) -> list[dict]:
     """一般呼叫和延遲載入的工具共用排程，結果照呼叫順序回傳。"""
     results: list = [None] * len(calls)
     keep = _soft_keep(ctx.session_id)
+    segs = plan_segments(calls, ctx.cwd)
+    groups = [idx for kind, idx in segs if kind == "parallel"]
     stop = len(calls)   # 從這個開始都不跑；跳過一個之後，後面的也不再跑
 
     def check(i: int) -> None:
@@ -893,11 +900,11 @@ async def run_tool_batch(calls: list[dict], ctx: TurnContext) -> list[dict]:
         if _user_steer_waiting(ctx.session_id):
             stop = i
         elif _soft_steer_waiting(ctx.session_id):
-            stop = _soft_stop(calls, max(i, keep))
+            stop = _soft_stop(calls, max(i, keep), groups)
         else:
             stop = len(calls)   # 還沒跳過任何一個，那句話就被刪掉了
 
-    for kind, idx in plan_segments(calls, ctx.cwd):
+    for kind, idx in segs:
         if kind == "parallel":
             check(idx[0])
             go = [i for i in idx if i < stop]

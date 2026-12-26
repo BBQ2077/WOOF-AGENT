@@ -937,6 +937,19 @@ def register(woof):
             _stopped[sid] = _last_user(sid)
         return hit
 
+    async def _hold(ctx, task):
+        """回合停下來等摘要寫完：畫面要寫明在等壓縮、這一步還沒送給模型，不然看起來像模型在想、壓縮完又重想"""
+        async def say(text):
+            try:
+                await ctx.emit({"type": "flow_stage", "session_id": ctx.session_id, "stage": "compact_wait", "text": text})
+            except Exception:
+                pass
+        await say("上下文快滿了，先等壓縮寫完再送出，模型還沒開始想")
+        try:
+            return await asyncio.shield(task)
+        finally:
+            await say("")
+
     async def prepare_turn(ctx):
         from woof.agent.loop import COMPACTING
 
@@ -961,13 +974,13 @@ def register(woof):
                 # 這一步結束後（after_turn）或下一步再在背景壓縮，吃得到快取，同一份內容不會付兩次原價
                 return None
             if running:
-                await asyncio.shield(pending_bg)
+                await _hold(ctx, pending_bg)
                 if _paused(sid):
                     return None
                 if _used_ratio(sid, ctx.model_cfg) < _wait_at():
                     return True
         elif force and not manual and running:
-            await asyncio.shield(pending_bg)   # 上下文已經爆了，背景那份正在寫：等它好就用，不重複壓縮
+            await _hold(ctx, pending_bg)   # 上下文已經爆了，背景那份正在寫：等它好就用，不重複壓縮
             return None if _paused(sid) else True
         if manual and sid in COMPACTING:
             ctx.compact_reason = "這個對話正在壓縮，等這次做完；不會重複壓縮"
@@ -978,7 +991,7 @@ def register(woof):
         # 用一份副本：回合先結束、把 mid_turn 等狀態收回去時，不影響還在寫的這份
         t = _bg[sid] = asyncio.create_task(_locked(copy.copy(ctx)))
         t.add_done_callback(lambda x: x.cancelled() or x.exception())   # 沒人等了也把錯誤收掉（提示已經送過）
-        return await asyncio.shield(t)
+        return await _hold(ctx, t)
 
     async def _locked(ctx):
         """排隊拿鎖、寫一份摘要"""
