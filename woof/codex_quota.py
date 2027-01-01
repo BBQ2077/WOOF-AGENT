@@ -65,22 +65,65 @@ class _HTTPError(RuntimeError):
 
 # ── 檔案與鎖 ────────────────────────────────────────────────────────────────
 
-def _load_store() -> dict:
+# 第一個帳號存在檔案最外層，其他帳號存在 "more"（一個 email 一份）。
+
+def _read_all() -> dict:
     try:
         data = json.loads(STORE_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         data = {}
     if not isinstance(data, dict):
         data = {}
-    if not isinstance(data.get("account"), dict):
-        data["account"] = {}
-    if not isinstance(data.get("last"), dict):
-        data["last"] = {}
+    more = data.get("more")
+    data["more"] = {k: v for k, v in more.items() if isinstance(v, dict)} if isinstance(more, dict) else {}
+    for slot in (data, *data["more"].values()):
+        for k in ("account", "last"):
+            if not isinstance(slot.get(k), dict):
+                slot[k] = {}
     return data
 
 
+def _mail(rec: dict) -> str:
+    return str(rec.get("email") or "").strip().casefold()
+
+
+def _active_mail() -> str:
+    """目前聊天用的 ChatGPT 帳號。"""
+    return _mail(openai_oauth.accounts().get(openai_oauth.active_client_id()) or {})
+
+
+def _load_store(email: str = "") -> dict:
+    """一個帳號的額度授權：指定的 → 目前聊天用的帳號 → 第一個有連接的。"""
+    data = _read_all()
+    slots = {"": {k: v for k, v in data.items() if k != "more"}, **data["more"]}
+    want = email.strip().casefold() or _active_mail()
+    linked = [k for k, s in slots.items() if s["account"]]
+    key = next((k for k in linked if want and _mail(slots[k]["account"]) == want), linked[0] if linked else "")
+    return {**slots[key], "slot": key}
+
+
 def _save_store(store: dict) -> None:
-    openai_oauth._atomic_write(STORE_FILE, store)
+    data = _read_all()
+    key = store.get("slot") or ""
+    slot = {k: v for k, v in store.items() if k not in ("slot", "more")}
+    if not key:
+        data = {**slot, "more": data["more"]}
+    elif slot.get("account"):
+        data["more"][key] = slot
+    else:
+        data["more"].pop(key, None)
+    openai_oauth._atomic_write(STORE_FILE, data)
+
+
+def _login_slot(rec: dict) -> dict:
+    """新授權存哪裡：同一個帳號更新原本那份；兩邊都是聊天用得到的帳號就各存一份；其他情況換掉目前這份。"""
+    mail = _mail(rec)
+    cur = _load_store(mail)
+    old = _mail(cur["account"])
+    chat = {_mail(a) for a in openai_oauth.accounts().values()}
+    if not cur["account"] or not mail or old == mail or not {mail, old} <= chat:
+        return cur
+    return {"slot": mail if _read_all()["account"] else ""}
 
 
 def _enc(v: str) -> str:
@@ -311,7 +354,7 @@ class LoginAttempt:
             with _lock(), self.commit:
                 if self.done.is_set():
                     return False, "這次授權已結束"
-                store = _load_store()
+                store = _login_slot(rec)
                 store["account"] = rec
                 store["last"] = {}
                 store["last_error"] = ""
@@ -442,6 +485,7 @@ def status() -> dict:
         "logged_in": bool(rec.get("refresh_token")) and not rec.get("dead"),
         "email": str(rec.get("email") or ""),
         "owner": _owner(rec),
+        "in_use": _active_mail() in ("", _mail(rec)),   # 是不是目前聊天用的那個帳號
         "plan_type": str(rec.get("plan_type") or ""),
         "login_pending": bool(att and not att.done.is_set()),
         "login_url": att.url if att and not att.done.is_set() else "",
@@ -451,9 +495,25 @@ def status() -> dict:
     }
 
 
-def fetch_usage(force: bool = False) -> dict:
+def exhausted_windows(email: str, force: bool = False) -> list[dict]:
+    """只取對應信箱、確定用完而且還沒重置的時窗。"""
+    email = email.strip().casefold()
+    if not email or _mail(_load_store(email)["account"]) != email:
+        return []
+    info = fetch_usage(force, email)
+    if info.get("stale") or info.get("error") or _mail(info) != email:
+        return []
+    now = time.time()
+    return [w for w in info["windows"] if w["remaining"] <= 0 and (w.get("reset") or 0) > now]
+
+
+def limit_reset(email: str, force: bool = False) -> int:
+    return max((w["reset"] for w in exhausted_windows(email, force)), default=0)
+
+
+def fetch_usage(force: bool = False, email: str = "") -> dict:
     with _lock():
-        store = _load_store()
+        store = _load_store(email)
         rec = store.get("account") or {}
         if not rec or not rec.get("refresh_token") or rec.get("dead"):
             return {"source": "codex_oauth", "windows": [], "at": 0, "stale": False,

@@ -52,6 +52,24 @@ class Perms(unittest.TestCase):
         self.assertEqual(self.d("auto", "terminal", {"command": "format c:"}), "deny")
         self.assertEqual(self.d("auto", "terminal", {"command": "sudo shutdown now"}), "deny")
 
+    def test_查日誌裡的關機字樣(self):
+        header = '"C:/Unit Test/python.exe" -I -B -X utf8 - <<\'PY\''
+        body = "print('中文', 'self._sock.shutdown' in e, 'reboot' not in e)"
+        cmd = f"{header}\n{body}\nPY"
+        logs = "print(collections.Counter((e[:10], 'self._sock.shutdown' in e) for e in entries))"
+        self.assertEqual(self.d('auto_ask', 'terminal', {'command': cmd}), 'deny')  # 自訂黑名單優先
+        REG.config['permissions']['deny_cmds'] = []
+        for c in (cmd, cmd.replace(body, logs), cmd.replace('\n', '\r\n'), cmd.replace(body, "print('shutdown' in log)")):
+            self.assertEqual(self.d('auto_ask', 'terminal', {'command': c}), 'auto')
+            self.assertEqual(self.d('ask', 'terminal', {'command': c}), 'ask')
+            self.assertEqual(self.d('readonly', 'terminal', {'command': c}), 'deny')
+        for c in ('shutdown.exe /r /t 0', 'sudo reboot', cmd + '\nshutdown /s',
+                  cmd.replace(body, body + "\nimport os; os.system('shutdown /s')"),
+                  cmd.replace(body, "import subprocess; subprocess.run(['shutdown.exe', '/r'])"),
+                  cmd.replace(body, "print('shutdown' in e"), cmd.replace("<<'PY'", '<<PY'),
+                  cmd.replace(body, body + "\nimport os; os.system('git reset --hard')")):
+            self.assertEqual(self.d('auto_ask', 'terminal', {'command': c}), 'ask', c)
+
     def test_clear_outside_delete(self):
         """自動模式：工作資料夾外面、路徑寫清楚又夠深的資料夾直接刪；淺的、萬用字元、變數、系統、AppData、私人資料夾、工作資料夾上層照樣問"""
         wd = "~/work/proj"
@@ -879,6 +897,7 @@ class LoopFallbackAndReview(unittest.TestCase):
         from woof.agent import loop
         self.loop = loop
         calls = self.calls = []
+        sent = self.sent = []
 
         class Flaky:
             n = 0
@@ -894,6 +913,7 @@ class LoopFallbackAndReview(unittest.TestCase):
         class Good:
             async def stream(self, model, system, messages, tools, effort):
                 calls.append(("B", len(messages)))
+                sent.append(messages)
                 sys_text = system if isinstance(system, str) else str(system)
                 if "安全審核" in sys_text or "SAFE" in sys_text:
                     yield {"type": "text_delta", "text": "SAFE 只是讀取"}
@@ -925,6 +945,96 @@ class LoopFallbackAndReview(unittest.TestCase):
         self.assertEqual(msgs[-1]["meta"]["model"], "B")
         self.assertEqual(msgs[2]["content"][0]["output"], "echo ok")
         self.assertTrue(any("改用備用模型 B 接著做" in (e.get("text") or "") for e in events))
+        # 工具結果後只附一次設定變更，壓縮沿用的請求、重開後的歷史都一樣。
+        sent = self.sent[-1]
+        self.assertEqual([m["role"] for m in sent], roles[:-1])
+        self.assertEqual(sent[-1]["content"][:-1], msgs[2]["content"])
+        self.assertEqual(sent[-1]["content"][-1]["type"], "note")
+        self.assertIn("改由 B", sent[-1]["content"][-1]["text"])
+        self.assertEqual(self.loop.LAST_REQ[s["id"]]["messages"], sent)
+        self.assertEqual(self.loop.history(s["id"])[:-1], sent)
+        note, _ = self.loop.settings_note(store.get_session(s["id"]))
+        self.assertIn("改由 A", note)
+
+    def turn(self, sid, text):
+        async def emit(ev):
+            pass
+        asyncio.run(self.loop.run_turn(sid, [{"type": "text", "text": text}], emit))
+        return store.get_messages(sid)
+
+    def switch(self):
+        """A 聊一句後換成 B 再聊一句。"""
+        REG.providers["fa"] = REG.providers["fb"]
+        sid = store.create_session("A", None, "換模型")["id"]
+        self.turn(sid, "一")
+        store.update_session(sid, model="B")
+        msgs = self.turn(sid, "二")
+        self.assertIn("改由 B", msgs[-2]["meta"]["note"])
+        return sid, msgs[-2]["id"]
+
+    def test_回溯或重送刪掉的換模型通知會再附一次(self):
+        from woof import server
+        for drop in (lambda s, m: asyncio.run(server.session_rewind(s, {"message_id": m})), lambda s, m: server._drop_from(s, m)):
+            sid, mid = self.switch()
+            before = self.loop.history(sid)[:2]
+            with unittest.mock.patch.object(server, "broadcast", unittest.mock.AsyncMock()):
+                drop(sid, mid)
+            self.assertEqual(store.get_session(sid)["engine_state"]["told"]["model"], "A")
+            msgs = self.turn(sid, "重問")
+            self.assertEqual(msgs[-2]["meta"]["note"].count("改由 B"), 1)
+            self.assertEqual(self.loop.history(sid)[:2], before)
+
+    def test_壓縮後才刪掉的通知不退回開頭已有的模型(self):
+        sid, mid = self.switch()
+        es = store.get_session(sid)["engine_state"]
+        store.update_session(sid, engine_state={**es, "compress_count": 1})
+        self.assertEqual(self.loop.told_before(sid, mid)["model"], "B")
+
+    def test_接續第一步重試後仍附換模型通知(self):
+        sid, _ = self.switch()
+        store.update_session(sid, model="A")
+        store.add_message(sid, "user", [{"type": "text", "text": "接著做"}])
+        good, sent = REG.providers["fb"], []
+
+        class Once:
+            async def stream(self, model, system, messages, tools, effort):
+                sent.append(messages)
+                if len(sent) == 1:
+                    raise ConnectionError("connection reset")
+                async for ev in good.stream(model, system, messages, tools, effort):
+                    yield ev
+        REG.providers["fa"] = Once()
+
+        async def emit(ev):
+            pass
+        ctx = self.loop.TurnContext(store.get_session(sid), REG.config["models"][0], None, emit)
+        with unittest.mock.patch.object(self.loop, "retry_wait", return_value=0):
+            asyncio.run(self.loop.run_model_loop(ctx))
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(["改由 A" in str(m[-1]["content"]) for m in sent], [True, True])
+        self.assertIn("改由 A", store.get_messages(sid)[-1]["meta"]["handoff"])
+        self.assertEqual(store.get_session(sid)["engine_state"]["told"]["model"], "A")
+
+    def test_分支沿用開頭與工具並記得上次的模型(self):
+        sid, mid = self.switch()
+        es = store.get_session(sid)["engine_state"]
+        store.update_session(sid, engine_state={**es, "compress_count": 2, "tools_off": ["x"]})
+        self.turn(sid, "三")
+        head = self.loop.LAST_REQ[sid]
+        REG.tools["echo"].description = "之後才改的說明"
+        new = store.fork_session(sid, 0, "分支")["id"]
+        store.update_session(new, model="A")
+        self.assertIn("改由 A", self.turn(new, "四")[-2]["meta"]["note"])
+        now = self.loop.LAST_REQ[new]
+        self.assertEqual((now["system"], now["specs"]), (head["system"], head["specs"]))
+        strip = lambda ms: [(m["role"], m["content"]) for m in ms]
+        self.assertEqual(strip(now["messages"])[:len(head["messages"])], strip(head["messages"]))
+
+    def test_估算有算到附註(self):
+        from woof import tokens
+        text = "設定變更" * 200
+        self.assertEqual(tokens.estimate_blocks([{"type": "note", "text": text}]),
+                         tokens.estimate_blocks([{"type": "text", "text": text}]))
 
     def test_auto_review(self):
         ctx = types.SimpleNamespace(cwd=TMP, session_id="x")
@@ -1008,18 +1118,35 @@ class StallRetry(unittest.TestCase):
 
     def _run(self, behaviors, **cfg):
         from woof.agent import loop
+        asked = self.asked = []
         calls, evs, sdk = [], [], []
 
         class P:
             async def stream(self, model, system, messages, tools, effort):
+                asked.append(model["id"])
                 sdk.append(loop.sdk_retries({"max_retries": 2}))
                 b = behaviors.pop(0) if behaviors else "ok"
                 calls.append(b)
+                if b == "incomplete":
+                    return
+                if b == "partial":
+                    yield {"type": "text_delta", "text": "已回覆一部分"}
+                    raise ConnectionResetError("斷線")
                 if b == "hang":
                     await asyncio.sleep(30)
                 if b == "think_hang":
                     yield {"type": "thinking_delta", "text": "想"}
                     await asyncio.sleep(30)
+                if b.startswith("quiet"):   # 在想，但內容扣著不送
+                    yield {"type": "alive", "hidden": True}
+                    await asyncio.sleep(1.6)
+                if b == "quiet_hang":   # 想完開始送得出內容了，卻卡住
+                    yield {"type": "alive", "hidden": False}
+                    await asyncio.sleep(30)
+                if b == "lost":   # 想到一半斷線
+                    yield {"type": "alive", "hidden": True}
+                    await asyncio.sleep(0.2)
+                    raise ConnectionResetError("斷線")
                 if b == "alive":
                     for _ in range(6):
                         await asyncio.sleep(0.3)
@@ -1066,6 +1193,46 @@ class StallRetry(unittest.TestCase):
         self.assertEqual(calls, ["alive"])
         self.assertFalse([e for e in evs if e.get("type") == "notice" and e.get("retry")])
 
+    def test_quiet_thinking_is_not_a_stall(self):
+        from unittest.mock import patch
+        from woof.agent import loop
+        self.assertEqual(self._run(["quiet"])[2], ["quiet"])          # 超過 1 秒上限照樣等它想完
+        self.assertEqual(self._run(["quiet_hang", "ok"])[2], ["quiet_hang", "ok"])   # 不是在想了：照原本的上限
+        with patch.object(loop, "THINK_WAIT", 1):                      # 想的上限也到了才算卡住
+            self.assertEqual(self._run(["quiet", "ok"])[2], ["quiet", "ok"])
+            with patch.object(loop, "THINK_LOST", 0.1):                # 想很久才失敗：等到上限的不重送，斷線的只重送一次
+                with self.assertRaises(loop.StallTimeout) as cm:
+                    self._run(b := ["quiet", "ok"])
+                self.assertEqual(b, ["ok"])
+                self.assertIn("先停在這裡", str(cm.exception))
+                self.assertEqual(self._run(["lost", "ok"])[2], ["lost", "ok"])
+                with self.assertRaises(loop.StallTimeout) as cm:
+                    self._run(b := ["lost", "lost", "ok"], api_retries=5)
+                self.assertEqual(b, ["ok"])
+                self.assertIn("已經重送過一次", str(cm.exception))
+        self.assertEqual(self._run(["lost", "lost", "lost", "ok"])[2], ["lost", "lost", "lost", "ok"])   # 剛開始就斷：照一般次數
+        w = loop.Wait(0, 0)
+        self.assertEqual(w.seen({"type": "alive", "hidden": True}), 0)   # 設成不限就是不限
+
+    def test_長思考達上限就停(self):
+        from woof.agent import loop
+        models = [{"id": x, "provider": "fe"} for x in ("E", "F")]
+        with unittest.mock.patch.object(loop, "THINK_WAIT", 1), unittest.mock.patch.object(loop, "THINK_LOST", 0.1):
+            for steps in (["quiet"], ["lost", "lost"]):
+                with self.subTest(steps=steps), self.assertRaises(loop.StallTimeout):
+                    self._run([*steps, "ok"], models=models, aux={"fallback": "F"}, api_retries=5)
+                self.assertEqual(self.asked, ["E"] * len(steps))
+
+    def test_第一步與後續共用備用模型規則(self):
+        models = [{"id": x, "provider": "fe"} for x in ("E", "F")]
+        cfg = dict(models=models, aux={"fallback": "F"}, api_retries=0)
+        for first in ("hang", "incomplete"):
+            self._run([first, "ok"], **cfg)
+            self.assertEqual(self.asked, ["E", "F"])
+        with self.assertRaises(ConnectionResetError):
+            self._run(["partial", "ok"], **cfg)
+        self.assertEqual(self.asked, ["E"])
+
     def test_exhausted_reports(self):
         from woof.agent import loop
         with self.assertRaises(loop.StallTimeout) as cm:   # 回合層（tasks）接住後顯示成錯誤
@@ -1093,7 +1260,7 @@ class StallRetry(unittest.TestCase):
 
         REG.config = {"first_timeout": 1}
         REG.providers = {"fe": P()}
-        with self.assertRaises(loop.StallTimeout):
+        with self.assertRaises(loop.StallTimeout):   # 輔助呼叫（壓縮摘要等）
             asyncio.run(loop.complete({"id": "E", "provider": "fe", "label": "E"}, "", [{"role": "user", "content": [{"type": "text", "text": "x"}]}]))
 
 
@@ -3879,7 +4046,7 @@ class LongChat(unittest.TestCase):
 
 
 class SteerCutsStep(unittest.TestCase):
-    """插話：模型這一步馬上停下（還沒出字也一樣），連線關掉；還沒開始的工具不跑；模型帶著插話接著想。"""
+    """一般插話等手上的工作做完；立刻插才會打斷思考或輸出。"""
 
     def setUp(self):
         self.calls = calls = []
@@ -3950,7 +4117,7 @@ class SteerCutsStep(unittest.TestCase):
         REG.tools["echo"] = types.SimpleNamespace(name="echo", plugin="t", handler=echo, description="echo",
                                                   schema={"type": "object"}, bridge=False)
 
-    def _run(self, mode, push_after_start, meta=None):
+    def _run(self, mode, push_after_start, meta=None, blocks=None):
         from woof.agent import loop as lp
 
         self.Slow.mode = mode
@@ -3965,7 +4132,7 @@ class SteerCutsStep(unittest.TestCase):
             turn = asyncio.create_task(lp.run_turn(sid, [{"type": "text", "text": "做事"}], emit))
             if push_after_start:
                 await asyncio.wait_for(self.Slow.started.wait(), 5)
-                lp.push_steer(sid, [{"type": "text", "text": "改做別的"}], {"steer": True} | (meta or {}))
+                lp.push_steer(sid, blocks or [{"type": "text", "text": "改做別的"}], {"steer": True} | (meta or {}))
             await asyncio.wait_for(turn, 10)
 
         t0 = time.time()
@@ -4071,18 +4238,30 @@ class SteerCutsStep(unittest.TestCase):
         self.assertLess(time.time() - t0, 8)
         return sid
 
-    def test_soft_goes_in_while_only_thinking(self):
-        """不急的插話：模型還沒出字、或只是在想，馬上帶進去，不等它想完、跑完工具。"""
-        soft = {"soft": True, "qid": "q1"}
-        self.Slow.writes, self.Slow.think_s = False, 30
-        for mode in ("prefill", "think"):
-            self.calls.clear()
-            sid, took = self._run(mode, True, soft)
-            self.assertLess(took, 5)
-            sent = json.dumps(self.calls[1], ensure_ascii=False)
-            self.assertIn("改做別的", sent)
-            self.assertEqual("想到一半的內容" in sent, mode == "think")
-            self.assertEqual([m["meta"] for m in store.get_messages(sid) if m["meta"].get("steer")], [{"steer": True}])
+    def test_soft_before_first_token(self):
+        """還在讀上下文、尚未開始思考，插話馬上送。"""
+        sid, took = self._run("prefill", True, {"soft": True, "qid": "q1"})
+        self.assertLess(took, 5)
+        self.assertEqual(self.closed, [1])
+        self.assertIn("改做別的", json.dumps(self.calls[1], ensure_ascii=False))
+        self.assertEqual([m["meta"] for m in store.get_messages(sid) if m["meta"].get("steer")], [{"steer": True}])
+
+    def test_soft_image_during_streamed_thinking(self):
+        """思考逐字傳回時只補一張圖，這一步仍完成，下一步收到圖片一次。"""
+        self.Slow.writes, self.Slow.think_s = False, .15
+        REG.config["models"][0]["vision"] = True
+        from PIL import Image
+        path = Path(TMP) / "steer-font.png"
+        Image.new("RGB", (40, 16), "white").save(path)
+        image = {"type": "image", "path": str(path), "media_type": "image/png"}
+        sid, _ = self._run("think", True, {"soft": True, "qid": "q1"}, [image])
+        msgs = store.get_messages(sid)
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "user", "assistant"])
+        self.assertEqual(msgs[1]["content"][-1]["text"], "寫完了")
+        self.assertEqual(msgs[2]["content"], [image])
+        self.assertEqual(msgs[2]["meta"], {"steer": True})
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual([b for m in self.calls[1] for b in m["content"] if b["type"] == "image"], [image])
 
     def test_soft_does_not_cut_writing(self):
         sid = self._think(lambda lp, sid, turn: None, .6)
@@ -4105,6 +4284,7 @@ class SteerCutsStep(unittest.TestCase):
             self.assertTrue(lp.hurry_steer(sid))
             self.assertTrue(lp.queue_items(sid)[0]["now"])
             self.assertFalse(lp.hurry_steer(sid))
+        self.Slow.writes = False
         sid = self._think(act)
         msgs = store.get_messages(sid)
         self.assertEqual([(m["role"], m["meta"].get("internal")) for m in msgs],

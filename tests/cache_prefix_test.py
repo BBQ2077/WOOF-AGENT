@@ -130,8 +130,64 @@ class Prefix(unittest.TestCase):
             self.assertEqual(get(), '另一份提示')
             self.assertEqual(get(), '另一份提示')
             self.assertEqual(build.await_count, 2)
+        self._模型來回切換()
 
-    async def request(self, chat):
+    def _模型來回切換(self):
+        # 同一個對話，跨廠牌也不能重組共用部分。模擬工具背景更新、重開和實際的 Sign in with ChatGPT 請求。
+        astra = dict(id='a', model='gpt-6.3-astra', provider='openai_compat', auth='chatgpt_plan')
+        other = dict(id='b', model='other', provider='anthropic')
+        sol = dict(astra, id='s', model='gpt-6.2-sol')
+        ds = dict(id='ds', model='deepseek-flash', provider='openai_compat')
+        self.reg.config['models'] = [astra, other, sol, ds]
+        self.state(compress_count=2)
+        prev = []
+        for i, model in enumerate([astra, other, astra, astra, sol, astra, ds, astra, ds]):
+            self.ctx.model_cfg = model
+            self.ctx.session = self.store.update_session(self.sid, model=model['id'])
+            note, told = self.loop.settings_note(self.ctx.session)
+            self.state(told=told)
+            self.store.add_message(self.sid, 'user', [{'type':'text','text':f'問題 {i}'}], {'note':note})
+            system = asyncio.run(self.loop.system_for(self.ctx))
+            tools = self.specs()
+            hist = self.loop.history(self.sid)
+            if not i:
+                fixed = system, tools
+                self.reg.tools['screen'].description = '尚未套用的新說明'
+            with self.subTest(步驟=i):
+                self.assertWire(fixed[0], system, '共用系統提示詞')
+                self.assertWire(fixed[1], tools, '共用工具清單')
+                self.assertWire(prev, hist[:-1], '已送過的歷史與附註')
+                if i in (1, 2, 4, 5, 6, 7, 8):
+                    self.assertIn(model['model'], note)
+                if i == 3:
+                    self.assertFalse(note)
+            if model is astra:
+                req = asyncio.run(self.request(False, system, astra))
+                if not i:
+                    first = req
+                    self.assertEqual(first['input'][0]['role'], 'developer')
+                else:
+                    for k in ('tools', 'prompt_cache_key', 'extra_headers'):
+                        if k in first:
+                            self.assertWire(first[k], req[k], k)
+                    self.assertWire(first['input'], req['input'][:len(first['input'])], 'SIWC 歷史')
+            if model is ds:
+                req = asyncio.run(self.request(True, system, ds))
+                if i == 6:
+                    first_ds = req
+                else:
+                    self.assertWire(first_ds['tools'], req['tools'], 'DeepSeek 工具')
+                    self.assertWire(first_ds['messages'], req['messages'][:len(first_ds['messages'])], 'DeepSeek 歷史')
+            self.store.add_message(self.sid, 'assistant', [{'type':'text','text':f'回答 {i}'}], {'model':model['id']})
+            prev = self.loop.history(self.sid)
+            self.loop._TOOLS_FROZEN.clear()
+        self.state(compress_count=3)
+        updated = asyncio.run(self.loop.system_for(self.ctx))
+        self.assertIn('deepseek-flash', updated)
+        self.assertIn('尚未套用的新說明', wire(self.specs()).decode())
+        self.assertWire(updated, asyncio.run(self.loop.system_for(self.ctx)), '壓縮後固定')
+
+    async def request(self, chat, system='固定提示', override=None):
         # 擷取實際傳給 SDK 的參數，停在第一個網路動作之前。
         class Captured(Exception):
             pass
@@ -144,6 +200,8 @@ class Prefix(unittest.TestCase):
         cfg = dict(self.ctx.model_cfg, model='deepseek-flash' if chat else 'gpt-6.3-astra', vision=True,
                    base_url='https://api.deepseek.com' if chat else 'https://api.openai.com/v1',
                    auth='' if chat else 'chatgpt_plan', effort_style='deepseek' if chat else 'openai')
+        if override:
+            cfg.update(override)
         tools = await self.loop.tool_specs_for(self.ctx)
         history = self.loop.history(self.sid)
         if self.ctx.session['engine_state'].get('summary'):
@@ -154,7 +212,7 @@ class Prefix(unittest.TestCase):
         fn = engine._once_chat if chat else engine._once_responses
         with patch.object(self.oa.openai, 'AsyncOpenAI', return_value=sdk), patch.object(engine, '_max_out', AsyncMock(return_value=4096)):
             with self.assertRaises(Captured):
-                async for _ in fn('fixture', cfg, '固定提示', history, tools, 'high', **({} if chat else {'chatgpt': True})):
+                async for _ in fn('fixture', cfg, system, history, tools, 'high', **({} if chat else {'chatgpt': True})):
                     pass
         return json.loads(wire(out))
 

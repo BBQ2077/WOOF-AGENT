@@ -16,7 +16,7 @@ from woof.lazy import lazy_module
 anthropic = lazy_module("anthropic")
 
 from woof.agent.loop import load_image_b64, sdk_retries
-from woof import cachediag, refusal
+from woof import cachediag, model_http, refusal
 from woof.writing import Writing
 
 
@@ -98,16 +98,17 @@ class AnthropicProvider:
                     continue
                 raise
 
-    def _make_client(self, key, model):
+    def _make_client(self, key, model, http_client):
         base_url = (model.get("base_url") or "").strip().rstrip("/")
         if base_url.endswith("/v1"):  # SDK 自己會加 /v1
             base_url = base_url[:-3]
-        # 連線 10 秒、讀取 900 秒：長回合不要被讀取逾時誤殺
-        return anthropic.AsyncAnthropic(api_key=key, base_url=base_url or None,
-                                        timeout=anthropic.Timeout(900.0, connect=10.0), max_retries=sdk_retries(model))
+        # 連線 10 秒；讀取只當最後一道，要比上層 loop.THINK_WAIT 長：想很久時不要在這裡先斷
+        return anthropic.AsyncAnthropic(http_client=http_client, api_key=key, base_url=base_url or None,
+                                        timeout=anthropic.Timeout(3700.0, connect=10.0), max_retries=sdk_retries(model))
 
-    async def _once(self, key, model, system, messages, tools, effort):
-        client = self._make_client(key, model)
+    @model_http.stream(anthropic, "messages")
+    async def _once(self, key, model, system, messages, tools, effort, *, http_client, request_scope):
+        client = self._make_client(key, model, http_client)
         caching = self.woof.settings.get("prompt_caching", "開啟") == "開啟"
         sys_block = {"type": "text", "text": system}
         if caching:
@@ -141,7 +142,7 @@ class AnthropicProvider:
         if effort and effort != "off":
             kw["extra_body"] = {"output_config": {"effort": effort}}
         cachediag.record(kw["model"], kw["system"], kw.get("tools"), kw["messages"],
-                         {"thinking": kw.get("thinking"), "extra": kw.get("extra_body"), "tool_choice": kw.get("tool_choice")})
+                         {k: v for k, v in kw.items() if k not in ("system", "tools", "messages")}, scope=request_scope)
 
         async with client.messages.stream(**kw) as stream:
             alive, writing = 0.0, Writing()

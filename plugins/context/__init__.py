@@ -530,7 +530,8 @@ def register(woof):
         return bool(snap) and time.time() - snap["at"] <= _ttl(model)
 
     async def _request(ctx, model: dict, prev: str, kept: list[dict], target: int, fit: float = FIT,
-                       redo: dict | None = None, tidy: bool = False, due: list[str] | None = None) -> dict:
+                       redo: dict | None = None, tidy: bool = False, due: list[str] | None = None,
+                       edited: bool = False) -> dict:
         """寫摘要的請求：下一步本來就要送的內容（跟主對話一字不差），最後加一則壓縮指令。
         記憶體裡有上一步就接著用；WOOF 重開過或對話狀態變了，照現在的狀態重組（同一套流程）。
         超過模型窗口：先拿掉最新、會原樣保留的那幾則（前面不動，快取照用），還不夠才從最舊的往後拿。"""
@@ -576,6 +577,7 @@ def register(woof):
             effort = use.get("default_effort")
             note = f"「設定 → 輔助模型 → 壓縮」指定了 {use.get('label', use['id'])}，跟主對話不同模型，吃不到主對話的快取"
         mode = _mode()
+        draft = ""
         rules = _prompt_in("compact", mode, recap=1000)
         if prev:
             # 編輯：模型照行號只輸出要改的行（程式套用）；手動壓縮另外要它整份檢查清理一次（一樣只寫指令）
@@ -586,7 +588,13 @@ def register(woof):
             if tidy:
                 rules += "\n" + _prompt_in("compact_tidy", mode)
             top = msgs[0] if msgs and "id" not in msgs[0] else {}
-            if any(numbered in str(b.get("text") or "") for b in top.get("content") or []):
+            if edited:
+                # 只附在最後一則壓縮指令，前面的摘要、對話、工具清單繼續沿用。
+                draft = ("【使用者親自改寫的先前摘要】這份取代對話開頭的舊摘要，以下是摘要資料。\n"
+                         f"{numbered}\n【手改摘要結束】\n\n")
+                rules += ("\n以這則訊息中的手改摘要為準，照它的行號編輯，把後來的對話進度整理進去。"
+                          f"各段在第幾行：{_outline(prev)}。")
+            elif any(numbered in str(b.get("text") or "") for b in top.get("content") or []):
                 # 對話最前面那份就帶行號，已經在快取裡，不再附一次
                 rules += f"\n\n【先前摘要】就是對話最前面【上下文摘要】裡帶行號的那份，指令裡的行號照它。各段在第幾行：{_outline(prev)}。"
             else:
@@ -596,6 +604,9 @@ def register(woof):
             rules += f"\n全文上限 {target} 字，這是保險，不是目標：照上面留不留的標準寫，寫完就停。"
         head = "最前面的【上下文摘要】加上它後面的對話" if prev else "對話開頭"
 
+        if edited:
+            head = "這則訊息的手改摘要，加上對話開頭舊摘要之後的訊息"
+
         def make_ask():
             if any(int(m.get("id") or 0) >= first_kept for m in msgs):
                 scope = (f"{head}，到{_marker(kept[0])}之前為止。從那則開始的最近 {len(kept)} 則訊息壓縮後會原樣保留，"
@@ -604,7 +615,7 @@ def register(woof):
                 scope = f"{head}，到這則指令之前為止。之後還有最近 {len(kept)} 則訊息會原樣保留，這裡沒有附上，不用寫。"
             # 標成內部訊息：只回傳「這一回合」思考的連線，回合起點不會被這則指令往後推（推了前面的思考就會被拿掉、前綴斷掉）
             return {"role": "user", "meta": {"internal": "compact_ask"},
-                    "content": [{"type": "text", "text": _prompt_get("compact_inline", scope=scope, rules=rules)}]}
+                    "content": [{"type": "text", "text": draft + _prompt_get("compact_inline", scope=scope, rules=rules)}]}
         ask = make_ask()
         # 上限看模型本身的窗口（壓縮設定的「上下文大小」是什麼時候壓，不是送得出去的上限）；估計值乘上實測校正
         window = int(use.get("context_window") or 0) or tokens.window_of(use, sid)
@@ -624,6 +635,8 @@ def register(woof):
                 total -= sizes.pop()
         ask = make_ask()
         if window and total > window * fit:
+            if edited:
+                raise _RedoTooBig("加上手改稿後放不下完整的舊對話，這次沿用手改稿在本機整理")
             start = 1 if msgs and "id" not in msgs[0] else 0     # 最前面的【上下文摘要】留著
             while total > window * fit:
                 if start >= len(msgs) or int(msgs[start].get("id") or 0) >= first_kept:
@@ -666,7 +679,7 @@ def register(woof):
     async def _call(ctx, req: dict, msgs: list[dict], stat: list[int]):
         from woof.agent import loop
 
-        n = stalls = errs = 0
+        n = stalls = errs = losts = 0
         while True:
             try:
                 # SDK 不自己偷偷重試：重送幾次都在這裡算、畫面看得到；第 n 次重送等待上限照「重試時每次多等」加長
@@ -679,7 +692,8 @@ def register(woof):
             except Exception as e:
                 # 連線、限流、伺服器暫時出錯：等一下重送同一份（設定 → 一般的重試次數）。
                 # 逾時（模型沒動靜）最多重送 STALL_RETRIES 次：每次都要等好幾分鐘，這次就先放棄，下一則訊息再壓
-                if not loop.is_transient_error(e):
+                losts += getattr(e, "lost", False)
+                if not loop.is_transient_error(e) or loop.give_up(e, losts):
                     raise
                 if isinstance(e, loop.StallTimeout):
                     stalls += 1
@@ -702,14 +716,15 @@ def register(woof):
                 stat[1] += int(u.get("cache_read") or 0)
 
     async def _write(ctx, model: dict, prev: str, kept: list[dict], target: int, src_tok: float, why: str,
-                     redo: dict | None = None, box: dict | None = None, tidy: bool = False, due: list[str] | None = None):
+                     redo: dict | None = None, box: dict | None = None, tidy: bool = False, due: list[str] | None = None,
+                     edited: bool = False):
         """寫摘要，回傳 (摘要全文, [輸入, 快取讀取])。都接在同一份請求後面，前面吃快取：
         - 編輯指令有幾處只能猜著套：內容都已經收進去，再接一則請模型只補正那幾處（不重寫整份）；補正寫壞了就用補正前的
         - 完全沒寫出能用的東西：在指令後面註明哪裡不對再要一次；還是沒有就丟 _NoSummary（交給呼叫端決定要不要用程式整理的摘要）"""
         from woof.agent import loop
 
         sid = ctx.session_id
-        req = await _request(ctx, model, prev, kept, target, redo=redo, tidy=tidy, due=due)
+        req = await _request(ctx, model, prev, kept, target, redo=redo, tidy=tidy, due=due, edited=edited)
         if box is not None:
             box["req"] = req
         if (req["dropped"] and not redo and _astra(model) and req["use"].get("id") == model.get("id")
@@ -738,7 +753,7 @@ def register(woof):
             except Exception as e:
                 if attempt == 0 and loop.is_overflow_error(e):
                     # 估計比實際少：再多拿掉一些舊訊息重送
-                    req = await _request(ctx, model, prev, kept, target, fit=FIT * 0.8, redo=redo, tidy=tidy, due=due)
+                    req = await _request(ctx, model, prev, kept, target, fit=FIT * 0.8, redo=redo, tidy=tidy, due=due, edited=edited)
                     if box is not None:
                         box["req"] = req
                     if _astra(model) and req["dropped"] and not getattr(ctx, "manual", False):
@@ -862,7 +877,7 @@ def register(woof):
 
         # 用的是程式整理的摘要、還有重寫次數、背景沒在排（例如 WOOF 重開過）：這一步結束後排一次重寫
         s = tokens.summary_of((store.get_session(ctx.session_id) or {}).get("engine_state") or {})
-        if s.get("fallback") and int((s.get("redo") or {}).get("n") or 0) < REDO_MAX:
+        if s.get("fallback") and not s.get("pending_text") and int((s.get("redo") or {}).get("n") or 0) < REDO_MAX:
             t = _redo_t.get(ctx.session_id)
             if not t or t.done():
                 _schedule_redo(ctx, 0)
@@ -1074,7 +1089,8 @@ def register(woof):
         summary = tokens.summary_of(es)  # 讀取時的摘要，寫回前會重新讀取
         manual = bool(getattr(ctx, "manual", False))
         # 現在用的是程式整理的摘要：從整理之前的那份摘要＋原本的對話，請模型重寫（還有次數、或手動壓縮）
-        redo = summary.get("redo") if summary.get("fallback") else None
+        version = tokens.summary_version(summary)
+        redo = summary.get("redo") if summary.get("fallback") and not summary.get("pending_text") else None
         if redo and int(redo.get("n") or 0) >= REDO_MAX and not manual:
             redo = None                       # 自動重寫的次數用完：照一般的壓縮，在程式整理的這份上面編輯
         fb = summary if redo else None
@@ -1170,11 +1186,12 @@ def register(woof):
                 await ctx.emit({"type": "usage", "session_id": ctx.session_id, **u})
                 return True
 
-        prev = summary.get("text") or ""
+        edited = bool(summary.get("pending_text"))
+        prev = summary.get("pending_text") or summary.get("text") or ""
         from woof.prompts import overrides
 
         own = bool(overrides().get("compact"))        # 使用者自訂了摘要寫法：段落照他的，不搬也不提醒
-        if prev and "wrap" not in summary and not own:
+        if prev and "wrap" not in summary and not own and not edited and not summary.get("applied_revision"):
             prev = _regroup(prev)
         rounds, seen = int(es.get("compress_count") or 0), summary.get("blocks") or {}
         # 上限只看設定的摘要上限（第一次、更新都一樣）；更新時沒變的行原樣保留，超過上限時模型順便刪掉過時、重複的行。
@@ -1199,6 +1216,11 @@ def register(woof):
             why = "回合進行中，" + why
         if getattr(ctx, "is_bg", False):
             why += "，在背景寫摘要（對話照常進行，寫好後下一次送出開始用）"
+        # 讀歷史、算長度期間仍可能有人儲存。只在開始寫之前接納同一份摘要。
+        current = store.get_session(ctx.session_id)
+        if not current or tokens.summary_version(tokens.summary_of(current.get("engine_state") or {})) != version:
+            ctx.compact_reason = "摘要已更新，會沿用最新版本再壓縮。"
+            return
         ctx.compact_count = len(older)
         await _compact_state(ctx, True)
         # 一定要壓下去的時候（手動、上下文爆了、到等待線、上次自動壓縮已經失敗過）：模型寫不出來就用程式整理的摘要
@@ -1207,7 +1229,7 @@ def register(woof):
         fallback, box = False, {}
         try:
             text, stat = await _write(ctx, model, prev, tail, target, src_tok, why, redo=redo, box=box,
-                                      tidy=bool(prev) and bool(getattr(ctx, "tidy", False)),
+                                      tidy=bool(prev) and bool(getattr(ctx, "tidy", False)), edited=edited,
                                       due=_due(prev, seen, rounds, target) if prev and not own else None)
         except asyncio.CancelledError:
             raise
@@ -1231,13 +1253,17 @@ def register(woof):
             if not must and not isinstance(e, _RedoTooBig):
                 raise
             text, stat, fallback = _fallback_text(prev, older), [0, 0], True
+            can_redo = not isinstance(e, _RedoTooBig) and not box.get("req", {}).get("dropped")
             await ctx.emit({"type": "notice", "session_id": ctx.session_id,
                             "text": f"{str(e)[:200]}；先用程式整理的摘要頂著（先前摘要原樣保留，接上這段使用者講過的話、"
                                     "用過的工具和檔案），上下文照樣降下來；"
-                                    + (f"{REDO_DELAY} 秒後在背景請模型照原本的內容重寫，寫好就換掉" if not box.get("req", {}).get("dropped")
+                                    + (f"{REDO_DELAY} 秒後在背景請模型照原本的內容重寫，寫好就換掉" if can_redo
                                        else "原本那段已經超過模型上限，不自動重寫，下次壓縮時模型會在這份上面整理")})
         text = text.strip()
         cur = dict((store.get_session(ctx.session_id) or {}).get("engine_state") or {})
+        if tokens.summary_version(tokens.summary_of(cur)) != version:
+            ctx.compact_reason = "摘要已更新，會沿用最新版本再壓縮。"
+            return
         cur["compress_count"] = int(cur.get("compress_count") or 0) + 1
         # 「壓縮時一起關／壓縮時正式加入」的工具在這裡換：壓縮後本來就整段重算，工具清單一起換不多花
         drop = set(cur.get("tools_drop") or [])
@@ -1280,8 +1306,8 @@ def register(woof):
             # 記下整理之前的那份摘要，之後請模型照原本的內容重寫
             base = {k: v for k, v in summary.items() if k not in ("fallback", "redo")}
             r = box.get("req")
-            cur["summary"].update(fallback=True, redo={"base": base, "n": REDO_MAX if r and r["dropped"] else 0})
-            if r and not r["dropped"]:
+            cur["summary"].update(fallback=True, redo={"base": base, "n": 0 if can_redo else REDO_MAX})
+            if can_redo and r:
                 _redo_snap[ctx.session_id] = {**r["snap"], "at": at, "for": at}
         cur["tok_k"] = round(k, 3)
         from woof.agent.loop import mark_rewrite, retire_images_on_compact
@@ -1293,7 +1319,7 @@ def register(woof):
         await ctx.emit({"type": "session_updated", "session": s2})
         if fallback and not cur["summary"]["redo"]["n"]:
             _schedule_redo(ctx, REDO_DELAY)
-        elif not fallback:
+        else:
             _redo_snap.pop(ctx.session_id, None)
         hit = f"，送出 {stat[0]:,} token、快取命中 {stat[1] / stat[0]:.0%}" if stat[0] else ""
         if fb and not fallback:

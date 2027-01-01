@@ -410,7 +410,7 @@ async def get_session_prompt(sid: str):
     s = store.get_session(sid)
     if s is None:
         raise HTTPException(404)
-    from woof.agent.loop import prompt_fp, prompt_gen
+    from woof.agent.loop import prompt_matches, prompt_gen
 
     ctx = preview_ctx(s, find_model(s.get("model")))
     parts = await build_parts(ctx)
@@ -418,7 +418,7 @@ async def get_session_prompt(sid: str):
     now_text = "\n\n".join(p["text"] for p in parts)
     snap = store.get_prompt_snapshot(sid)
     # 這個對話送出過之後，系統提示詞固定成快照；設定改了要等壓縮、新對話或按「立即套用」
-    valid = bool(snap and snap["fp"] == prompt_fp(ctx) and int(snap["gen"] or 0) == prompt_gen(sid))
+    valid = prompt_matches(ctx, snap) and int(snap["gen"] or 0) == prompt_gen(sid)
     frozen = {"at": snap["at"], "stale": now_text != snap["text"], "text": snap["text"]} if valid else None
     aux = REG.config.get("aux") or {}
     aux_rows = []
@@ -476,31 +476,44 @@ async def get_session_stats(sid: str):
 
 @app.post("/api/sessions/{sid}/rewind")
 async def session_rewind(sid: str, body: dict):
-    """回溯對話：保留 message_id 那則（含）之前的訊息，之後的全部刪掉。只動對話，不還原檔案。
-    摘要若涵蓋到被刪的範圍，一併清掉（之後會重新摘要）。"""
+    """回到這則使用者訊息送出之前。只改對話，不還原工作區檔案。"""
+    from . import cachediag, tokens
+    from .agent.loop import LAST_REQ, told_before
+
     st = store.get_session(sid)
     if st is None:
         raise HTTPException(404)
-    try:
-        mid = int(body.get("message_id"))
-    except (TypeError, ValueError):
-        raise HTTPException(400, "message_id 必須是數字")
-    if store.get_message(mid) is None or store.get_message(mid).get("session_id") != sid:
-        raise HTTPException(404, "找不到這則訊息")
+    if _busy(sid) or sid in COMPACTING:
+        raise HTTPException(409, "請先等對話和壓縮完成再回溯。")
+    mid = body.get("message_id")
+    if type(mid) is not int or not 0 < mid < 2**63:
+        raise HTTPException(400, "message_id 必須是正整數")
+    told = told_before(sid, mid)
+    result = store.rewind_before(sid, mid)
+    if result is None:
+        raise HTTPException(404, "找不到這則使用者訊息")
+    removed, kept = result
+    LAST_REQ.pop(sid, None)
+    cachediag.forget(sid)
     es = dict(st.get("engine_state") or {})
-    removed = store.delete_messages_after(sid, mid)
-    summ = es.get("summary") or {}
-    if summ and int(summ.get("through") or 0) > mid:
-        es.pop("summary", None)
-    if int((es.get("prune") or {}).get("through") or 0) > mid:
-        es.pop("prune", None)
+    es.pop("interrupted", None)
+    if told:
+        es["told"] = told
+    for key in ("summary", "prune"):
+        if int((es.get(key) or {}).get("through") or 0) >= mid:
+            es.pop(key, None)
+    if summ := es.get("summary"):
+        if "kept" in summ:
+            summ["kept"] = [x for x in summ["kept"] if x < mid]
+        if int(summ.get("inflight") or 0) >= mid:
+            summ.pop("inflight", None)
+            summ.pop("inflight_text", None)
     store.update_session(sid, engine_state=es)
-    if int((es.get("usage") or {}).get("through") or 0) > mid:
-        from . import tokens
-        u = tokens.reestimate(sid)
-        await broadcast({"type": "usage", "session_id": sid, **u})
+    await broadcast({"type": "truncated", "session_id": sid, "from_id": mid})
+    u = await tokens.reestimate_bg(sid)
+    await broadcast({"type": "usage", "session_id": sid, **u})
     await broadcast({"type": "state_changed"})
-    return {"ok": True, "removed": removed, "kept_through": mid}
+    return {"ok": True, "removed": removed, "kept_through": kept}
 
 
 @app.get("/api/sessions/{sid}/snapshots")
@@ -878,6 +891,12 @@ async def pet_sprite(face: str, char: str | None = None):
 
 
 @app.on_event("startup")
+async def _start_model_http():
+    from . import model_http
+    model_http.start()
+
+
+@app.on_event("startup")
 async def _pet_beat():
     from . import pet
 
@@ -920,8 +939,8 @@ async def groups_delete(gid: str, sessions: int = 0):
     if not any(g["id"] == gid for g in store.list_groups()):
         raise HTTPException(404)
     ids = store.group_session_ids(gid) if sessions else []
-    store.delete_group(gid)
     n = await _purge_sessions(ids) if ids else 0
+    store.delete_group(gid)
     await broadcast({"type": "groups_changed"})
     return {"ok": True, "deleted": n}
 
@@ -955,13 +974,17 @@ async def create_session(body: dict):
 
 @app.patch("/api/sessions/{sid}")
 async def patch_session(sid: str, body: dict):
-    allowed = {k: v for k, v in body.items() if k in ("title", "model", "effort", "pinned", "perm", "archived", "grp")}
+    allowed = {k: v for k, v in body.items() if k in ("title", "model", "effort", "pinned", "perm", "archived", "grp", "locked")}
+    if sid in _DELETING:
+        raise HTTPException(409, "對話正在刪除")
+    if "locked" in allowed and type(allowed["locked"]) is not bool:
+        raise HTTPException(400, "請指定上鎖或解鎖")
     if "parent" in body and not body.get("parent"):
         allowed["parent"] = None   # 把子代理拖出來變成獨立對話（只能拆開，不能掛到別人底下）
     if "grp" in allowed:
         gid = str(allowed["grp"] or "")
         allowed["grp"] = gid if gid and any(g["id"] == gid for g in store.list_groups()) else None
-    for k in ("pinned", "archived"):
+    for k in ("pinned", "archived", "locked"):
         if k in allowed:
             allowed[k] = 1 if allowed[k] else 0
     if "perm" in allowed:
@@ -981,14 +1004,32 @@ async def patch_session(sid: str, body: dict):
     return s
 
 
+_DELETING: set[str] = set()
+
+
 async def _purge_sessions(ids: list[str]) -> int:
     """把這幾個對話（含子代理）整個刪掉：先停掉在跑的東西、關程序、清還原點。"""
-    from woof.agent import tasks as _tasks
-
+    ids = list(dict.fromkeys(ids))
     for x in list(ids):
         for cid in store.child_ids(x):
             if cid not in ids:
                 ids.append(cid)
+    # 整批先檢查，才停回合、清工具和檔案。子對話也能單獨鎖住。
+    for x in ids:
+        if x in _DELETING:
+            raise HTTPException(409, "對話正在刪除")
+        if (store.get_session(x) or {}).get("locked"):
+            raise HTTPException(409, "對話已上鎖，請先解鎖")
+    _DELETING.update(ids)
+    try:
+        return await _delete_checked(ids)
+    finally:
+        _DELETING.difference_update(ids)
+
+
+async def _delete_checked(ids: list[str]) -> int:
+    from woof.agent import tasks as _tasks
+
     for x in ids:
         t = RUNS.get(x)
         if t and not t.done():
@@ -1001,11 +1042,12 @@ async def _purge_sessions(ids: list[str]) -> int:
     from . import pty, snapshot
     for x in ids:
         pty.close_session(x)
-    from . import media, uploads
+    from . import cachediag, media, uploads
     for x in ids:
         s = store.get_session(x)
         pics = uploads.files_of(x)      # 要在刪訊息之前問，刪完就查不到誰在用
         store.delete_session(x)
+        cachediag.forget(x)
         uploads.remove(pics)
         media.drop(x)              # 這個對話生成的圖片影片（成品另存在 save_to／scope 的不受影響）
         snapshot.drop(x)
@@ -1038,6 +1080,30 @@ async def retention_purge():
              r["files"], r["bytes"] / 1e6, r["usage_rows"], r["orphan_rows"], r["db_before"] / 1e6, r["db_after"] / 1e6,
              f"；重整沒做成：{r['vacuum_error']}" if r["vacuum_error"] else "")
     return r
+
+
+@app.post("/api/sessions/{sid}/delete-children")
+async def delete_children(sid: str, body: dict):
+    """刪除選定的一批子代理。只處理仍掛在本對話下、沒有上鎖的分支。"""
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(x, str) and x for x in ids):
+        raise HTTPException(400, "請指定子代理對話")
+    if not store.get_session(sid):
+        raise HTTPException(404, "找不到主對話")
+    remove, kept = [], []
+    for x in dict.fromkeys(ids):
+        child = store.get_session(x)
+        if not child or child.get("parent") != sid or x == sid:
+            raise HTTPException(409, "子代理清單已變更，請重新確認。")
+        branch = [x, *store.child_ids(x)]
+        if any((store.get_session(i) or {}).get("locked") for i in branch):
+            kept.append(x)
+        else:
+            remove.extend(branch)
+    if remove:
+        await _purge_sessions(remove)
+        await broadcast({"type": "state_changed"})
+    return {"deleted": remove, "kept": kept}
 
 
 @app.delete("/api/sessions/{sid}")
@@ -1421,7 +1487,7 @@ async def chatgpt_active(body: dict):
     cid = str(body.get("client_id") or "")
     if cid not in openai_oauth.accounts():
         raise HTTPException(404, "沒有這個帳號")
-    openai_oauth.set_active(cid)
+    await asyncio.to_thread(openai_oauth.set_active, cid)
     return await asyncio.to_thread(openai_oauth.status)
 
 
@@ -1675,6 +1741,12 @@ async def _close_ptys():
 
     live.SHUTTING = True   # 之後被收掉的回合、方案、子代理都不算結束，下次開程式接回
     pty.close_all()
+
+
+@app.on_event("shutdown")
+async def _close_model_http():
+    from . import model_http
+    await model_http.shutdown()
 
 
 def _mcp_port(mc: dict) -> int:
@@ -3258,6 +3330,52 @@ async def set_plan(sid: str, body: dict):
     return {"ok": True, "plan": st["plan"]}
 
 
+@app.put("/api/sessions/{sid}/summary")
+async def edit_summary(sid: str, body: dict):
+    """只改這份摘要的正文。待套用的版本留在本對話，正式壓縮時才送出。"""
+    from . import cachediag, tokens
+    from .agent.loop import LAST_REQ, mark_rewrite
+
+    s = store.get_session(sid)
+    if not s:
+        raise HTTPException(404, "找不到對話")
+    es = s.get("engine_state") or {}
+    sm = tokens.summary_of(es)
+    if not sm.get("text") or tokens.summary_version(sm) != body.get("version"):
+        raise HTTPException(409, "摘要已更新。請先複製你的修改，再重新開啟編輯器。")
+    if sid in COMPACTING or sid in _DELETING:
+        raise HTTPException(409, "這個對話正在處理中，請稍後再儲存。")
+    when, text = body.get("when"), body.get("text")
+    if when not in ("now", "compress", "cancel"):
+        raise HTTPException(400, "請選擇套用時間")
+    if when != "cancel":
+        if not isinstance(text, str) or not text.strip() or tokens.fake_call(text):
+            raise HTTPException(400, "請填寫摘要正文")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if text == sm["text"]:
+            raise HTTPException(400, "摘要內容和目前使用的相同")
+    elif not sm.get("pending_text"):
+        raise HTTPException(409, "目前沒有等待套用的修改")
+    # 檢查版本與寫回之間不交出執行權，兩個編輯視窗不會互相覆寫。
+    sm["revision"] = uuid.uuid4().hex
+    sm.pop("pending_text", None)
+    if when == "compress":
+        sm["pending_text"] = text
+    elif when == "now":
+        sm.update(text=text, applied_revision=sm["revision"])
+        for key in ("fallback", "redo", "blocks", "cache"):
+            sm.pop(key, None)
+        mark_rewrite(es, store.last_message_id(sid))
+        LAST_REQ.pop(sid, None)
+        cachediag.forget(sid)
+    saved = store.update_session(sid, engine_state=es)
+    await broadcast({"type": "session_updated", "session": saved})
+    if when == "now":
+        usage = await tokens.reestimate_bg(sid)
+        await broadcast({"type": "usage", "session_id": sid, **usage})
+    return {"ok": True}
+
+
 @app.post("/api/sessions/{sid}/compact")
 async def compact_session(sid: str):
     session = store.get_session(sid)
@@ -3461,11 +3579,11 @@ async def ws_endpoint(ws: WebSocket):
                         if _tasks.is_running(sid):
                             await ws.send_json({"type": "error", "session_id": sid, "text": "方案／目標還在跑，先停止再重送"})
                             continue
-                        store.delete_from(sid, mid)
+                        _drop_from(sid, mid)
                         await broadcast({"type": "truncated", "session_id": sid, "from_id": mid})
                         await _gated_send(sid, blocks, text.strip(), gate)
                         continue
-                    store.delete_from(sid, mid)
+                    _drop_from(sid, mid)
                     RUNS[sid] = asyncio.create_task(_turn(sid, blocks))
                 await broadcast({"type": "truncated", "session_id": sid, "from_id": mid})
             elif t == "approve":
@@ -3478,6 +3596,16 @@ async def ws_endpoint(ws: WebSocket):
         pass
     finally:
         CLIENTS.discard(ws)
+
+
+def _drop_from(sid: str, mid: int) -> None:
+    """重送、重新生成前刪掉這則和後面的訊息。一起刪掉的設定通知，下一則會再附上。"""
+    from .agent.loop import told_before
+    told = told_before(sid, mid)
+    store.delete_from(sid, mid)
+    es = dict((store.get_session(sid) or {}).get("engine_state") or {})
+    if told != (es.get("told") or {}):
+        store.update_session(sid, engine_state={**es, "told": told})
 
 
 async def _stop_session(sid: str) -> None:

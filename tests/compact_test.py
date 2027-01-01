@@ -373,6 +373,70 @@ class Flow(unittest.TestCase):
         sent = self.hooks["before_request"]([{**m, "meta": {}} for m in store.get_messages(self.sid)], self.ctx)
         self.assertIn(s["quotes"], sent[0]["content"][0]["text"])
 
+    def queue_summary(self):
+        from woof import server
+        original = self.hooks['before_request'](self.sent, self.ctx)
+        self.snap['messages'] = original
+        draft = PREV.replace('- 做 A', '- 做 B，保留成果\n- 先處理另一件事')
+        with unittest.mock.patch.object(server, 'broadcast', unittest.mock.AsyncMock()):
+            asyncio.run(server.edit_summary(self.sid, {'when':'compress', 'text':draft,
+                        'version':tokens.summary_version(self.summ())}))
+        self.assertEqual(self.hooks['before_request'](self.sent, self.ctx), original)
+        self.assertEqual(self.summ()['text'], PREV)
+        return original, draft
+
+    def test_手改稿只接在壓縮指令_套用它的行號(self):
+        original, draft = self.queue_summary()
+        self.ctx.tidy = True
+        self.run_with(['@@ 改 8\n- 接著處理 f3\n@@ 完'])
+        self.assertEqual(len(self.calls), 1)
+        c = self.calls[0]
+        self.assertEqual(c['messages'][:-1], original)
+        self.assertEqual(c['system'], self.snap['system'])
+        self.assertEqual(c['tools'], self.snap['specs'])
+        self.assertEqual(c['ask'].count(C._numbered(draft)), 1)
+        self.assertTrue(c['ask'].startswith('【使用者親自改寫'))
+        self.assertNotIn('內容和最前面那份一樣', c['ask'])
+        self.assertEqual(self.summ()['text'], draft.replace('- 在改 b.py', '- 接著處理 f3'))
+        self.assertNotIn('pending_text', self.summ())
+
+    def test_手改稿失敗重寫仍接在最後(self):
+        original, draft = self.queue_summary()
+        self.run_then_redo(['不合格式', FAKE, '@@ 不變\n@@ 完'])
+        self.assertEqual(self.calls[-1]['messages'][:-1], original)
+        self.assertIn(C._numbered(draft), self.calls[-1]['ask'])
+        self.assertEqual(self.summ()['text'], draft)
+        self.assertNotIn('pending_text', self.summ())
+
+    def test_手改稿放不下時不送截短的舊對話(self):
+        _, draft = self.queue_summary()
+        self.ctx.model_cfg['context_window'] = 2000
+        self.assertTrue(self.run_with([]))
+        self.assertFalse(self.calls)
+        self.assertTrue(self.summ()['text'].startswith(draft))
+        self.assertEqual(self.summ()['redo']['n'], C.REDO_MAX)
+        self.assertIn('手改稿', self.notices())
+
+    def test_手改稿停止壓縮後仍保留(self):
+        _, draft = self.queue_summary()
+        async def stop(*a, **kw):
+            raise asyncio.CancelledError()
+        with unittest.mock.patch.object(loop, 'complete', stop):
+            self.assertFalse(asyncio.run(self.hooks['force_compact'](self.ctx)))
+        self.assertEqual(self.summ()['text'], PREV)
+        self.assertEqual(self.summ()['pending_text'], draft)
+        self.assertNotIn(self.sid, loop.COMPACTING)
+
+    def test_不夠壓縮會保留手改稿(self):
+        _, draft = self.queue_summary()
+        es = store.get_session(self.sid)['engine_state']
+        es['summary']['through'] = self.sent[-2]['id']
+        store.update_session(self.sid, engine_state=es)
+        self.assertFalse(self.run_with([]))
+        self.assertEqual(self.summ()['pending_text'], draft)
+        self.assertEqual(self.summ()['text'], PREV)
+        self.assertFalse(self.calls)
+
     def test_manual_tidies_with_edits(self):
         self.ctx.tidy = True                                             # 已經有摘要、按「立即壓縮」：一樣只寫編輯指令，順便整份清理
         self.run_with(["@@ 刪 2\n@@ 插 5\n3. 讀完 f0 到 f2\n4. 查到 X 可以用\n@@ 改 7\n- 在讀 f3\n@@ 完"])

@@ -77,6 +77,8 @@ _db.commit()
 _cols = {r["name"] for r in _db.execute("PRAGMA table_info(sessions)").fetchall()}
 if "reasoning_tokens" not in {r["name"] for r in _db.execute("PRAGMA table_info(usage_log)")}:
     _db.execute("ALTER TABLE usage_log ADD COLUMN reasoning_tokens INTEGER")
+if "locked" not in _cols:
+    _db.execute("ALTER TABLE sessions ADD COLUMN locked INTEGER NOT NULL DEFAULT 0")
 if "pinned" not in _cols:
     _db.execute("ALTER TABLE sessions ADD COLUMN pinned INTEGER DEFAULT 0")
 if "perm" not in _cols:
@@ -182,6 +184,7 @@ def usage_rows(since: float, sid: str | None = None) -> list[tuple]:
 def _session_row(r: sqlite3.Row) -> dict:
     d = dict(r)
     d["engine_state"] = json.loads(d.get("engine_state") or "{}")
+    d["locked"] = bool(d.get("locked"))
     d["pinned"] = bool(d.get("pinned"))
     d["archived"] = bool(d.get("archived"))
     d["perm"] = d.get("perm") or "auto"
@@ -284,6 +287,8 @@ def child_ids(sid: str) -> list[str]:
 
 def delete_session(sid: str) -> None:
     with _lock:
+        if _db.execute("SELECT 1 FROM sessions WHERE id=? AND locked=1", (sid,)).fetchone():
+            raise PermissionError("對話已上鎖，請先解鎖")
         _db.execute("DELETE FROM messages WHERE session_id=?", (sid,))
         _db.execute("DELETE FROM op_log WHERE session_id=?", (sid,))
         _db.execute("DELETE FROM prompt_snapshots WHERE session_id=?", (sid,))
@@ -374,23 +379,30 @@ def messages_back(sid: str, size: int = 200):
         before = rows[-1]["id"]
 
 
+def last_message_id(sid: str) -> int:
+    with _lock:
+        r = _db.execute("SELECT id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+    return int(r["id"]) if r else 0
+
+
 def last_user_id(sid: str) -> int:
     with _lock:
         r = _db.execute("SELECT id FROM messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
     return int(r["id"]) if r else 0
 
 
-def delete_messages_after(sid: str, mid: int) -> int:
-    """回溯用：刪掉 session 內 id > mid 的訊息（不含 mid 本身）與其後的計時紀錄。回傳刪掉的訊息數。"""
+def rewind_before(sid: str, mid: int) -> tuple[int, int] | None:
+    """回到送出前，回傳刪掉幾則、實際保留到哪一則。訊息編號在所有對話間共用。"""
     with _lock:
-        row = _db.execute("SELECT created FROM messages WHERE session_id=? AND id=?", (sid, mid)).fetchone()
+        row = _db.execute("SELECT created FROM messages WHERE session_id=? AND id=? AND role='user'",
+                          (sid, mid)).fetchone()
         if row is None:
-            return -1
-        cut = row["created"] if hasattr(row, "keys") else row[0]
-        n = _db.execute("DELETE FROM messages WHERE session_id=? AND id>?", (sid, mid)).rowcount
-        _db.execute("DELETE FROM op_log WHERE session_id=? AND ts>?", (sid, cut))
-        _db.commit()
-    return n
+            return None
+        with _db:
+            n = _db.execute("DELETE FROM messages WHERE session_id=? AND id>=?", (sid, mid)).rowcount
+            _db.execute("DELETE FROM op_log WHERE session_id=? AND ts>=?", (sid, row[0]))
+            kept = _db.execute("SELECT max(id) FROM messages WHERE session_id=?", (sid,)).fetchone()[0]
+        return n, kept or 0
 
 
 def mark_message_stopped(mid: int) -> bool:
@@ -423,6 +435,13 @@ def get_message(mid: int) -> dict | None:
     return d
 
 
+def metas_from(sid: str, mid: int) -> list[dict]:
+    """這則（含）之後每則訊息的附帶資料，新的在前。"""
+    with _lock:
+        rows = _db.execute("SELECT meta FROM messages WHERE session_id=? AND id>=? ORDER BY id DESC", (sid, mid)).fetchall()
+    return [json.loads(r[0] or "{}") for r in rows]
+
+
 def delete_from(sid: str, mid: int) -> int:
     """刪掉這則（含）之後的訊息，用於編輯重送與重新生成。"""
     with _lock:
@@ -431,10 +450,16 @@ def delete_from(sid: str, mid: int) -> int:
         return cur.rowcount
 
 
+# 會影響開頭和工具清單的對話設定：分支照帶，前綴才一樣
+_FORK_KEEP = ("compress_count", "tools_revision", "tools_on", "tools_off", "tools_add", "tools_drop",
+              "plugins_off", "pending_off", "pending_gen", "prompt_override")
+
+
 def fork_session(sid: str, upto: int, title: str) -> dict | None:
     """複製到這則（含）為止的訊息，成為新對話（upto=0＝整段）。
 
-    一起帶過去：壓縮摘要（訊息 id 換成新的）、系統提示詞快照（前綴一樣，模型那邊的快取可以接著用）、權限模式。
+    一起帶過去：壓縮摘要（訊息 id 換成新的）、系統提示詞和工具清單（前綴一樣，模型那邊的快取可以接著用）、
+    這個對話的工具開關、已經告訴過模型的設定、權限模式。
     """
     src = get_session(sid)
     if src is None:
@@ -453,23 +478,40 @@ def fork_session(sid: str, upto: int, title: str) -> dict | None:
         if snap:
             _db.execute("INSERT OR REPLACE INTO prompt_snapshots(session_id,fp,gen,text,at) VALUES(?,?,?,?,?)",
                         (new["id"], snap["fp"], snap["gen"], snap["text"], snap["at"]))
+        _db.execute("INSERT OR REPLACE INTO tool_snapshots(session_id,signature,specs) "
+                    "SELECT ?,signature,specs FROM tool_snapshots WHERE session_id=?", (new["id"], sid))
         _db.commit()
-    es: dict = {"forked_from": {"id": sid, "title": src.get("title"), "upto": upto or (max(idmap) if idmap else 0)}}
-    summ = (src.get("engine_state") or {}).get("summary")
+    old = src.get("engine_state") or {}
+    es: dict = {k: old[k] for k in _FORK_KEEP if k in old}
+    es["forked_from"] = {"id": sid, "title": src.get("title"), "upto": upto or (max(idmap) if idmap else 0)}
+    if old.get("told"):
+        from .agent.loop import told_before
+        es["told"] = told_before(sid, upto + 1) if upto else old["told"]
+    upto_new = lambda i: max((n for o, n in idmap.items() if o <= int(i or 0)), default=0)
+    for k in ("utag_from", "think_cut"):
+        if k in old:
+            es[k] = upto_new(old[k])
+    summ = old.get("summary")
     # 程式整理的暫用摘要交給新分支重新產生。
     if summ and summ.get("text") and not summ.get("fallback"):
         through = int(summ.get("through") or 0)
         # 摘要只沿用到切點那一則；切在更早位置時改用分支保留的原文。
         mapped = idmap.get(through)
         if mapped:
-            s2 = {k: v for k, v in summ.items() if k not in ("inflight", "inflight_text")}
+            s2 = {k: v for k, v in summ.items() if k not in ("inflight", "inflight_text", "pending_text")}
             s2["through"] = mapped
             if s2.get("wrap"):
                 s2["wrap"] = [t.replace(sid, new["id"]) for t in s2["wrap"]]     # 查原文的提示指向新分支
             if isinstance(s2.get("kept"), list):
                 s2["kept"] = [idmap[x] for x in s2["kept"] if isinstance(x, int) and x in idmap]
             es["summary"] = s2
-    pr = (src.get("engine_state") or {}).get("prune")
+    if not summ or "summary" in es:   # 收起的舊圖照原對話；改用原文的分支重新看得到
+        if old.get("img_before"):
+            es["img_before"] = upto_new(old["img_before"])
+        part = old.get("img_partial") or {}
+        if part.get("id") in idmap:
+            es["img_partial"] = {**part, "id": idmap[part["id"]]}
+    pr = old.get("prune")
     if pr and pr.get("through"):
         mapped = idmap.get(int(pr["through"]))
         if mapped:

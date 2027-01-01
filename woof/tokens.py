@@ -41,7 +41,7 @@ def estimate_blocks(content) -> int:
     n = 4  # 每則訊息的角色、分隔等固定開銷
     for b in content or []:
         t = b.get("type")
-        if t == "text":
+        if t in ("text", "note"):
             n += estimate_text(b.get("text") or "")
         elif t == "thinking":
             # Claude 回傳的思考文字只是摘要，完整思考加密在 signature 裡，送回去時照完整長度算輸入
@@ -103,6 +103,11 @@ _FAKE_CALL = re.compile(r"\s*(?:</?tool_call>|</?function_calls>|<invoke\b|\[呼
 
 def fake_call(text: str | None) -> bool:
     return bool(_FAKE_CALL.match(text or ""))
+
+
+def summary_version(summary: dict) -> list:
+    """摘要的產生時間與範圍，加上最近一次手動儲存的版本。"""
+    return [summary.get("at"), summary.get("through"), summary.get("revision")]
 
 
 def summary_of(es: dict) -> dict:

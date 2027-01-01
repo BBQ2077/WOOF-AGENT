@@ -314,6 +314,36 @@ class CodexQuota(unittest.TestCase):
         self.assertEqual(cq.fetch_usage(True)["windows"], [])
         self.assertNotIn("at-1", cq.STORE_FILE.read_text(encoding="utf-8"))
 
+    def test_每個聊天帳號各存一份額度授權(self):
+        def use(active, **accs):
+            oo._save_store({"active": active, "accounts": {k: {"client_id": k, "email": v} for k, v in accs.items()}})
+
+        def slot(mail, used):
+            now = int(time.time())
+            return {"account": {"email": mail, "account_id": mail, "refresh_token": "x"}, "last_error": "",
+                    "last": {"at": now, "windows": [{"minutes": 300, "remaining": 100 - used, "reset": now + 900}]}}
+
+        def save(mail, used):
+            s = slot(mail, used)
+            cq._save_store({**cq._login_slot(s["account"]), **s})
+
+        use("a", a="a@x.com", b="b@x.com")
+        save("a@x.com", 100)
+        self.assertTrue(cq.status()["in_use"])
+        save("b@x.com", 10)
+        self.assertEqual(cq.status()["email"], "a@x.com")
+        self.assertGreater(cq.limit_reset("A@x.com"), time.time())
+        self.assertEqual((cq.limit_reset("b@x.com"), cq.limit_reset("none@x.com")), (0, 0))
+        use("b", a="a@x.com", b="b@x.com")            # 換帳號：額度卡跟著換
+        self.assertEqual((cq.status()["email"], cq.fetch_usage()["windows"][0]["remaining"]), ("b@x.com", 90))
+        save("b@x.com", 20)                            # 重新連接同一個：更新原本那份
+        self.assertEqual(list(cq._read_all()["more"]), ["b@x.com"])
+        cq.logout()                                    # 只中斷目前這份
+        st = cq.status()
+        self.assertEqual((st["email"], st["in_use"]), ("a@x.com", False))
+        save("other@x.com", 0)                         # 聊天沒在用的帳號：照舊換掉目前那份
+        self.assertEqual((cq.status()["email"], cq._read_all()["more"]), ("other@x.com", {}))
+
     def test_wham_windows_shapes(self):
         self.assertEqual(cq.wham_windows({"plan_type": "plus"}), [])
         self.assertEqual(cq.wham_windows({"rate_limit": None}), [])

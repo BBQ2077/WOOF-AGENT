@@ -683,6 +683,57 @@ class Provider(Base):
         self.assertEqual(retry["reasoning"], {"effort": "high", "summary": "auto"})
         self.assertEqual(retry, later)
 
+    def test_想很久沒動靜_不砍掉重想_插話也不切斷(self):
+        """伺服器只先回一聲，想完才把內容一次送來：超過兩個等待上限也不重送，中途按 Enter 排隊等它。"""
+        import socket
+        from woof import store
+        from woof.agent import loop
+        from woof.loader import REG
+        started = threading.Event()
+
+        def slow():
+            first, *rest = _done("想好了")
+            yield first
+            started.set()
+            time.sleep(3)
+            yield {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "a", "summary": []}}
+            yield {"type": "response.reasoning_summary_text.delta", "item_id": "a", "summary_index": 0, "delta": "概要"}
+            yield from rest
+        self.fake.responses = [("sse", slow()), ("sse", _done("收到插話"))]
+        m, evs, lines = self.model(), [], []
+        keep = self.mod._keep_line
+
+        def spy(resp):
+            keep(resp)
+            s = resp.response.extensions["network_stream"].get_extra_info("socket")
+            lines.append((bool(s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)), resp.response.request.extensions["timeout"]["read"]))
+        self.mod._keep_line = spy
+        old = REG.config, REG.providers
+        REG.config = {"models": [m], "default_model": m["id"], "first_timeout": 1, "idle_timeout": 1, "api_retries": 1, "retry_extra": 0}
+        REG.providers = {"openai_compat": self.prov}
+        try:
+            sid = store.create_session(m["id"], "high", "quiet")["id"]
+
+            async def emit(ev):
+                evs.append(ev)
+
+            async def go():
+                run = asyncio.create_task(loop.run_turn(sid, [{"type": "text", "text": "想"}], emit))
+                await asyncio.to_thread(started.wait, 10)
+                await asyncio.sleep(0.5)
+                loop.push_steer(sid, [{"type": "text", "text": "插話"}], {"soft": True, "qid": "q"})
+                await run
+            asyncio.run(go())
+        finally:
+            REG.config, REG.providers = old
+        self.assertEqual([e for e in evs if e.get("retry") and e["type"] == "notice"], [])
+        self.assertEqual(len(self.bodies()), 2)   # 想的那次一次，插話之後一次
+        said = [b["text"] for x in store.get_messages(sid) if x["role"] == "assistant" for b in x["content"] if b["type"] == "text"]
+        self.assertEqual(said, ["想好了", "收到插話"])
+        self.assertIn(loop.THINK_WAIT, [e.get("think") for e in evs if e["type"] == "step_data"])
+        self.assertEqual(lines[0][0], True)
+        self.assertGreater(lines[0][1], loop.THINK_WAIT)
+
     def test_401_refreshes_once(self):
         self.fake.access = "rotated-elsewhere"   # 伺服器端 token 已失效
         # 刷新會發新的 at-2；之後的請求就過
@@ -703,6 +754,156 @@ class Provider(Base):
             self.run_stream([{"role": "user", "content": [{"type": "text", "text": "hi"}]}])
         self.assertIn("chatgpt.com/settings/usage", str(cm.exception))
         self.assertFalse(is_transient_error(cm.exception))
+
+    def two_accounts(self):
+        """第一個帳號用到一半時，登入第二個當備用。"""
+        self.fake.sub, self.fake.email = "user-2", "b@example.com"
+        self.login(issued="oaiapp_second")
+        self.assertEqual(oo.active_client_id(), ISSUED)   # 新登入的先當備用，不切過去
+
+    def scripted(self, plan):
+        """plan：{帳號代號: 要丟的錯誤 或 None（正常回覆）}；回傳實際用過的帳號順序。"""
+        sent = []
+
+        async def once(token, model, *a, **k):
+            cid = model["chatgpt_account"]
+            sent.append(cid)
+            yield {"type": "alive"}
+            step = plan.get(cid)
+            if isinstance(step, tuple):   # 先寫出一點才出錯
+                yield {"type": "text_delta", "text": "寫到一半"}
+                step = step[0]
+            if step:
+                raise step
+            yield {"type": "text_delta", "text": "ok"}
+        self.prov._once_responses = once
+        return sent
+
+    HI = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+
+    def limit(self):
+        return self.mod._chatgpt_error(self.mod._CHATGPT_LIMIT, "limit")
+
+    def quota(self, **resets):
+        """假的額度卡：email 開頭 → 重置時間（0＝還有額度）。"""
+        from unittest.mock import patch
+        from woof import codex_quota
+        def windows(email, force=False):
+            reset = resets.get(email.split("@")[0], 0)
+            return [{"minutes": 300, "reset": reset}] if reset else []
+        p = patch.object(codex_quota, "exhausted_windows", side_effect=windows)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_用完的時窗依同一帳號的額度資料顯示(self):
+        from unittest.mock import patch
+        from woof import codex_quota as cq
+        now = int(time.time())
+        self.scripted({ISSUED: self.limit()})
+        # 每週也可能只剩幾分鐘重置，不能依離重置還有多久猜。
+        for minutes in ([300], [10080], [300, 10080], []):
+            rows = [{"minutes": n, "remaining": 0, "reset": now + n} for n in minutes]
+            rows += [{"minutes": 300, "remaining": 20, "reset": now + 500},
+                     {"minutes": 10080, "remaining": 0, "reset": now - 1}]
+            info = {"email": "me@example.com", "windows": rows}
+            with (patch.object(cq, "_load_store", return_value={"account": info}),
+                  patch.object(cq, "fetch_usage", return_value=info) as fetch,
+                  self.assertRaises(self.mod.ChatGPTPlanError) as cm):
+                self.run_stream(self.HI, chatgpt_account=ISSUED)
+            fetch.assert_called_once_with(True, "me@example.com")
+            self.assertEqual("5 小時" in str(cm.exception), 300 in minutes)
+            self.assertEqual("每週" in str(cm.exception), 10080 in minutes)
+            for n in minutes:
+                self.assertIn(time.strftime("%m/%d %H:%M", time.localtime(now+n)), str(cm.exception))
+            if minutes:
+                self.assertEqual(oo.accounts()[ISSUED]["limited_until"], now+max(minutes))
+            with (patch.object(cq, "_load_store", return_value={"account": info}),
+                  patch.object(cq, "fetch_usage", return_value={**info, "stale": True})):
+                self.assertEqual(cq.exhausted_windows("me@example.com"), [])
+
+    def test_用完才換帳號_換過去就留著(self):
+        self.two_accounts()
+        self.quota()
+        sent = self.scripted({})
+        self.run_stream(self.HI)
+        self.assertEqual(sent, [ISSUED])            # 還有額度：不換
+        sent = self.scripted({ISSUED: self.limit()})
+        evs = self.run_stream(self.HI)
+        self.assertEqual(sent, [ISSUED, "oaiapp_second"])
+        self.assertIn("額度用完", next(e["text"] for e in evs if e["type"] == "notice"))
+        self.assertEqual(oo.active_client_id(), "oaiapp_second")
+        sent = self.scripted({})
+        self.run_stream(self.HI)
+        self.assertEqual(sent, ["oaiapp_second"])   # 換過去就留著，不跳回去
+
+    def test_用完時記下額度卡的重置時間(self):
+        self.two_accounts()
+        reset = int(time.time()) + 5000
+        self.quota(me=reset)
+        self.scripted({ISSUED: self.limit()})
+        self.run_stream(self.HI)
+        self.assertEqual(oo.accounts()[ISSUED]["limited_until"], reset)
+        # 第二個也用完：第一個還沒重置，不去試它，直接報用完
+        sent = self.scripted({"oaiapp_second": self.limit()})
+        with self.assertRaises(self.mod.ChatGPTPlanError):
+            self.run_stream(self.HI)
+        self.assertEqual(sent, ["oaiapp_second"])
+        oo.set_active(ISSUED)                        # 手動切過去就清掉記號
+        self.assertNotIn("limited_until", oo.accounts()[ISSUED])
+
+    def test_沒連額度授權就隔半小時再試(self):
+        self.two_accounts()
+        self.quota()
+        self.scripted({ISSUED: self.limit()})
+        self.run_stream(self.HI)
+        left = oo.accounts()[ISSUED]["limited_until"] - time.time()
+        self.assertTrue(oo.LIMIT_RETRY_S - 60 < left <= oo.LIMIT_RETRY_S)
+
+    def test_備用帳號也用完或失效就跳過(self):
+        self.two_accounts()
+        reset = int(time.time()) + 5000
+        self.quota(me=reset, b=reset)
+        sent = self.scripted({ISSUED: self.limit()})
+        with self.assertRaises(self.mod.ChatGPTPlanError) as cm:
+            self.run_stream(self.HI)
+        self.assertEqual((sent, oo.active_client_id()), ([ISSUED], ISSUED))
+        self.assertIn(time.strftime("%m/%d %H:%M", time.localtime(reset)), str(cm.exception))
+        self.quota()
+        oo.mark_dead("oaiapp_second")
+        with self.assertRaises(self.mod.ChatGPTPlanError):
+            self.run_stream(self.HI)
+        self.assertEqual(oo.active_client_id(), ISSUED)
+
+    def test_登入失效也換_指定帳號不換(self):
+        self.two_accounts()
+        self.quota()
+        oo.mark_dead(ISSUED)
+        sent = self.scripted({})
+        with self.assertRaises(self.mod.ChatGPTPlanError):
+            self.run_stream(self.HI, chatgpt_account=ISSUED)
+        self.assertEqual(sent, [])
+        self.run_stream(self.HI)
+        self.assertEqual((sent, oo.active_client_id()), (["oaiapp_second"], "oaiapp_second"))
+
+    def test_換過去以後出別的錯_不會再當成額度用完(self):
+        self.two_accounts()
+        self.quota()
+        sent = self.scripted({ISSUED: self.limit(), "oaiapp_second": self.mod._chatgpt_error("subscription_sharing_usage_unavailable", "x")})
+        with self.assertRaises(self.mod.ChatGPTPlanError) as cm:
+            self.run_stream(self.HI)
+        self.assertEqual(cm.exception.code, "subscription_sharing_usage_unavailable")
+        self.assertEqual(sent, [ISSUED, "oaiapp_second"])
+        self.assertFalse(oo.accounts()["oaiapp_second"].get("limited_until"))
+
+    def test_寫到一半才用完_交給上層重送(self):
+        from woof.agent.loop import is_transient_error
+        self.two_accounts()
+        self.quota()
+        self.scripted({ISSUED: (self.limit(),)})
+        with self.assertRaises(self.mod.ChatGPTPlanError) as cm:
+            self.run_stream(self.HI)
+        self.assertTrue(is_transient_error(cm.exception))
+        self.assertEqual(oo.active_client_id(), "oaiapp_second")
 
     def test_usage_unavailable_retryable(self):
         from woof.agent.loop import is_transient_error

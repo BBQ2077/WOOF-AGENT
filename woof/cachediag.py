@@ -4,8 +4,8 @@
 每次送出前，供應商插件把實際要送的內容交給 record()：算每一段的指紋，跟同一個對話上一次送的比，
 找出第一個不一樣的地方。收到用量後 finish() 把結果寫進 data/logs/cache_diag.jsonl：
   - 前綴有變：寫出變在哪（換模型、工具清單、系統提示詞、第幾則訊息），以及這段期間對話有沒有壓縮、收起舊圖、清舊工具輸出
-  - 前綴沒變但回報低命中：只記「WOOF 前綴未變、原因無法判定」，不直接歸因服務商
-  - 同時被動附上 response ID、usage、官方 prompt_cache_diagnostics 與 input_transformations（有就記）
+  - 前綴沒變但回報低命中：隔太久才送的寫出間隔，其餘只記原因無法判定，不直接歸因服務商
+  - 附上 response ID、usage、官方 prompt_cache_diagnostics 與 input_transformations（有就記）
 只存指紋、長度、計數與原因，不存對話內容。
 """
 from __future__ import annotations
@@ -23,10 +23,11 @@ KIND: contextvars.ContextVar[str] = contextvars.ContextVar("woof_cache_kind", de
 
 LOG = DATA / "logs" / "cache_diag.jsonl"
 _LAST: dict[str, dict] = {}      # 對話 → 上一次主回合請求的指紋
-_PENDING: dict[tuple, dict] = {}   # （對話, 種類）→ 這次請求的比對結果，等用量回來一起寫；背景壓縮和主對話會同時在送，分開記
+_PENDING: dict[tuple, tuple[dict, dict]] = {}   # （對話, 種類）→ 這次請求的比對結果，等用量回來一起寫；背景壓縮和主對話會同時在送，分開記
+IDLE_S = 300                     # 隔這麼久才送下一步，服務商的快取就可能過期（Claude 是 5 分鐘）
 MISS_MIN_TOK = 8000              # 太短的請求不記（服務商有最低快取長度）
 _OBS_KEYS = ("response_id", "response_model", "service_tier", "prompt_cache_diagnostics",
-             "input_transformations", "cache_write_reported")
+             "input_transformations", "cache_write_reported", "response_completed", "comparison_requested")
 
 
 def _bare(x):
@@ -137,32 +138,47 @@ def _plain(v, depth: int = 0):
 def observe(**fields) -> None:
     """供應商收到最終回應時附上原始診斷欄位；不改變快取判定。"""
     sid = SESSION.get()
-    res = _PENDING.get((sid, KIND.get())) if sid else None
-    if res is None:
+    pending = _PENDING.get((sid, KIND.get())) if sid else None
+    if not pending:
         return
+    res, _ = pending
     for k in _OBS_KEYS:
         v = fields.get(k)
         if v is not None and v != "" and v != {} and v != []:
             res[k] = _plain(v)
 
 
-def record(model_id: str, system, tools, messages: list, params: dict | None = None) -> dict | None:
+def comparison_id(model_id: str, scope) -> str | None:
+    """只跟同一對話、同一授權的上個主請求比。壓縮後另起一段。"""
+    sid = SESSION.get()
+    prev = _LAST.get(sid) if sid and KIND.get() == "turn" else None
+    if (prev and prev.get("completed_id") and prev["scope"] == scope and prev["model"] == model_id
+            and prev["state"] == _state(sid)):
+        return prev["completed_id"]
+    return None
+
+
+def record(model_id: str, system, tools, messages: list, params: dict | None = None, *, scope=None) -> dict | None:
     """送出前呼叫。回傳比對結果（也留著等 finish 寫紀錄）；不在對話裡的請求（標題、看圖等）不比。"""
     sid = SESSION.get()
     if not sid:
         return None
     try:
         kind = KIND.get()
+        pending = _PENDING.pop((sid, kind), None)
         messages = [_bare(m) for m in messages]
-        fp = {"model": model_id, "params": _h(params or {}), "tools": _h(tools or []), "tool_names": _tool_names(tools),
+        fp = {"model": model_id, "scope": scope, "params": _h(params or {}), "tools": _h(tools or []), "tool_names": _tool_names(tools),
               "system": _h(system), "msgs": [_h(m) for m in messages], "shapes": [_shape(m) for m in messages],
               "state": _state(sid), "at": time.time()}
-        prev = _LAST.get(sid)
+        # 重送時以收到用量的上一步為準。首次失敗的指紋只供排查差異。
+        prev = _LAST.get(sid) or (pending[1] if pending else None)
         res: dict = {"sid": sid, "kind": kind, "model": model_id, "n": len(messages)}
         if prev is None:
             res["where"] = "first"
         elif prev["model"] != fp["model"]:
             res["where"], res["detail"] = "model", f"{prev['model']}→{fp['model']}"
+        elif prev["scope"] != scope:
+            res["where"], res["detail"] = "params", "連線或授權已切換"
         elif prev["tools"] != fp["tools"]:
             a, b = prev["tool_names"], fp["tool_names"]
             add, rm = [x for x in b if x not in a], [x for x in a if x not in b]
@@ -198,42 +214,79 @@ def record(model_id: str, system, tools, messages: list, params: dict | None = N
             res["because"] = why
         if prev:
             res["gap_s"] = round(fp["at"] - prev["at"], 1)
-        if kind == "turn":
-            _LAST[sid] = fp
-        _PENDING[(sid, kind)] = res
+        if kind == "turn" and prev and res["where"] == "ok" and not why:
+            fp["baseline"] = prev.get("input")
+        _PENDING[(sid, kind)] = res, fp
         return res
     except Exception:
         return None
 
 
-def finish(sid: str, input_tokens, cache_read, cache_write=None) -> None:
-    """收到用量後呼叫：前綴有變、低命中，或帶有官方診斷欄位時寫一筆紀錄。"""
-    res = _PENDING.pop((sid, KIND.get()), None)
-    if not res:
-        return
+def finish(sid: str, input_tokens, cache_read, cache_write=None) -> dict | None:
+    """總命中用本次輸入當分母；上次輸入原樣保留時才估算其中重用了多少。"""
+    kind = KIND.get()
+    pending = _PENDING.pop((sid, kind), None)
+    if not pending:
+        return None
+    res, fp = pending
+    stats = {}
     try:
-        inp, hit = int(input_tokens or 0), int(cache_read or 0)
+        inp = int(input_tokens or 0)
+        hit = int(cache_read) if cache_read is not None else None
+        valid = hit is not None and 0 <= hit <= inp and inp > 0
+        old = fp.pop("baseline", None)
+        if kind == "turn":
+            if valid:
+                fp["input"] = inp
+            if res.get("response_completed") and res.get("response_id"):
+                fp["completed_id"] = res["response_id"]
+            _LAST[sid] = fp
+        if valid and old and inp >= old:
+            stats.update(previous=old, added=inp - old, reused=min(old, hit), missed=max(0, old - hit))
+        if res.get("comparison_requested"):
+            diag = res.get("prompt_cache_diagnostics") or {}
+            if isinstance(diag, dict) and diag.get("type") in ("cache_hit", "cache_miss", "unavailable", "comparison_response_not_found"):
+                stats["official"] = diag["type"]
+                n = diag.get("cache_missed_tokens")
+                if diag["type"] == "cache_miss" and type(n) is int and n >= 0:
+                    stats["official_missed"] = n
+                reason = diag.get("reason")
+                if isinstance(reason, str) and reason in ("model_changed", "prompt_cache_key_changed", "tools_changed",
+                        "text_format_changed", "reasoning_effort_changed", "verbosity_changed", "context_compacted",
+                        "input_changed", "service_tier_changed"):
+                    stats["official_reason"] = reason
+        if stats:
+            res["reuse"] = stats
         res["in"], res["cache"] = inp, hit
         if cache_write is not None:
             res["cache_write"] = int(cache_write or 0)
-        changed = res["where"] in ("model", "tools", "system", "params", "messages")
-        missed = res["where"] in ("ok", "tail") and inp >= MISS_MIN_TOK and hit < inp * 0.5
-        if missed:
-            res["where"] = "low_hit"
-            res["hit_pct"] = round(hit * 100.0 / inp, 1)
-            res["detail"] = "WOOF 送出的前綴沒變，但回報命中低；原因無法只憑 WOOF 判定（可能是斷點、到期、分流或回報）"
-        traced = any(k in res for k in _OBS_KEYS)
-        if not (changed or missed or traced):
-            return
-        res["result"] = "changed" if changed else "low_hit" if missed else ("hit" if hit else "reported")
-        res["ts"] = round(time.time(), 1)
-        LOG.parent.mkdir(parents=True, exist_ok=True)
-        if LOG.exists() and LOG.stat().st_size > 2_000_000:   # 只留最近的
-            LOG.write_text("\n".join(LOG.read_text(encoding="utf-8").splitlines()[-2000:]) + "\n", encoding="utf-8")
-        with LOG.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(res, ensure_ascii=False) + "\n")
+        _log(res, inp, hit, stats.get("previous"))
     except Exception:
         pass
+    return stats or None
+
+
+def _log(res, inp, hit, old):
+    changed = res["where"] in ("model", "tools", "system", "params", "messages")
+    base = old or inp
+    missed = (res["where"] in ("ok", "tail") and base >= MISS_MIN_TOK and hit is not None
+              and 0 <= hit < base * 0.5)
+    if missed:
+        res["where"] = "low_hit"
+        res["hit_pct"] = round(hit * 100.0 / inp, 1)
+        gap = res.get("gap_s") or 0
+        res["detail"] = (f"距離上一步 {gap / 60:.0f} 分鐘，快取可能已經過期" if gap > IDLE_S
+                         else "回報命中低，單靠用量無法判斷原因")
+    traced = any(k in res for k in _OBS_KEYS)
+    if not (changed or missed or traced):
+        return
+    res["result"] = "changed" if changed else "low_hit" if missed else ("hit" if hit else "reported")
+    res["ts"] = round(time.time(), 1)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    if LOG.exists() and LOG.stat().st_size > 2_000_000:
+        LOG.write_text("\n".join(LOG.read_text(encoding="utf-8").splitlines()[-2000:]) + "\n", encoding="utf-8")
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(res, ensure_ascii=False) + "\n")
 
 
 def forget(sid: str) -> None:

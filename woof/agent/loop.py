@@ -203,7 +203,13 @@ async def build_parts(ctx: TurnContext) -> list[dict]:
     ov = prompt_override(ctx.session)
     parts = [{"key": "base", "source": "基礎提示詞", "text": ov if ov is not None else base_prompt(),
               "overridden": ov is not None}]
-    parts.append({"key": "env", "source": "系統", "text": f"{model_identity(ctx.model_cfg)}\n對話開始日期：{now}；現在的日期與時間請用 current_time 工具查詢。\n工作目錄：{ctx.cwd}（相對路徑以這裡為準）"
+    identity = model_identity(ctx.model_cfg)
+    # 舊通知留在壓縮保留區，不把當時的模型誤認成現在的。
+    current = store.get_session(ctx.session_id) or ctx.session
+    seq = ((current.get("engine_state") or {}).get("told") or {}).get("seq")
+    if seq:
+        identity += f"\n設定變更 #{seq}（含）之前的模型通知已併入這個開頭。"
+    parts.append({"key": "env", "source": "系統", "text": f"{identity}\n對話開始日期：{now}；現在的日期與時間請用 current_time 工具查詢。\n工作目錄：{ctx.cwd}（相對路徑以這裡為準）"
                   + (("\n" + _bt) if (_bt := _prompt_get("batch_tools")) else "")
                   + (("\n" + _tr) if (_tr := _prompt_get("trust")) else "")})
     # 提示詞檔（人物檔、設定檔、使用者檔、記憶檔）是核心的，不掛在任何插件上：
@@ -302,7 +308,8 @@ def _has_call(specs: list[dict]) -> bool:
 
 
 def _tool_signature(model, es):
-    return json.dumps([model, es.get("compress_count", 0), es.get("tools_revision", 0),
+    # 第一格原本存模型代號，現在固定留空。同一個對話換模型不換工具。
+    return json.dumps([None, es.get("compress_count", 0), es.get("tools_revision", 0),
                        sorted(es.get("tools_off") or []), sorted(es.get("tools_on") or [])], ensure_ascii=False)
 
 
@@ -320,6 +327,9 @@ def _snapshot(sid):
     if pair is None:
         pair = store.tool_snapshot(sid)
         if pair:
+            # 舊版沿用原本的工具內容，只在比對時忽略當初的模型。
+            key = json.loads(pair[0])
+            pair = (json.dumps([None, *key[1:]], ensure_ascii=False), pair[1])
             _remember_tools(sid, pair)
     return pair
 
@@ -419,15 +429,23 @@ def prompt_override(session: dict) -> str | None:
     return t if isinstance(t, str) and t.strip() else None
 
 
-def prompt_fp(ctx: "TurnContext") -> str:
-    """這個對話「明確設定」的指紋：提示詞覆寫、計畫模式／子代理附加段、停用的插件、工作目錄、連線類型。
-    這些改了就重新組系統提示詞；記憶、Skills、專案指示檔、MCP 清單的變動等到壓縮或新對話才套用。"""
+def prompt_fp(ctx: "TurnContext", legacy=None) -> str:
+    """同一份開頭沿用到壓縮、主動重算或更改對話的固定設定。"""
     es = ctx.session.get("engine_state") or {}
-    # 權限不放進指紋：中途改了改用「設定變更」附在下一則訊息最後（settings_note），系統提示詞不重組，快取不斷
-    # 模型 id 也放進來：系統提示詞寫了「你是哪個模型」；換模型本來就沒有快取可沿用（快取是各模型分開的），重組不多花
     key = [prompt_override(ctx.session) or "", ctx.extra_system or "",
-           sorted(es.get("plugins_off") or []), ctx.cwd, ctx.model_cfg.get("provider") or "", ctx.model_cfg.get("id") or ""]
+           sorted(es.get("plugins_off") or []), ctx.cwd]
+    if legacy is not None:
+        key.extend([legacy.get("provider") or "", legacy.get("id") or ""])
     return hashlib.sha1(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+def prompt_matches(ctx, snap) -> bool:
+    if not snap:
+        return False
+    if snap["fp"] == prompt_fp(ctx):
+        return True
+    # 升級時可能已切到別的模型。用原來的設定核對舊指紋，不重組舊提示詞。
+    return any(snap["fp"] == prompt_fp(ctx, m) for m in [ctx.model_cfg, *REG.config.get("models", [])])
 
 
 def prompt_gen(session_id: str) -> int:
@@ -440,7 +458,9 @@ async def system_for(ctx: "TurnContext") -> str:
     模型那邊的前綴快取（Anthropic、DeepSeek、OpenAI 等）才不會每回合失效。"""
     fp, gen = prompt_fp(ctx), prompt_gen(ctx.session_id)
     snap = store.get_prompt_snapshot(ctx.session_id)
-    if snap and snap["fp"] == fp and int(snap["gen"] or 0) == gen and snap["text"]:
+    if snap and int(snap["gen"] or 0) == gen and snap["text"] and prompt_matches(ctx, snap):
+        if snap["fp"] != fp:
+            store.set_prompt_snapshot(ctx.session_id, fp, gen, snap["text"])
         return snap["text"]
     text = await build_system(ctx)
     store.set_prompt_snapshot(ctx.session_id, fp, gen, text)
@@ -454,7 +474,20 @@ async def system_for(ctx: "TurnContext") -> str:
     return text
 
 
-def settings_note(session: dict) -> tuple[str, dict]:
+def _model_change(model: dict, told: dict) -> str:
+    mid, prev = model.get("id"), told.get("model")
+    if not mid or not prev or prev == mid:
+        return ""
+    old = REG.model_cfg(prev) or {}
+    told["model"] = mid
+    text = _P("model_switch", label=model.get("label") or mid, wire=model.get("model") or mid,
+              prev=old.get("label") or prev)
+    if vendor := model.get("vendor_label") or model.get("vendor"):
+        text += f" 模型商：{vendor}。"
+    return text
+
+
+def settings_note(session: dict, model: dict | None = None) -> tuple[str, dict]:
     """這個對話的權限、模型、介面語言跟上次告訴模型的不一樣 → 回傳要附在使用者訊息最後的說明，和新的 told。"""
     from woof import perms
 
@@ -470,11 +503,14 @@ def settings_note(session: dict) -> tuple[str, dict]:
             lines.append(_P("perm_freed", cats="、".join(freed)))
         told["perm"] = perm
     mid = session.get("model") or ""
-    if told.get("model") and mid and mid != told["model"]:
-        new, old = REG.model_cfg(mid) or {}, REG.model_cfg(told["model"]) or {}
-        lines.append(_P("model_switch", label=new.get("label") or mid, wire=new.get("model") or mid,
-                        prev=old.get("label") or told["model"]))
-        told["model"] = mid
+    if told.get("model"):
+        snap = store.get_prompt_snapshot(session["id"])
+        # 正式壓縮後第一步會把當前模型寫進開頭，不在同一句重複通知。
+        if snap and int(snap["gen"] or 0) == int(es.get("compress_count") or 0):
+            current = model or REG.model_cfg(mid) or {"id": mid}
+            change = _model_change(current, told)
+            if change:
+                lines.append(change)
     from woof.lang import reply_name, ui_lang
     lang = ui_lang()
     prev_lang = told.get("lang") or ("zh" if "style" in told else None)  # 舊對話沒記過：當時系統提示詞是中文
@@ -525,12 +561,46 @@ def settings_note(session: dict) -> tuple[str, dict]:
         told["tools_add"] = add
     if not lines:
         return catalog, told
+    note = _settings_text(lines, told)
+    return "\n\n".join(x for x in (note, catalog) if x), told
+
+
+# 壓縮重建開頭後就寫在開頭裡的項目；其餘（權限、MCP 目錄）只存在通知裡
+_TOLD_IN_HEAD = {"model", "lang", "gen", "dis", "tools_add", "seq", "at"}
+
+
+def told_undo(es: dict, told: dict) -> dict:
+    """附通知時把改之前的值一起存進訊息：那則之後被刪掉，才知道要退回哪裡。"""
+    old = es.get("told") or {}
+    return {"compress": int(es.get("compress_count") or 0),
+            "old": {k: old.get(k) for k in {*old, *told} if old.get(k) != told.get(k)}}
+
+
+def told_before(session_id: str, mid: int) -> dict:
+    """刪掉 mid（含）之後的訊息後，模型還知道哪些設定。要在刪除前呼叫。"""
+    es = (store.get_session(session_id) or {}).get("engine_state") or {}
+    told = dict(es.get("told") or {})
+    for meta in store.metas_from(session_id, mid):   # 新的在前，一則一則退回去
+        undo = meta.get("told_undo")
+        if not undo:
+            continue
+        rebuilt = undo.get("compress") != int(es.get("compress_count") or 0)
+        for k, v in (undo.get("old") or {}).items():
+            if rebuilt and k in _TOLD_IN_HEAD:
+                continue
+            if v is None:
+                told.pop(k, None)
+            else:
+                told[k] = v
+    return told
+
+
+def _settings_text(lines: list[str], told: dict) -> str:
     # 編號＋時間：之後再改，模型看得出哪一則比較新，不會被舊的那則綁住
     told["seq"] = int(told.get("seq") or 0) + 1
     told["at"] = time.time()
     when = datetime.now(TPE).strftime("%m/%d %H:%M")
-    note = _P("settings_note", n=told["seq"], when=when, lines="\n".join("- " + x for x in lines))
-    return "\n\n".join(x for x in (note, catalog) if x), told
+    return _P("settings_note", n=told["seq"], when=when, lines="\n".join("- " + x for x in lines))
 
 
 # ---------------------------------------------------------------- 模型與工具挑選
@@ -713,16 +783,14 @@ async def _complete(model_cfg: dict, system: str, messages: list[dict], tools, e
     final = None
     from woof.tokens import estimate_messages, estimate_text
     first_s, idle_s = wait_limits(estimate_messages(messages) + estimate_text(system), retry)
-    got = False
+    stall = Wait(first_s, idle_s)
     # 呼叫端可以在 model_cfg 放 effort（例如寵物、五子棋照自己的設定）；沒放就不送，用模型預設
     try:
         async with asyncio.timeout(first_s or None) as tmo:   # 卡住偵測同主回合（設定 → 一般的等待時間）
             async for ev in provider.stream(model=model_cfg, system=system, messages=messages, tools=tools or [],
                                             effort=effort):
-                if ev.get("type") in ("text_delta", "thinking_delta", "message"):
-                    got = True
-                lim = idle_s if got else first_s
-                tmo.reschedule(asyncio.get_running_loop().time() + lim + (60 if ev.get("type") == "notice" else 0) if lim else None)
+                lim = stall.seen(ev)
+                tmo.reschedule(asyncio.get_running_loop().time() + lim if lim else None)
                 if ev.get("type") == "message":
                     final = ev
                 elif ev.get("type") == "usage":
@@ -734,11 +802,16 @@ async def _complete(model_cfg: dict, system: str, messages: list[dict], tools, e
                     if session_id:
                         cachediag.finish(session_id, ev.get("input_tokens"), ev.get("cache_read"), ev.get("cache_write"))
                         AUX_USAGE[session_id] = {"input_tokens": ev.get("input_tokens"), "cache_read": ev.get("cache_read")}
-    except TimeoutError:
+    except TimeoutError as err:
         if not tmo.expired():
+            stall.lost(err)
             raise
-        raise StallTimeout(f"{model_cfg.get('label', model_cfg['id'])} "
-                           + (f"回應中途 {idle_s} 秒沒有動靜" if got else f"開始回應前 {first_s} 秒沒有動靜")) from None
+        e = StallTimeout(f"{model_cfg.get('label', model_cfg['id'])} {stall.why()}")
+        stall.lost(e)
+        raise e from None
+    except Exception as e:
+        stall.lost(e)
+        raise
     if final is None:
         raise RuntimeError("模型沒有回傳完整訊息")
     blocked = refusal.of_meta(final.get("meta"))
@@ -1161,7 +1234,7 @@ def restore_steer() -> list[str]:
 def push_steer(session_id: str, blocks: list[dict], meta: dict | None = None) -> None:
     """執行中排隊的訊息：使用者插話，或內部通知（例如背景指令結束，meta 帶 internal）。
     soft 的記下送出時模型寫到第幾個工具（at）：寫到那個為止的照跑，見 _soft_keep。
-    meta 帶 soft＝模型還沒開始，或思考有完整傳回來，就馬上送（想到一半的一起交還）；思考看不到全文、已經在寫、工具在跑就等手上的做完；沒帶＝馬上收掉這一步。
+    meta 帶 soft＝模型還沒開始就馬上送；正在想、寫回覆或跑工具時等手上的做完。沒帶＝立刻插。
     這一步結束後才寫進資料庫，順序才對；排隊期間同步存在磁碟。"""
     if (meta or {}).get("soft"):
         meta = {**meta, "at": (_CUT.get(session_id) or {}).get("n", 0)}
@@ -1282,8 +1355,8 @@ class steer_bell:
                     _WAKE.pop(self.sid, None)
 
 
-# 正在等模型回應的步驟：session_id →｛task, cut, busy, hidden, n｝，n＝寫到第幾個工具，busy＝開始寫回覆或工具內容了，hidden＝在想、但思考不會完整傳回來（只給摘要或整段想完才給），打斷就白想了：這兩種不急的插話都不收。使用者插話時馬上收掉這一步（還在讀上下文、還沒出字也一樣），
-# 不等它寫完；HTTP 連線跟著關掉，伺服器那邊也停下。內部通知不收，照樣等這一步寫完
+# 一步內只要開始思考、寫回覆或工具，就保持忙碌到串流結束。n 是正在寫的工具序號。
+# 一般插話等手上的做完；立刻插才會中斷已開始的工作。
 _CUT: dict[str, dict] = {}
 
 
@@ -1293,7 +1366,7 @@ def _cut_now(session_id: str, soft: bool = False) -> None:
         return
 
     def go() -> None:
-        if _CUT.get(session_id) is it and not it["cut"] and not (soft and (it["busy"] or it["hidden"])):
+        if _CUT.get(session_id) is it and not it["cut"] and not (soft and it["busy"]):
             it["cut"] = True
             it["task"].cancel()
 
@@ -1405,6 +1478,10 @@ def _user_tag_from(session_id: str, rows: list[dict]) -> int:
     return int(es["utag_from"])
 
 
+def _with_note(message: dict, text: str) -> dict:
+    return {**message, "content": [*message["content"], {"type": "note", "text": text}]}
+
+
 def history(session_id: str) -> list[dict]:
     from woof.agent import internal
 
@@ -1432,6 +1509,8 @@ def history(session_id: str) -> list[dict]:
                 content = _tagged("steer_tag" if meta.get("steer") else "user_tag", content)
             if meta.get("note"):
                 content = [*content, {"type": "text", "text": meta["note"]}]  # 設定變更附在最後（標記外面，不算使用者說的）
+        if m["role"] == "assistant" and meta.get("handoff") and out:
+            out[-1] = _with_note(out[-1], meta["handoff"])
         out.append({"id": m["id"], "role": m["role"], "content": content, "meta": meta, "created": m.get("created")})
         # 工具呼叫沒有對應結果（工具執行中程式被關掉）：補上「沒有結果」，否則 API 會拒絕整段對話
         if m["role"] == "assistant":
@@ -1546,6 +1625,51 @@ def sdk_retries(model: dict, default: int = 2) -> int:
         return default
 
 
+THINK_WAIT = 900   # 模型已經在想、但服務商扣著內容不送時，最多等幾秒。真的斷線由連線層的保持連線發現，不靠這個
+THINK_LOST = 60    # 想了超過這麼多秒才失敗，就算白想一次：重送要從頭想、再花一次額度，見 give_up
+
+
+class Wait:
+    """卡住偵測：每收到一筆資料呼叫 seen()，回傳接下來最多等幾秒（0＝不限）。
+    還沒回應用 first，開始回應後用 idle；模型在想但看不到內容（hidden）時可能很久沒動靜，至少等 THINK_WAIT，不砍掉重想。"""
+
+    def __init__(self, first: int, idle: int) -> None:
+        self.first, self.idle = first, idle
+        self.got = False     # 收到過模型的資料了沒（服務商自己的提示不算）
+        self.quiet = False   # 正在想，內容還沒送來
+        self._w = None
+        self.t0 = time.monotonic()
+
+    def lost(self, e: Exception) -> bool:
+        """失敗時是不是已經想了一陣子（在 e 上記 lost，呼叫端照它決定要不要重送）。"""
+        e.lost = self.quiet and time.monotonic() - self.t0 > THINK_LOST
+        return e.lost
+
+    def seen(self, ev: dict) -> int:
+        t, w = ev.get("type"), ev.get("writing")
+        if t in ("text_delta", "thinking_delta", "message"):
+            self.got = True
+        if "hidden" in ev:
+            self.quiet = ev["hidden"]
+        elif t == "text_delta" or (w and w != self._w):
+            self.quiet = False
+        self._w = w or self._w
+        lim = self.limit()
+        return lim + 60 if lim and t == "notice" else lim   # 服務商在限流等待、換 key 時多給 60 秒
+
+    def limit(self) -> int:
+        lim = self.idle if self.got else self.first
+        return max(lim, THINK_WAIT) if lim and self.quiet else lim
+
+    def why(self) -> str:
+        return f"{'回應中途' if self.got or self.quiet else '開始回應前'} {self.limit()} 秒沒有動靜"
+
+
+def give_up(e: Exception, losts: int) -> bool:
+    """白想的不照一般次數重試，免得一直從頭想、額度一直花：等到上限的不重送，斷線的只重送一次。losts＝連這次白想了幾次。"""
+    return bool(getattr(e, "lost", False)) and (isinstance(e, StallTimeout) or losts > 1)
+
+
 def wait_limits(est_tokens: int, retry: int = 0) -> tuple[int, int]:
     """這一步等模型的上限（設定 → 一般；config.toml 的 first_timeout、idle_timeout、retry_extra），0＝不限。
     開始回應前：first_timeout 秒，再加上下文每 1000 token 多等 1 秒（上下文長，模型讀完要比較久）；
@@ -1650,7 +1774,7 @@ def _speed(t_req: float, t_first: float | None, out_tok, text_buf: dict, in_tok=
     d = {"gen_s": round(max(end - t_first, 0.0), 2), "ttft_s": round(t_first - t_req, 2)}
     if in_tok:
         d["in_tok"] = int(in_tok)
-        if cache_tok:
+        if cache_tok is not None:
             d["cache_tok"] = int(cache_tok)
     if out_tok:
         d["out_tok"] = int(out_tok)
@@ -1676,6 +1800,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
     nudged = False  # 工具結果後模型給空內容，只請它文字總結一次
     overflow_retry = 0
     big_retry = 0        # 413（請求太大）：壓縮後再送
+    losts = 0            # 這一步白想了幾次（想很久才失敗），見 give_up
     api_retry = 0        # 連線／伺服器暫時性錯誤：等一下重送同一步（每一步成功就歸零）
     retry_log: list[dict] = []   # 這一步重試過的原因，存進訊息 meta，訊息下方顯示「重試 N 次」
     ctx.fell_back = getattr(ctx, "fell_back", False)
@@ -1721,10 +1846,19 @@ async def run_model_loop(ctx: TurnContext) -> None:
             # 設成一律用看圖模型：貼的圖、工具附的圖都先轉成文字，主模型只收文字（同一張圖的描述有快取，每一步不重看）
             messages = await describe_images(messages)
         specs = await tool_specs_for(ctx)
+        # 備用模型接手或重開接續：設定變更仍附在最後，跟接手的回覆一起存。
+        # 每一步都比對：第一步可能重試或被插話收掉，還沒存進歷史就要再附一次。
+        handoff = ""
+        if messages and messages[-1]["role"] in ("user", "tool"):
+            state = (store.get_session(ctx.session_id) or {}).get("engine_state") or {}
+            told = dict(state.get("told") or {})
+            if change := _model_change(ctx.model_cfg, told):
+                handoff = _settings_text([change], told)
+                messages = [*messages[:-1], _with_note(messages[-1], handoff)]
         # 壓縮沿用快取用：記下這一步實際送出的內容（只放記憶體）
         LAST_REQ[ctx.session_id] = {"system": system, "messages": messages, "specs": specs, "effort": ctx.effort,
                                     "model": ctx.model_cfg.get("id"), "through": through, "at": time.time(),
-                                    "sig": req_sig(ctx.session_id)}
+                                    "sig": sig0}
         if len(LAST_REQ) > 50:
             LAST_REQ.pop(next(iter(LAST_REQ)))
         cachediag.SESSION.set(ctx.session_id)
@@ -1733,7 +1867,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
         partial: list[dict] = []
         text_buf = {"text": "", "thinking": ""}
         t_req, t_first, out_tok = time.time(), None, None
-        in_tok = cache_tok = cache_write_tok = None
+        in_tok = cache_tok = cache_write_tok = reuse = None
         from woof.tokens import estimate_messages, estimate_text, estimate_tools
         est_tok = estimate_messages(messages) + estimate_tools(specs) + estimate_text(system)
         first_s, idle_s = wait_limits(est_tok, api_retry)
@@ -1744,10 +1878,10 @@ async def run_model_loop(ctx: TurnContext) -> None:
         w_key = None   # 畫面上顯示的「正在寫哪個工具、哪個檔」
         t_data = 0.0   # 上次送 step_data 的時間：模型在寫工具參數這種畫面上看不到字的資料，也讓畫面知道它有在動
         tmo = None
-        got = False   # 收到過模型的資料了沒（服務商自己的提示不算）
+        stall = Wait(first_s, idle_s)
         sdk_tok = SDK_RETRIES.set(0)
         cut = False
-        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False, "busy": False, "hidden": False, "n": 0}
+        cut_it = _CUT[ctx.session_id] = {"task": asyncio.current_task(), "cut": False, "busy": False, "n": 0}
         if _user_steer_waiting(ctx.session_id) or _soft_steer_waiting(ctx.session_id):
             _cut_now(ctx.session_id)
         try:
@@ -1760,22 +1894,19 @@ async def run_model_loop(ctx: TurnContext) -> None:
                 async for ev in gen:
                     t = ev.get("type")
                     now = asyncio.get_running_loop().time()
-                    if t in ("text_delta", "thinking_delta", "message"):
-                        got = True
-                    lim = idle_s if got else first_s
-                    # 有任何資料（含 alive：工具參數之類不會變成字的）就重新起算；服務商在限流等待、換 key 時多給 60 秒
-                    tmo.reschedule(now + lim + (60 if t == "notice" else 0) if lim else None)
+                    # 有任何資料（含 alive：工具參數之類不會變成字的）就重新起算
+                    was, lim = stall.quiet, stall.seen(ev)
+                    tmo.reschedule(now + lim if lim else None)
                     w, writer = ev.get("writing"), ev.get("writer") or writer
-                    if w or t in ("text_delta", "message"):
+                    if w or ev.get("hidden") or t in ("thinking_delta", "text_delta", "message"):
                         cut_it["busy"] = True
                     if w:
                         cut_it["n"] = w["n"]
-                    if "hidden" in ev:
-                        cut_it["hidden"] = ev["hidden"]
                     key = (w["n"], w["path"]) if w else w_key
-                    if t not in ("text_delta", "thinking_delta", "usage", "notice") and (now - t_data >= 2 or key != w_key):
+                    if t not in ("text_delta", "thinking_delta", "usage", "notice") and (now - t_data >= 2 or key != w_key or was != stall.quiet):
                         t_data, w_key = now, key
-                        await ctx.emit({"type": "step_data", "session_id": ctx.session_id} | ({"writing": w} if w else {}))
+                        await ctx.emit({"type": "step_data", "session_id": ctx.session_id} | ({"writing": w} if w else {})
+                                       | ({"think": lim or -1} if stall.quiet else {}))
                     if t_first is None and t in ("text_delta", "thinking_delta"):
                         t_first = time.time()
                     if t in ("text_delta", "thinking_delta"):
@@ -1786,13 +1917,16 @@ async def run_model_loop(ctx: TurnContext) -> None:
                         usage = {k: ev.get(k) for k in ("input_tokens", "output_tokens", "cache_read", "cache_write", "reasoning_tokens")}
                         out_tok = ev.get("output_tokens") or out_tok
                         in_tok = ev.get("input_tokens") or in_tok
-                        cache_tok = ev.get("cache_read") or cache_tok
+                        cache_tok = ev["cache_read"] if ev.get("cache_read") is not None else cache_tok
                         cache_write_tok = ev["cache_write"] if ev.get("cache_write") is not None else cache_write_tok
                         from woof.tokens import window_of
                         usage["context_window"] = window_of(ctx.model_cfg, ctx.session_id) or None
                         # input_tokens 已含快取讀寫；上下文用量＝輸入＋輸出。through＝這次請求包含到哪一則（用量錨點）
                         usage["context_used"] = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
                         usage["through"] = through
+                        reuse = cachediag.finish(ctx.session_id, in_tok, cache_tok, cache_write_tok)
+                        if reuse:
+                            usage["cache_reuse"] = reuse
                         # 送出後背景剛好壓縮完：這份是壓縮前的用量，不拿來當錨點（否則會以為又該壓縮）
                         if req_sig(ctx.session_id) == sig0:
                             await ctx.emit({"type": "usage", "session_id": ctx.session_id, **usage})
@@ -1801,11 +1935,12 @@ async def run_model_loop(ctx: TurnContext) -> None:
                             es["usage"] = usage
                             store.update_session(ctx.session_id, engine_state=es)
                         store.log_usage(ctx.session_id, ctx.model_cfg.get("id"), usage)
-                        cachediag.finish(ctx.session_id, in_tok, cache_tok, cache_write_tok)
                     elif t == "notice":
                         await ctx.emit({"type": "notice", "session_id": ctx.session_id, "text": ev.get("text", "")})
                     elif t == "message":
                         final = ev
+            if final is None:
+                raise RuntimeError("模型沒有回傳完整訊息")
         except asyncio.CancelledError:
             # 使用者插話：只收掉這一步（不是停止），已出的字留著，下面把插話交給模型接著想
             if not (cut_it["cut"] and asyncio.current_task().uncancel() == 0):
@@ -1830,11 +1965,18 @@ async def run_model_loop(ctx: TurnContext) -> None:
             else:
                 name = ctx.model_cfg.get("label", ctx.model_cfg["id"])
                 if isinstance(e, TimeoutError) and tmo is not None and tmo.expired():
-                    e = StallTimeout(f"回應中途 {idle_s} 秒沒有動靜" if got else f"開始回應前 {first_s} 秒沒有動靜")
+                    e = StallTimeout(stall.why())
+                losts += stall.lost(e)
                 blocked = refusal.of_error(e)
                 if blocked:   # 內容被擋：不重試、不壓縮、不換備用模型
                     await _stop_refused(ctx, blocked)
                     return
+                # 已達思考等待或重送上限，這一步就結束，後面只處理還能繼續的錯誤。
+                if give_up(e, losts):
+                    mins = max(1, round((time.monotonic() - stall.t0) / 60))
+                    raise StallTimeout(f"{name} 想了 {mins} 分鐘，" + ("內容一直沒送來" if isinstance(e, StallTimeout) else
+                                       f"連線又斷了（{_short_err(e)}），已經重送過一次") +
+                                       "。為了不再白花額度，先停在這裡；要接著做就送「繼續」") from None
                 if is_too_large_error(e) and not text_buf['text'] and big_retry < 1:
                     big_retry += 1
                     await ctx.emit({'type': 'notice', 'session_id': ctx.session_id,
@@ -1887,7 +2029,7 @@ async def run_model_loop(ctx: TurnContext) -> None:
 
         store.log_op(ctx.session_id, "model", ctx.model_cfg.get("id"), (time.time() - t_req) * 1000,
                      (t_first - t_req) * 1000 if t_first else None)
-        api_retry = big_retry = 0
+        api_retry = big_retry = losts = 0
         if cut:
             part, thought = [], text_buf["thinking"].strip()
             if thought:
@@ -1907,8 +2049,6 @@ async def run_model_loop(ctx: TurnContext) -> None:
                 await _add_internal(ctx, "draft", _P("draft", files=writing.lines(drafts), tail=tail))
             await flush_steer(ctx.session_id, ctx.emit)
             continue
-        if final is None:
-            raise RuntimeError("模型沒有回傳完整訊息")
         content = final["content"]
         fmeta = final.get("meta") or {}
         blocked = refusal.of_meta(fmeta)
@@ -1949,6 +2089,16 @@ async def run_model_loop(ctx: TurnContext) -> None:
             await ctx.emit({"type": "message", "session_id": ctx.session_id, "message": m})
             return
         meta = {"model": ctx.model_cfg["id"], **fmeta, **_speed(t_req, t_first, out_tok, text_buf, in_tok, cache_tok)}
+        if reuse:
+            meta["cache_reuse"] = reuse
+        if handoff:
+            meta["handoff"] = handoff
+            state = (store.get_session(ctx.session_id) or {}).get("engine_state") or {}
+            if req_sig(ctx.session_id) == sig0:
+                current = dict(state.get("told") or {})
+                current.update({k: told[k] for k in ("model", "seq", "at")})
+                meta["told_undo"] = told_undo(state, current)
+                store.update_session(ctx.session_id, engine_state={**state, "told": current})
         if retry_log:
             meta["retries"], retry_log = retry_log, []
         m = store.add_message(ctx.session_id, "assistant", content, meta)
@@ -2026,20 +2176,22 @@ async def run_turn(session_id: str, blocks: list[dict], emit: Emit) -> None:
         pg = -1 if pg is None else int(pg)  # 0 是「還沒壓縮過」，不能用 or 當成沒設
         ctx_probe = TurnContext(session, model_cfg, effort, emit)
         snap = store.get_prompt_snapshot(session_id)
-        if gen0 != pg or not snap or snap["fp"] != prompt_fp(ctx_probe):
+        if gen0 != pg or not prompt_matches(ctx_probe, snap):
             session = apply_pending(session) or session
             if not pending_off(session):
                 await emit({"type": "notice", "session_id": session_id,
                             "text": "已套用排隊的插件開關（系統提示詞重新組裝了一次）。"})
 
-    note, told = settings_note(session)
+    note, told = settings_note(session, model_cfg)
+    note_meta = None
     if note:
         # 重新讀最新的：中間有 await，期間手動壓縮寫進去的摘要不能被回合開始時讀到的舊狀態蓋掉
         es = dict((store.get_session(session_id) or session).get("engine_state") or {})
+        note_meta = {"note": note, "told_undo": told_undo(es, told)}
         es["told"] = told
         session = store.update_session(session_id, engine_state=es) or session
     await flush_steer(session_id, emit)   # 上一回合停掉時還沒送的話：排在這一則前面
-    m = store.add_message(session_id, "user", blocks, {"note": note} if note else None)
+    m = store.add_message(session_id, "user", blocks, note_meta)
     await emit({"type": "message", "session_id": session_id, "message": m})
     s_clr = clear_interrupted(session_id)
     if s_clr:
@@ -2065,24 +2217,8 @@ async def run_turn(session_id: str, blocks: list[dict], emit: Emit) -> None:
     if backend in REG.engines:
         await REG.engines[backend].run(ctx, blocks)
     elif backend in REG.providers:
-        before = m["id"]
-        try:
-            await run_model_loop(ctx)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            # 主要模型一開始就失敗（還沒產生任何回覆）時，改用備用模型重跑一次
-            fb = aux_model("fallback", None)
-            produced = bool(store.get_messages(session_id, before))
-            if getattr(ctx, "fell_back", False) or not fb or fb["id"] == model_cfg["id"] or produced or fb.get("provider") not in REG.providers:
-                raise
-            await emit({"type": "notice", "session_id": session_id,
-                        "text": f"{model_cfg.get('label', model_cfg['id'])} 失敗（{str(e)[:120]}），改用備用模型 {fb.get('label', fb['id'])}"})
-            ctx2 = TurnContext(session, fb, fb.get("default_effort"), emit)
-            ctx2.turn_mid = ctx.turn_mid
-            ctx2.tool_exclude = set(ctx.tool_exclude)
-            ctx2.extra_system = ctx.extra_system
-            await run_model_loop(ctx2)
+        # 第一步和後續步驟都由模型迴圈決定是否重試或換備用模型。
+        await run_model_loop(ctx)
     else:
         raise RuntimeError(f"模型「{model_cfg.get('label', model_cfg['id'])}」需要的插件 {backend} 沒有載入")
     await REG.events.emit("after_turn", ctx)
@@ -2563,7 +2699,8 @@ async def rebuild_request(session_id: str, model_cfg: dict, turn: "TurnContext |
         ctx.effort = _resolve_effort(model_cfg.get("efforts"), session.get("effort") or model_cfg.get("default_effort"),
                                      model_cfg.get("default_effort"))
         snap = store.get_prompt_snapshot(session_id)
-        system = snap["text"] if snap and snap.get("text") else await system_for(ctx)
+        system = (snap["text"] if snap and snap.get("text") and int(snap["gen"] or 0) == prompt_gen(session_id)
+                  else await system_for(ctx))
     messages = await REG.events.pipe("before_request", hist, ctx)
     messages = trim_images(session_id, messages)
     messages = strip_stale_thinking(session_id, messages, model_cfg)
@@ -2574,7 +2711,8 @@ def req_sig(session_id: str) -> list:
     """會改到送出內容的對話狀態：壓縮次數、摘要到哪、清舊工具輸出到哪、舊圖收起線。跟記下時不同＝那份請求已經過時。"""
     es = (store.get_session(session_id) or {}).get("engine_state") or {}
     return [int(es.get("compress_count") or 0), int((es.get("summary") or {}).get("through") or 0),
-            int((es.get("prune") or {}).get("through") or 0), int(es.get("img_before") or 0), es.get("img_partial")]
+            int((es.get("prune") or {}).get("through") or 0), int(es.get("img_before") or 0), es.get("img_partial"),
+            (es.get("summary") or {}).get("applied_revision")]
 
 IMG_SIDE = 1568            # 送給模型的圖最長邊預設值（看圖插件的設定 max_px 可改，256～2576）
 IMG_SIDE_MAX = 2576        # Claude 高解析度等級的最長邊上限，再大服務商也會縮

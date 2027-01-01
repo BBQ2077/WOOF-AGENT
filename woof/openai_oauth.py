@@ -53,6 +53,7 @@ DEAD_CODES = frozenset({"invalid_grant", "invalid_refresh_token", "token_expired
 REFRESH_MARGIN_S = 120
 LOCK_TIMEOUT_S = 90.0
 LOGIN_TIMEOUT_S = 900
+LIMIT_RETRY_S = 1800   # 額度用完、又查不到重置時間（沒連額度授權）的帳號：隔這麼久才再試（被拒的請求不花額度）
 
 STORE_FILE = DATA / "openai_oauth.json"
 LOCK_FILE = DATA / "openai_oauth.lock"
@@ -158,7 +159,64 @@ def set_active(client_id: str) -> None:
         store = _load_store()
         if client_id in store["accounts"]:
             store["active"] = client_id
+            store["accounts"][client_id].pop("limited_until", None)
             _save_store(store)
+
+
+def _usable(rec: Any) -> bool:
+    """這個帳號登入還有效，而且有授權使用方案額度。"""
+    return (isinstance(rec, dict) and bool(rec.get("refresh_token")) and not rec.get("dead")
+            and PLAN_SCOPE in (rec.get("scopes") or []))
+
+
+def account_label(client_id: str) -> str:
+    rec = accounts().get(client_id) or {}
+    return f"{rec.get('email') or rec.get('name') or '未命名帳號'} · {client_id[-8:]}"
+
+
+def _quota_windows(client_id: str, force: bool = False) -> list[dict]:
+    """同一信箱有好幾個工作區時分不出是誰的，不查。"""
+    from . import codex_quota
+    emails = {k: str(r.get("email") or "").strip().casefold() for k, r in accounts().items()}
+    email = emails.get(client_id) or ""
+    if not email or list(emails.values()).count(email) != 1:
+        return []
+    try:
+        return codex_quota.exhausted_windows(email, force)
+    except Exception:   # 額度查詢出錯不能擋到換帳號
+        return []
+
+
+def note_limited(client_id: str) -> list[dict]:
+    """同一次查詢用來顯示各時窗，並記到最後一個時窗重置。"""
+    windows = _quota_windows(client_id, True)
+    reset = max((w["reset"] for w in windows), default=0)
+    with _lock():
+        store = _load_store()
+        if client_id in store["accounts"]:
+            store["accounts"][client_id]["limited_until"] = reset or int(time.time()) + LIMIT_RETRY_S
+            _save_store(store)
+    return windows
+
+
+def next_account(used: str, tried: Any = ()) -> str:
+    """used 不能用了，換到另一個能用的帳號並設成目前使用；回傳它的 client_id，沒得換回 ""。
+    別的對話已經先換好就跟著用同一個，不交叉使用；要先確定拿得到 token 才換過去。"""
+    act, accs, now = active_client_id(), accounts(), time.time()
+    for cid in [act] + [k for k in accs if k != act]:
+        rec = accs.get(cid)
+        if cid == used or cid in tried or not _usable(rec) or (rec.get("limited_until") or 0) > now:
+            continue
+        if _quota_windows(cid):   # 額度授權查到它也用完了
+            continue
+        try:
+            ensure_token(cid)
+        except Exception:
+            continue
+        if cid != act:
+            set_active(cid)
+        return cid
+    return ""
 
 
 def _record(client_id: str = "") -> dict:
@@ -408,8 +466,10 @@ def _finish(client_id: str, code: str, verifier: str, redirect_uri: str, nonce: 
             raise RuntimeError("登入的 ChatGPT 帳號跟這組登記的帳號不同，已拒絕（要加別的帳號請用「新增帳號」）")
         rec = _token_record(tok, client_id, claims, scopes, store.get("host_id") or host_id())
         store = _load_store()
+        # 目前的帳號還能用：新登入的先當備用，正在跑的對話才不會整段重算快取
+        if not _usable(store["accounts"].get(store.get("active") or "")):
+            store["active"] = client_id
         store["accounts"][client_id] = rec
-        store["active"] = client_id
         _save_store(store)
         attempt.result = public(rec)
         if PLAN_SCOPE not in scopes:
@@ -608,6 +668,7 @@ def public(rec: dict) -> dict:
         "logged_in": bool(rec.get("refresh_token")) and not rec.get("dead"),
         "pending": bool(rec.get("pending")),
         "expires_in": max(0, left),
+        "limited": (rec.get("limited_until") or 0) > time.time(),
     }
 
 

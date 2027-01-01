@@ -314,7 +314,7 @@ async function dropPremade() {
     if (S.tabs.some((t) => t.sid === sid)) continue;
     PRE.delete(sid); savePre();
     const s = S.sessions.find((x) => x.id === sid);
-    if (s && (s.busy || S.running.has(sid))) continue;
+    if (s && (s.locked || s.busy || S.running.has(sid))) continue;
     try { await api('DELETE', `/api/sessions/${sid}`); } catch { continue; }
     S.sessions = S.sessions.filter((x) => x.id !== sid);
     renderSessions();
@@ -1197,7 +1197,7 @@ function onEvent(ev) {
     case 'step_data':   // 模型有送資料（例如在寫工具參數，畫面上沒有字）：等待計時歸零，上限改用「多久沒資料」
       {
         // 畫面中途重新載入會漏掉 step_wait：補一份，不然整段只剩三個點
-        const w = Object.assign(S.wait[sid] || (S.wait[sid] = { seen: Date.now(), first: 0, idle: 0, n: 0, max: 0 }), { t0: Date.now(), got: true, retry: null });
+        const w = Object.assign(S.wait[sid] || (S.wait[sid] = { seen: Date.now(), first: 0, idle: 0, n: 0, max: 0 }), { t0: Date.now(), got: true, retry: null, think: ev.think || 0 });
         if (ev.writing) w.writing = { ...ev.writing, t0: w.writing && w.writing.n === ev.writing.n ? w.writing.t0 : Date.now() };
       }
       break;
@@ -1213,7 +1213,7 @@ function onEvent(ev) {
       break;
     case 'delta': {
       const l = S.live[sid] || (S.live[sid] = { thinking: '', text: '' });
-      if (S.wait[sid]) Object.assign(S.wait[sid], { t0: Date.now(), got: true, retry: null, writing: null }, ev.text ? { seen: Date.now() } : {});
+      if (S.wait[sid]) Object.assign(S.wait[sid], { t0: Date.now(), got: true, retry: null, writing: null }, ev.text ? { seen: Date.now() } : {}, ev.kind === 'text' ? { think: 0 } : {});
       l[ev.kind] += ev.text;
       // 方案流程的每一步只送 flow_start、不送 run_start：沒記成執行中，畫面就沒有 #live，
       // 每一格都會退回整串重畫（一秒好幾次，點思考框、捲動都卡）。有字在串流就是在跑
@@ -1280,7 +1280,12 @@ function onEvent(ev) {
       break;
     }
     case 'usage':
-      S.usage[sid] = ev; if (sid === S.sid) renderMeter();
+      S.usage[sid] = ev;
+      if (sid === S.sid) {
+        renderMeter();
+        const panel = $('#cpCache');
+        if (panel && CP.sid === sid) panel.innerHTML = cachePanel(ev);
+      }
       break;
     case 'error': {
       (S.errors[sid] = S.errors[sid] || []).push(ev.text);
@@ -1383,7 +1388,11 @@ function onEvent(ev) {
       const prevWd = i >= 0 ? ((S.sessions[i].engine_state || {}).workdir || '') : '';
       if (ev.session.id === S.sid && prevWd !== ((ev.session.engine_state || {}).workdir || '')) loadWorkdir();
       if (i >= 0) S.sessions[i] = ev.session; else S.sessions.unshift(ev.session);
-      if (ev.session.id === S.sid && prevSum !== JSON.stringify(((ev.session.engine_state || {}).summary) || null)) renderChat();
+      if (ev.session.id === S.sid && prevSum !== JSON.stringify(((ev.session.engine_state || {}).summary) || null)) {
+        renderChat();
+        const box = $('#cpSummary');
+        if (box && CP.sid === S.sid) box.innerHTML = summaryPanel(ev.session.engine_state?.summary);
+      }
       if (ev.session.parent && !S.sessions.some((x) => x.id === ev.session.parent)) refreshState();
       renderSessions(); if (ev.session.id === S.sid) { renderTitle(); renderTaskBar(); renderMeter(); }
       break;
@@ -1534,7 +1543,7 @@ function renderSessions() {
   const q = $('#search').value.trim().toLowerCase();
   const ids = new Set(S.sessions.map((s) => s.id));
   const kids = {};
-  for (const s of S.sessions) if (s.parent && ids.has(s.parent)) (kids[s.parent] = kids[s.parent] || []).push(s);
+  for (const s of S.sessions) if (!s.archived && s.parent && ids.has(s.parent)) (kids[s.parent] = kids[s.parent] || []).push(s);
   const match = (s) => !q || (s.title || '').toLowerCase().includes(q);
   const cur = S.sessions.find((x) => x.id === S.sid);
   const groups = S.groups || [];
@@ -1586,7 +1595,7 @@ function renderSessions() {
     delete s._deep;
     return `<div class="item${s.id === S.sid ? ' on' : ''}${child ? ' child' : ''}${deep ? ' deep' : ''}" data-sid="${s.id}" draggable="true"${child ? ' title="拖到群組或日期標題上＝拆出來變成獨立對話"' : ''}>`
       + `<span class="t"${child ? ` title="${esc(s.title || '')}"` : ''}>${S.running.has(s.id) || s.busy || s.compacting || (kids[s.id] || []).some((k) => S.running.has(k.id) || k.busy) ? '<i class="run"></i>' : ''}${s.pinned ? `<span class="pin">${ico('pin')}</span>` : ''}${esc(child ? (s.title || '子代理').replace(/^(子代理|審核模型|拓展模型)[:：]\s*/, '') : (s.title || '新對話'))}</span>`
-      + `<small>${wait ? '等你確認 · ' : ''}${(s.engine_state || {}).forked_from ? '分支 · ' : ''}${esc(m ? m.label : s.model || '')}</small><span class="del" title="刪除">${ico('x')}</span></div>`;
+      + `<small>${wait ? '等你確認 · ' : ''}${(s.engine_state || {}).forked_from ? '分支 · ' : ''}${esc(m ? m.label : s.model || '')}</small>${s.locked ? `<button class="chatlock" title="解鎖對話" aria-label="解鎖對話">${ico('lock')}</button>` : `<span class="del" title="刪除">${ico('x')}</span>`}</div>`;
   };
   const live = (idList) => idList.filter((id) => S.running.has(id) || (S.sessions.find((x) => x.id === id) || {}).busy).length;
   const flat = (arr) => arr.flatMap(nodesOf).map((s) => {
@@ -1687,33 +1696,58 @@ $('#sessionList').addEventListener('click', async (e) => {
   }
   const it = e.target.closest('.item'); if (!it) return;
   const sid = it.dataset.sid;
+  if (e.target.closest('.chatlock')) return setChatLock(sid, false);
   if (e.target.closest('.del')) return deleteSession(sid);
   if (e.ctrlKey || e.metaKey) return openInTab(sid);
   openSession(sid);
 });
-// 整疊／整批刪子代理：一次確認、一次刪完（後端會連它們底下的一起清）
+// 只送確認時選中的子代理，後端會再檢查目前的從屬與上鎖狀態。
 async function deleteSubs(idList, label) {
-  if (!idList.length) return;
-  if (!await confirmBox('刪除子代理', `${label}共 ${idList.length} 個對話會永久刪除，無法復原。主對話不受影響。`, { ok: '刪除', danger: true })) return;
-  let bad = 0;
-  for (const id of idList) { try { await api('DELETE', `/api/sessions/${id}`); } catch (e) { bad++; } }
-  const gone = new Set(idList);
-  S.sessions = S.sessions.filter((x) => !gone.has(x.id));
-  for (const id of gone) { delete S.todos[id]; delete S.live[id]; delete S.usage[id]; delete S.errors[id]; delete S.queue[id]; S.running.delete(id); }
-  dropTabsOf(gone);
-  if (bad) notify('error', '有幾個沒刪掉', `${bad} 個刪除失敗`);
-  const t = tab();
-  if (t.sid && !t.loaded) loadTab(t).then(renderAll); else renderAll();
+  const sessions = new Map(S.sessions.map((s) => [s.id, s]));
+  const parent = sessions.get(idList[0])?.parent;
+  if (!parent || !idList.every((id) => sessions.get(id)?.parent === parent)) return;
+  const ids = idList.filter((id) => !sessions.get(id).locked);
+  if (!ids.length) { notify('ok', '這批子代理都已上鎖，全部保留。'); return; }
+  if (!await confirmBox('刪除子代理', `${label}：永久刪除 ${ids.length} 個未上鎖的對話。已上鎖的對話和主對話都會保留。`, { ok: '刪除', danger: true })) return;
+  try {
+    const r = await api('POST', `/api/sessions/${parent}/delete-children`, { ids });
+    clearDeleted(new Set(r.deleted));
+    notify('ok', '子代理整理完成', `已刪除 ${r.deleted.length} 個，保留 ${r.kept.length + idList.length - ids.length} 個。`);
+  } catch (e) {
+    notify('error', '刪除失敗', e.message);
+    await loadSessions().catch(() => {}); renderAll();
+  }
+}
+async function setChatLock(sid, locked) {
+  const s = S.sessions.find((x) => x.id === sid);
+  if (!s || !!s.locked === locked) return;
+  try {
+    const r = await api('PATCH', `/api/sessions/${sid}`, { locked });
+    if (r.locked !== locked) throw new Error('請重啟 WOOF 後再試。');
+    Object.assign(s, r);
+    if (locked && PRE.delete(sid)) savePre();
+    renderSessions();
+    notify('ok', locked ? '對話已上鎖' : '對話已解鎖');
+  } catch (e) { notify('error', '無法變更對話鎖', e.message); }
+}
+function lockedIn(ids) {
+  const all = new Set(ids.flatMap((id) => [id, ...descIds(id)]));
+  const s = S.sessions.find((x) => x.locked && all.has(x.id));
+  if (s) notify('warn', '對話已上鎖', `請先解鎖「${s.title || s.id}」再刪除。`);
+  return !!s;
 }
 async function deleteSession(sid) {
+  if (lockedIn([sid])) return;
   const s = S.sessions.find((x) => x.id === sid);
   const kids = descIds(sid);
   const extra = kids.length ? `\n連同 ${kids.length} 個子代理對話一起刪除。` : '';
   if (!await confirmBox('刪除對話', `「${s ? s.title : sid}」會永久刪除，無法復原。${extra}`, { ok: '刪除', danger: true })) return;
   try { await api('DELETE', `/api/sessions/${sid}`); } catch (e) { notify('error', '刪除失敗', e.message); return; }
-  const gone = new Set([sid, ...kids]);
+  clearDeleted(new Set([sid, ...kids]));
+}
+function clearDeleted(gone) {
   S.sessions = S.sessions.filter((x) => !gone.has(x.id));
-  S.subOpen.delete(sid);
+  for (const id of gone) S.subOpen.delete(id);
   for (const id of gone) { delete S.todos[id]; delete S.planOn[id]; delete S.gate[id]; delete S.live[id]; delete S.usage[id]; delete S.errors[id]; delete S.queue[id]; S.running.delete(id); }
   for (const [k, a] of Object.entries(S.asks)) if (gone.has(a.session_id)) delete S.asks[k];
   for (const [k, a] of Object.entries(S.approvals)) if (gone.has(a.session_id)) delete S.approvals[k];
@@ -1784,7 +1818,8 @@ $('#sessionList').addEventListener('contextmenu', (e) => {
     { icon: 'download', label: '匯出 Markdown', run: () => exportSession(sid) },
     '-',
     { icon: 'archive', label: s && s.archived ? '取消封存' : '封存', run: () => toggleArchive(sid) },
-    { icon: 'trash', label: '刪除', danger: true, run: () => deleteSession(sid) },
+    { icon: s?.locked ? 'unlock' : 'lock', label: s?.locked ? '解鎖對話' : '鎖定對話', run: () => setChatLock(sid, !s?.locked) },
+    { icon: 'trash', label: '刪除', disabled: !!s?.locked, danger: true, run: () => deleteSession(sid) },
   ]);
 });
 $('#search').addEventListener('input', renderSessions);
@@ -2205,8 +2240,8 @@ function renderMeter() {
   ring.style.setProperty('--p', pct.toFixed(1));
   ring.classList.toggle('hot', pct >= 70);
   $('#meterTxt').textContent = '上下文 ' + est + (pct < 1 ? '<1%' : Math.round(pct) + '%') + compTxt;
-  const cache = u.cache_read ? `，其中 ${Number(u.cache_read).toLocaleString()} 走快取` : '';
-  $('#meterTip').textContent = `上下文：${est}${used.toLocaleString()} / ${win.toLocaleString()} tokens（${pct.toFixed(1)}%）${cache}${u.estimated ? '。壓縮或回溯後的估計值，下一次回覆後換成模型回報的數字' : ''}${S.ctxCap ? `。上下文大小用壓縮設定的 ${Number(S.ctxCap).toLocaleString()}` : ''}`;
+  const cache = u.cache_read != null ? `，其中 ${Number(u.cache_read).toLocaleString()} 走快取` : '';
+  $('#meterTip').textContent = `上下文：${est}${used.toLocaleString()} / ${win.toLocaleString()} tokens（${pct.toFixed(1)}%）${cache}${u.estimated ? '。壓縮或回溯後的估計值，下一次回覆後換成模型回報的數字' : ''}${sessWin() ? '。上下文大小用這個對話自己設的' : S.ctxCap ? `。上下文大小用壓縮設定的 ${Number(S.ctxCap).toLocaleString()}` : ''}`;
 }
 
 // ------------------------------------------------------------------ 對話內容
@@ -2648,7 +2683,8 @@ function spdText(steps) {
 function spdTitle(steps) {
   if (!(steps || []).length) return '';
   const rows = steps.map((s, i) => `第 ${i + 1} 步：生成 ${stepRate(s) != null ? Math.round(stepRate(s)) + ' tok/s' : '一次回完'}，${s.tok_est ? '約 ' : ''}${s.out_tok} tokens，${s.gen_s} 秒；`
-    + (s.in_tok ? `填充上下文 ${s.in_tok} tokens${s.cache_tok ? `（快取 ${s.cache_tok}）` : ''}，` : '填充 ')
+    + (s.in_tok ? `填充上下文 ${s.in_tok} tokens${s.cache_tok != null ? `（快取 ${s.cache_tok}）` : ''}，` : '填充 ')
+    + (s.cache_reuse?.previous ? `舊輸入約重用 ${cachePct(s.cache_reuse.reused, s.cache_reuse.previous)}，新增約 ${s.cache_reuse.added}，舊輸入約 ${s.cache_reuse.missed} 未重用；` : '')
     + `等第一個字 ${s.ttft_s} 秒`
     + ((s.retries || []).length ? `；先重試 ${s.retries.length} 次（${s.retries.map((r) => r.reason).join('；')}）` : ''));
   const head = '生成＝吐字速度（只算生成時間）；填充＝上下文多少 token、送出到第一個字花了幾秒（含網路與排隊）'
@@ -3053,7 +3089,7 @@ function renderChat(scrollBottom) {
       if (unote) div.insertAdjacentHTML('beforeend', `<div class="unote" title="${esc(unote)}">已附上設定變更${esc((unote.match(/#\d+/) || [''])[0])}給模型：${esc(unote.replace(/^[^\n]*\n/, '').replace(/(^|\n)-\s*/g, ' ').trim().slice(0, 90))}</div>`);
       if (!m.pending && typeof m.id === 'number') {
         div.insertAdjacentHTML('beforeend', `<div class="acts"><span class="meta">${fmtTime(m.created)}</span>`
-          + `<span class="ib" data-act="copy" title="複製">${ico('copy')}</span><span class="ib" data-act="edit" title="編輯後重送">${ico('edit')}</span><span class="ib" data-act="rewind" title="回溯到這則（之後的訊息刪掉，只回溯對話，不還原檔案）">${ico('refresh')}</span></div>`);
+          + `<span class="ib" data-act="copy" title="複製">${ico('copy')}</span><span class="ib" data-act="edit" title="編輯後重送">${ico('edit')}</span><span class="ib" data-act="rewind" title="回溯到送出前（刪掉這則和後面所有訊息）">${ico('refresh')}</span></div>`);
       }
       chat.appendChild(div);
     } else if (m.role === 'assistant') {
@@ -3255,7 +3291,7 @@ async function msgAction(act, el) {
     if (!text.trim()) { notify('error', '這則沒有可複製的內容'); return; }
     copyText(text); return;
   }
-  if (S.running.has(S.sid) && act !== 'fork') { notify('warn', '還在執行中', '先按停止，再重送或重新生成。'); return; }
+  if (S.running.has(S.sid) && act !== 'fork' && act !== 'rewind') { notify('warn', '還在執行中', '先按停止，再重送或重新生成。'); return; }
   if (act === 'retry') { wsSend({ type: 'rerun', session_id: S.sid, from_id: +el.dataset.uid }); return; }
   if (act === 'fork') {
     await forkSession(S.sid, +el.dataset.last);
@@ -3263,12 +3299,13 @@ async function msgAction(act, el) {
   }
   if (act === 'rewind') {
     if (S.running.has(S.sid)) { notify('warn', '還在執行中', '先按停止，再回溯。'); return; }
-    const ok = await confirmBox('回溯到這則訊息？', '這則之後的訊息會從對話刪掉（模型之後只看得到到這則為止）。只回溯對話，不會還原任何檔案。刪掉的訊息無法復原。', { ok: '回溯', danger: true });
-    if (!ok) return;
+    const sid = S.sid, mid = +el.dataset.mid;
+    const ok = await confirmBox('回溯到這則送出前？', '這則訊息和後面所有訊息都會刪掉，無法復原。只回溯對話，不會還原檔案。', { ok: '回溯', danger: true });
+    if (!ok || S.sid !== sid) return;
     try {
-      const r = await api('POST', `/api/sessions/${S.sid}/rewind`, { message_id: +el.dataset.mid });
-      notify('ok', '已回溯', `刪掉之後的 ${r.removed} 則訊息`);
-      await openSession(S.sid, true);
+      const r = await api('POST', `/api/sessions/${sid}/rewind`, { message_id: mid });
+      notify('ok', '已回溯', `共刪掉 ${r.removed} 則訊息`);
+      if (S.sid === sid) await openSession(sid, true);
     } catch (e) { notify('error', '回溯失敗', e.message); }
     return;
   }
@@ -3405,18 +3442,20 @@ function waitText(sid) {
     if (s < 2) return ['', false];
     return [`正在寫 ${writingName(w.writing)}${w.writing.chars ? ` · 約 ${w.writing.chars.toLocaleString('en-US')} 字` : ''} · ${s} 秒${sec >= 20 ? `（${sec} 秒沒有新資料）` : ''}`, false];
   }
-  const pre = w.n ? `第 ${w.n}/${w.max} 次重試 · ` : '';
+  // 重送後模型已經有回應：就是接上了，不再寫「第幾次重試」，免得看起來像又失敗
+  const pre = !w.n ? '' : w.got || w.think ? '重試成功 · ' : `第 ${w.n}/${w.max} 次重試 · `;
   // 模型在想但還沒送出文字時，服務商只送「還活著」的訊號，sec 一直歸零：改看畫面上多久沒有新字
   const l = S.live[sid] || {};
   const quiet = Math.floor((now - (w.seen || w.t0)) / 1000);
   if (w.got && sec < 20) {
     if (!pre && quiet < (l.thinking || l.text ? 5 : 2)) return ['', false];
-    return [`${pre}${l.text ? '模型在回應' : '模型在想'}，文字還沒送來 · ${quiet} 秒`, !!w.n];
+    return [`${pre}${l.text ? '模型在回應' : '模型在想'}，文字還沒送來 · ${quiet} 秒`, false];
   }
   if (!pre && sec < 2) return ['', false];
+  if (w.think) return [`${pre}模型在想，內容還沒送來 · ${quiet} 秒${w.think > 0 ? `（最多等 ${Math.round(w.think / 60)} 分鐘）` : ''}`, false];
   const act = w.n < w.max ? '重試' : '報錯';
   if (w.got) {   // 模型已經在回（畫面上可能沒字，例如在寫工具參數）：顯示多久沒收到新資料
-    return [`${pre}模型在回應，${sec} 秒沒有新資料${w.idle ? `（連續 ${w.idle} 秒沒資料就${act}）` : ''}`, !!w.n];
+    return [`${pre}模型在回應，${sec} 秒沒有新資料${w.idle ? `（連續 ${w.idle} 秒沒資料就${act}）` : ''}`, false];
   }
   const why = w.first && w.base && w.first > w.base
     ? `：基本 ${w.base}${w.tok >= 1000 ? `＋上下文約 ${Math.round(w.tok / 1000)}k token 每千多等 1 秒` : ''}${w.add ? `＋第 ${w.n} 次重試多等 ${w.add}` : ''}` : '';
@@ -3842,7 +3881,7 @@ const I18N = {
 const BUSY_KEYS = ['steer', 'now', 'queue', 'interrupt'];
 const BUSY_LABEL = { steer: '插話', now: '立刻插', queue: '排隊', interrupt: '重新導向' };
 const BUSY_SEND = { steer: '插話：這一步做完就插', now: '立刻插：打斷這一步', queue: '排隊訊息', interrupt: '重新導向目前的執行' };
-const BUSY_HINT = { steer: '等手上這一步做完再插，後面還沒開始的指令先不跑；模型還沒開始，或思考有完整傳回來，就馬上插。急的話再按一次 Enter（Claude、GPT 正在想的會作廢）', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
+const BUSY_HINT = { steer: '模型還沒開始就直接插。已經在思考、寫回覆或跑工具時，等手上的工作做完再插。想立刻打斷，請在輸入框空白時再按一次 Enter。', now: '模型馬上停下這一步，帶著這則接著想；想到一半、寫到一半的都會交還給它', queue: '整個任務做完才送出', interrupt: '停掉目前的回合，改送這一則' };
 function busyMode() { const v = localStorage.getItem('woof.busy'); return BUSY_KEYS.includes(v) ? v : 'steer'; }
 const busyAction = busyMode;
 // 立刻插：還在等這一步的話，不等了。剛送出、排隊列還沒回來的那一瞬間也算
@@ -4457,6 +4496,83 @@ async function refreshCtxPanel() {
   if (!$('#ctxPanel').classList.contains('on') || !S.sid) return;
   try { await loadCtxData(); renderCtxPanel(); } catch (e) { notify('error', '上下文面板更新失敗', e.message); }
 }
+function cachePct(part, total) {
+  const pct = part * 100 / total;
+  if (pct < 100 && pct >= 99.95) return '>99.9%';
+  if (pct > 0 && pct < 0.05) return '<0.1%';
+  return `${+pct.toFixed(1)}%`;
+}
+function cachePanel(u) {
+  if (!u?.input_tokens || u.estimated || u.cache_read == null || u.cache_read < 0 || u.cache_read > u.input_tokens) return '';
+  const r = u.cache_reuse || {};
+  const cells = [['本步輸入', u.input_tokens], ['快取讀取', u.cache_read], ['本步命中', cachePct(u.cache_read, u.input_tokens)]];
+  if (r.previous) cells.push(['舊輸入重用', cachePct(r.reused, r.previous)], ['新增輸入', r.added], ['舊輸入未重用', r.missed]);
+  const why = { model_changed: '模型變更', prompt_cache_key_changed: '快取鍵變更', tools_changed: '工具變更',
+    text_format_changed: '輸出格式變更', reasoning_effort_changed: '思考強度變更', verbosity_changed: '回答詳略變更',
+    context_compacted: '上下文已壓縮', input_changed: '輸入內容變更', service_tier_changed: '服務等級變更' }[r.official_reason];
+  const official = { cache_hit: 'OpenAI：可重用的部分已命中', cache_miss: 'OpenAI 比對可重用部分：有未命中',
+    unavailable: 'OpenAI：暫時無法判定', comparison_response_not_found: 'OpenAI：找不到上一步的比對紀錄' }[r.official];
+  return `<div class="cp-sec"><div class="cp-sh"><b>最近一步的快取</b><span class="muted">tokens</span></div>`
+    + `<div class="cp-stats">${cells.map(([k, v]) => `<div><span>${k}</span><b>${esc(v.toLocaleString())}</b></div>`).join('')}</div>`
+    + `<small class="cp-note">${r.previous ? '下排由 WOOF 依上一步的全部輸入估算。新增內容會拉低本步命中率，但不算舊輸入失效。' : '等有兩步可比較的用量，再估算舊輸入重用。'}</small>`
+    + (official ? `<small class="cp-note">${esc(official)}${why ? ' · ' + esc(why) : ''}${r.official_missed != null ? ` · 約 ${esc(r.official_missed.toLocaleString())} tokens 未命中` : ''}</small>` : '') + '</div>';
+}
+function summaryPanel(sm) {
+  const sumTxt = sm && sm.text
+    ? `已摘要 ${sm.text.length.toLocaleString()} 字，涵蓋到訊息 #${sm.through}（${new Date(sm.at * 1000).toLocaleString()}）。原始訊息都還在，只是送給模型時改用摘要。`
+    : '還沒壓縮。內容變長時會自動壓縮，也可以按下面的「立即壓縮」。';
+  const cpSum = sm && sm.text ? sm.text : '';
+  return `<div class="cp-sh"><b>壓縮</b>${cpSum ? '<button class="btn sm" data-cp="editSummary">編輯摘要</button>' : ''}</div>
+    <small class="cp-note">${esc(sumTxt)}</small>
+    ${cpSum ? `<details class="cp-sum"><summary>看摘要內容</summary>${md(cpSum).outerHTML}</details>` : ''}
+    ${sm?.pending_text ? `<details class="cp-sum"><summary>下次壓縮套用的版本</summary>${md(sm.pending_text).outerHTML}</details>
+      <small class="cp-note">修改已儲存，壓縮完成前仍使用目前的摘要。</small>` : ''}
+    <div class="cp-btns">${sm?.pending_text ? '<button class="btn" data-cp="cancelSummary">取消待套用修改</button>' : ''}
+      <button class="btn" data-cp="compact">立即壓縮</button></div>`;
+}
+async function editSummary(cancelPending = false) {
+  const sid = S.sid, sm = cur()?.engine_state?.summary;
+  if (!sm?.text || CP.sid !== sid) return;
+  const version = [sm.at ?? null, sm.through ?? null, sm.revision ?? null];
+  const save = (when, text) => api('PUT', `/api/sessions/${sid}/summary`, { version, when, text });
+  let action;
+  if (cancelPending) {
+    if (!await confirmBox('取消待套用修改', '捨棄等待壓縮的版本，繼續使用目前的摘要？', { ok: '捨棄修改', danger: true })) return;
+    try { await save('cancel'); action = 'cancel'; }
+    catch (err) { notify('error', '取消失敗', err.message); return; }
+  } else {
+    action = await modal({
+      title: '編輯摘要', wide: true, ok: '儲存',
+      desc: sm.pending_text ? '正在編輯等待壓縮的版本。原始對話保留。' : '只改這個對話的摘要，原始訊息和附上的原話都保留。',
+      body: `<textarea id="summaryEdit" class="pr-ta" spellcheck="false" aria-label="摘要正文"></textarea>
+        <div class="summary-choices">
+          <label><input type="radio" name="summaryWhen" value="compress" checked><span><b>下次壓縮再套用</b><small>沿用目前快取。壓縮時把手改稿接在對話最後，讓模型以它為準整理。</small></span></label>
+          <label><input type="radio" name="summaryWhen" value="compact"><span><b>現在壓縮並套用</b><small>現在就用手改稿壓縮，沿用原本的快取。若這次沒有壓縮，修改會留到下次。</small></span></label>
+          <label><input type="radio" name="summaryWhen" value="now"><span><b>立即套用，不壓縮</b><small>直接換成你寫的內容。下一次送出時，從摘要開始的快取要重算。</small></span></label>
+        </div><div class="errbox" role="alert" hidden></div>`,
+      onOpen(m) {
+        const ta = $('#summaryEdit', m);
+        ta.value = sm.pending_text ?? sm.text;
+        requestAnimationFrame(() => { ta.setSelectionRange(0, 0); ta.scrollTop = 0; });
+      },
+      async onOk(m) {
+        const text = $('#summaryEdit', m).value, mode = $('input[name="summaryWhen"]:checked', m).value;
+        const error = $('.errbox', m);
+        try {
+          if (!text.trim()) throw Error('請填寫摘要正文');
+          if (text === sm.text) throw Error('摘要內容和目前使用的相同');
+          await save(mode === 'compact' ? 'compress' : mode, text);
+          return mode;
+        } catch (err) { error.textContent = err.message; error.hidden = false; error.scrollIntoView({ block: 'nearest' }); return false; }
+      },
+    });
+    if (!action) return;
+  }
+  notify('ok', action === 'now' ? '已套用手改摘要，下一次送出時重算快取' : action === 'cancel' ? '已取消待套用修改' : '修改已儲存，壓縮時套用');
+  if (action === 'compact') await compactNow(sid);
+  await loadSessions().catch(() => {});
+  if (S.sid === sid) { renderChat(); renderMeter(); await refreshCtxPanel(); }
+}
 function renderCtxPanel() {
   const p = $('#ctxPanel');
   if (!p.classList.contains('on') || !CP.d || CP.sid !== S.sid) return;
@@ -4471,7 +4587,9 @@ function renderCtxPanel() {
   const partsAll = d.parts || [];
   const base = partsAll.length ? partsAll[0].text : (d.effective || '');
   const partsList = partsAll.slice(1);
-  const tools = d.tools || [];
+  // 字數估的 token 照這個對話的模型實際算法校正（壓縮時量到的比例；Claude 約是估計的 1.6 倍）
+  const tokK = Number(((cur() || {}).engine_state || {}).tok_k) || 1;
+  const tools = (d.tools || []).map((t) => ({ ...t, tokens_est: Math.round((t.tokens_est || 0) * tokK) }));
   const onTools = tools.filter((t) => t.sent ?? (t.enabled && !t.deferred)).length;
   const nDefer = tools.filter((t) => t.deferred).length;
   const fz = d.frozen;
@@ -4481,10 +4599,6 @@ function renderCtxPanel() {
   const draft = CP.draft ?? base;
   const sm = ((cur() || {}).engine_state || {}).summary;
   const tm = st.timing || {};
-  const sumTxt = sm && sm.text
-    ? `已摘要 ${sm.text.length.toLocaleString()} 字，涵蓋到訊息 #${sm.through}（${new Date(sm.at * 1000).toLocaleString()}）。原始訊息都還在，只是送給模型時改用摘要。`
-    : '還沒壓縮。內容變長時會自動壓縮，也可以按下面的「立即壓縮」。';
-  const cpSum = sm && sm.text ? sm.text : '';
   const cells = [
     ['回合', st.turns ?? '—'],
     ['模型呼叫', st.model_calls ?? '—'],
@@ -4492,12 +4606,13 @@ function renderCtxPanel() {
     ['輸入 tokens', (u.input_tokens || 0).toLocaleString()],
     ['輸出 tokens', (u.output_tokens || 0).toLocaleString()],
     ['快取讀取', (u.cache_read || 0).toLocaleString()],
-    ['快取命中', u.input_tokens ? Math.round((u.cache_read || 0) / u.input_tokens * 100) + '%' : '—'],
+    ['累計快取命中', u.input_tokens ? Math.round((u.cache_read || 0) / u.input_tokens * 100) + '%' : '—'],
   ];
   p.innerHTML = `<div class="cp-head"><b>上下文</b><span class="cp-x" data-cp="close" title="關閉">${ico('x')}</span></div>
     <div class="cp-use"><div class="cp-bar"><i style="width:${pct.toFixed(1)}%"></i></div>
       <small>${used.toLocaleString()} / ${win ? win.toLocaleString() : '—'} tokens${win ? `（${pct.toFixed(1)}%）` : ''}</small></div>
     <div class="cp-stats">${cells.map(([k, v]) => `<div><span>${k}</span><b>${esc(String(v))}</b></div>`).join('')}</div>
+    <div id="cpCache">${cachePanel(usage)}</div>
     <div class="cp-sec">
       <div class="cp-sh"><b>上下文上限（這個對話）</b><span class="pr-badge${sessWin() ? ' ov' : ''}">${sessWin() ? '這個對話自訂' : '照設定'}</span></div>
       <small class="cp-note">只改這個對話：壓縮門檻和用量圈都照這個數字算。留空或 0＝照「設定 → 上下文壓縮」（目前 ${S.ctxCap ? Number(S.ctxCap).toLocaleString() + ' token' : '照模型'}）。比模型本身的上下文（${Number(m && m.context_window) ? Number(m.context_window).toLocaleString() : '—'}）大時以模型為準。調小後，下一次送出前超過門檻就先壓縮。${S.ctxOn === false ? '<b>壓縮插件目前關閉，這個設定不會生效。</b>' : ''}</small>
@@ -4560,12 +4675,7 @@ function renderCtxPanel() {
       </div>
       ${(tm.tools || []).length ? (tm.tools || []).slice(0, 8).map((t) => `<div class="cp-tool"><span>${esc(toolSwitchLabel(t.name))}</span><b>${t.calls} 次 · 平均 ${fmtDur(t.avg_ms)}${t.errors ? ` · 失敗 ${t.errors}` : ''}</b></div>`).join('') : '<small class="cp-note">還沒有工具呼叫。</small>'}
     </div>
-    <div class="cp-sec">
-      <div class="cp-sh"><b>壓縮</b></div>
-      <small class="cp-note">${esc(sumTxt)}</small>
-      ${cpSum ? `<details class="cp-sum"><summary>看摘要內容</summary>${md(cpSum).outerHTML}</details>` : ''}
-      <div class="cp-btns"><span class="btn" data-cp="compact">立即壓縮</span></div>
-    </div>`;
+    <div class="cp-sec" id="cpSummary">${summaryPanel(sm)}</div>`;
   restoreMcp?.();
 }
 $('#ctxPanel').addEventListener('input', (e) => { if (e.target.id === 'cpPrompt') CP.draft = e.target.value; });
@@ -4575,6 +4685,7 @@ $('#ctxPanel').addEventListener('click', async (e) => {
   if (k === 'close') { closeCtxPanel(); return; }
   if (k === 'aux') { closeCtxPanel(); openSettings('aux'); return; }
   if (k === 'webset') { closeCtxPanel(); showView('plug'); return; }
+  if (k === 'editSummary' || k === 'cancelSummary') { await editSummary(k === 'cancelSummary'); return; }
   if (k === 'compact') { await compactNow(); await refreshCtxPanel(); return; }
   if (k === 'winSave' || k === 'winReset') {
     const sid = S.sid, v = k === 'winReset' ? 0 : Math.max(0, Math.round(Number($('#cpWin').value) || 0));
@@ -4803,9 +4914,9 @@ async function stopCompact(sid, btn) {
   } catch (e) { notify('error', '停止壓縮失敗', e.message); if (btn) btn.disabled = false; }
 }
 const COMPACT_REQ = new Set();   // 這個畫面送出、還沒回來的手動壓縮（擋連按；後端另有鎖）
-async function compactNow() {
-  if (!S.sid) { notify('warn', '還沒有對話可以壓縮'); return; }
-  const sid = S.sid, s = cur();
+async function compactNow(sid = S.sid) {
+  if (!sid) { notify('warn', '還沒有對話可以壓縮'); return; }
+  const s = S.sessions.find((x) => x.id === sid);
   if (COMPACT_REQ.has(sid) || (s && s.compacting)) { notify('info', '正在壓縮', '這個對話已經在壓縮，做完前不會重複壓縮'); return; }
   COMPACT_REQ.add(sid);
   if (s) { s.compacting = true; renderSessions(); renderBgRun(); }
@@ -4825,7 +4936,7 @@ async function compactNow() {
     n.remove();
   }
 }
-$('#compactBtn').onclick = compactNow;
+$('#compactBtn').onclick = () => compactNow();
 
 // ------------------------------------------------------------------ 右側面板
 // ---- 拖拉欄寬：側欄 200–480、右欄 260–640，雙擊還原
@@ -5251,7 +5362,7 @@ function drawPlan() {
   const name = q.logged_in ? (q.email || 'ChatGPT 額度') : st?.logged_in ? (a?.email || a?.name) : status;
   const action = (!q.logged_in ? `<span class="btn sm" data-cg-connect>${q.login_pending ? '繼續額度授權' : '連接額度授權'}</span>` : '')
     + (owner && canLive && S.planError && !live?.windows?.length ? '<span class="btn sm" data-cg-paste>手動快照</span>' : '');
-  const sub = q.logged_in ? `方案 ${esc(q.plan_type || 'ChatGPT')} · 獨立額度授權` : (st?.logged_in && st.plan_granted ? `推理已登入 · ${status}` : status);
+  const sub = q.logged_in ? `方案 ${esc(q.plan_type || 'ChatGPT')} · ${q.in_use === false ? '不是目前使用的帳號，要看目前的請到設定重新連接額度授權' : '獨立額度授權'}` : (st?.logged_in && st.plan_granted ? `推理已登入 · ${status}` : status);
   box.innerHTML = `<div class="qtop">${avatar('ChatGPT')}<div class="qhd"><b>ChatGPT 訂閱</b><small title="${esc(name)}">${esc(name)}</small></div><span class="ib" data-cg-refresh title="重新查詢額度">${ico('refresh')}</span></div>
     <div class="qbody"><div class="cg-note">${sub}</div>${content}<div class="cg-actions"><a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">官方用量與上限 ↗</a>${action}</div></div>`;
 }
@@ -6327,7 +6438,7 @@ const SECTIONS = [
   ['prompts', '提示詞與記憶', 'WOOF 寫給模型的內部提示詞，以及設定檔、人物檔、使用者檔、記憶檔。'],
   ['flow', '方案模式', '對話框左下「方案・人工／對抗／拓展」的次數上限、審核等多久，以及審核、拓展模型收到的提示詞。'],
   ['pet', '寵物', '陪你聊天的小角色。他有自己的對話、記憶和角色檔，跟主對話分開；對你的對話只看不改——不會插話、不會用工具、不會動任何檔案。'],
-  ['archive', '封存的對話', '封存的對話不會出現在左側對話欄。可以在這裡打開來看、還原回對話欄，或刪除。'],
+  ['archive', '封存的對話', '封存後仍保留上鎖狀態。可以在這裡上鎖、解鎖或還原，解鎖後才能刪除。'],
   ['compress', '上下文壓縮', '對話變長時把較早的內容摘要起來，全文仍留在資料庫。圖片送出前縮多小也在這裡。'],
   ['perms', '權限', '模型要用工具時，依類別決定直接執行、先問你、或不允許。'],
   ['tools', '工具', '每個工具的總開關（含 Skill、記憶的讀和寫），依插件分組。停用後模型看不到該工具；整個插件的啟停、安裝在「插件」頁，單一對話在「上下文 → 本回合工具」。'],
@@ -7551,7 +7662,7 @@ function renderGeneral(box) {
       <div class="seg">${BUSY_KEYS.map((v) => `<b class="${busyMode() === v ? 'on' : ''}" data-busy="${v}" title="${BUSY_HINT[v]}">${BUSY_LABEL[v]}</b>`).join('')}</div></div>
     <div class="frow" data-f="gWorkdir"><div><b>預設工作目錄</b><small>新對話的工作目錄。每個對話可以在輸入框下方的資料夾或右側「檔案」另外換。</small></div><input data-g="workdir" value="${esc(S.cfg.workdir)}" class="mono"></div>
     <div class="frow" data-f="gRetry"><div><b>API 失敗自動重試</b><small>連線中斷、逾時、5xx、限流時等一下重送同一步（3、6、12…秒，最多 60 秒），用完才換備用模型或報錯。0＝不重試。</small></div><div class="fctl"><input data-g="api_retries" type="number" min="0" max="10" step="1" value="${esc(String(S.cfg.api_retries ?? 3))}" class="num"><span class="unit">次</span></div></div>
-    <div class="frow" data-f="gFirstTimeout"><div><b>等待回應</b><small>送出後等模型第一筆資料最多幾秒，上下文每 1000 token 再多等 1 秒（200k 上下文＝再加 200 秒）。逾時照上面的次數重試。會先想很久又不傳思考過程的模型要調大。0＝不限。</small></div><div class="fctl"><input data-g="first_timeout" type="number" min="0" max="3600" step="10" value="${esc(String(S.cfg.first_timeout ?? 60))}" class="num"><span class="unit">秒</span></div></div>
+    <div class="frow" data-f="gFirstTimeout"><div><b>等待回應</b><small>送出後等模型第一筆資料最多幾秒，上下文每 1000 token 再多等 1 秒（200k 上下文＝再加 200 秒）。逾時照上面的次數重試。會先想很久又不傳思考過程的模型要調大；GPT、Claude 已經開始想的不受這個限制，最多等 15 分鐘，到了就停下來，不自動重送。0＝不限。</small></div><div class="fctl"><input data-g="first_timeout" type="number" min="0" max="3600" step="10" value="${esc(String(S.cfg.first_timeout ?? 60))}" class="num"><span class="unit">秒</span></div></div>
     <div class="frow" data-f="gRetryExtra"><div><b>重試時每次多等</b><small>等待回應逾時重試時，每重試一次多等幾秒（第 1 次多等 1 倍、第 2 次 2 倍…）。填充很慢的模型（本機、上下文很長）每次等一樣久只會一直逾時。0＝每次一樣。</small></div><div class="fctl"><input data-g="retry_extra" type="number" min="0" max="3600" step="10" value="${esc(String(S.cfg.retry_extra ?? 60))}" class="num"><span class="unit">秒</span></div></div>
     <div class="frow" data-f="gIdleTimeout"><div><b>回應中斷</b><small>模型開始回應後，連續幾秒完全沒有資料（思考、工具參數都算資料）就當卡住，照上面的次數重試。0＝不限。</small></div><div class="fctl"><input data-g="idle_timeout" type="number" min="0" max="3600" step="10" value="${esc(String(S.cfg.idle_timeout ?? 120))}" class="num"><span class="unit">秒</span></div></div>
     <div class="frow" data-f="gCmdTimeout"><div><b>指令逾時</b><small>模型跑指令時前景最多等幾秒，超過就轉背景繼續跑（子代理則停止）。不設上限。</small></div><div class="fctl"><input data-g="cmd_timeout" type="number" min="10" step="10" value="${esc(String(S.cfg.cmd_timeout ?? 180))}" class="num"><span class="unit">秒</span></div></div>
@@ -8510,15 +8621,15 @@ const fmtBytes = (n) => n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : 
 // 封存的對話：側邊欄不顯示，只在這裡看、還原、刪除
 async function renderArchiveSec(box) {
   await loadSessions().catch(() => {});
-  const ids = new Set(S.sessions.map((s) => s.id));
-  const all = S.sessions.filter((s) => s.archived && !(s.parent && ids.has(s.parent)))
+  const archived = new Set(S.sessions.filter((s) => s.archived).map((s) => s.id));
+  const all = S.sessions.filter((s) => s.archived || archived.has(s.parent))
     .sort((a, b) => String(b.updated || b.created || '').localeCompare(String(a.updated || a.created || '')));
   const q = (S.arcQ || '').trim().toLowerCase();
   const list = q ? all.filter((s) => (s.title || '').toLowerCase().includes(q)) : all;
   const row = (s) => {
     const m = modelOf(s.model);
-    return `<div class="frow arc-row" data-arc="${esc(s.id)}"><div><b>${esc(s.title || '新對話')}</b><small>${esc([m ? m.label : s.model, fmtTime(s.updated || s.created)].filter(Boolean).join(' · '))}</small></div>`
-      + `<div class="fctl"><span class="btn" data-arcopen>打開</span><span class="btn primary" data-arcback>還原</span><span class="btn danger" data-arcdel>刪除</span></div></div>`;
+    return `<div class="frow arc-row" data-arc="${esc(s.id)}"><div><b>${esc(s.title || '新對話')}</b><small>${s.parent ? '<span>子代理</span> · ' : ''}${esc([m ? m.label : s.model, fmtTime(s.updated || s.created)].filter(Boolean).join(' · '))}</small></div>`
+      + `<div class="fctl"><span class="btn" data-arcopen>開啟對話</span>${archived.has(s.parent) ? '<span class="muted">主對話已封存</span>' : '<span class="btn primary" data-arcback>還原</span>'}<button class="btn" data-arclock="${s.locked ? 'unlock' : 'lock'}">${s.locked ? ico('unlock') + '解鎖對話' : ico('lock') + '鎖定對話'}</button>${s.locked ? '' : '<span class="btn danger" data-arcdel>刪除</span>'}</div></div>`;
   };
   box.innerHTML = all.length
     ? `<div class="card" data-f="arcList"><div class="arc-top"><input type="search" id="arcQ" placeholder="搜尋標題" value="${esc(S.arcQ || '')}">`
@@ -8528,6 +8639,7 @@ async function renderArchiveSec(box) {
   const qi = $('#arcQ', box);
   if (qi) qi.oninput = () => { S.arcQ = qi.value; const p = qi.selectionStart; renderArchiveSec(box).then(() => { const n = $('#arcQ', box); n.focus(); n.setSelectionRange(p, p); }); };
   const unarc = async (sid) => {
+    if (!archived.has(sid)) return;
     const s = S.sessions.find((x) => x.id === sid);
     Object.assign(s, await api('PATCH', `/api/sessions/${sid}`, { archived: false }));
   };
@@ -8546,6 +8658,8 @@ async function renderArchiveSec(box) {
       try { await unarc(sid); notify('ok', '已還原到對話欄'); } catch (err) { notify('error', '還原失敗', err.message); }
       renderSessions(); renderArchiveSec(box); return;
     }
+    const lock = e.target.closest('[data-arclock]');
+    if (lock) { await setChatLock(sid, lock.dataset.arclock === 'lock'); renderArchiveSec(box); return; }
     if (e.target.closest('[data-arcdel]')) { await deleteSession(sid); renderArchiveSec(box); }
   };
 }
@@ -8750,9 +8864,9 @@ async function renderChatGPT() {
   const err = st.login_error ? `<div class="errbox">上次登入沒完成：${esc(st.login_error)}</div>` : '';
   const label = (x) => `${x.email || x.name || (x.pending ? '未完成註冊' : '已登出')} · ${x.client_id.slice(-8)}`;
   const others = (st.accounts || []).filter((x) => x.client_id !== a.client_id);
-  const switcher = others.length ? `<div class="acct-row"><span>其他註冊</span><select id="cgptActive"><option value="">選擇帳號或工作區</option>${others.map((x) => `<option value="${esc(x.client_id)}">${x.logged_in ? '切換' : x.pending ? '繼續註冊' : '重新登入'}：${esc(label(x))}</option>`).join('')}</select></div>` : '';
+  const switcher = others.length ? `<div class="acct-row"><span>其他註冊</span><select id="cgptActive"><option value="">選擇帳號或工作區</option>${others.map((x) => `<option value="${esc(x.client_id)}">${x.logged_in ? (x.limited ? '切換（額度用完）' : '切換') : x.pending ? '繼續註冊' : '重新登入'}：${esc(label(x))}</option>`).join('')}</select></div>` : '';
   const add = `<span class="btn sm" id="cgptAdd">${a.client_id ? '新增帳號或工作區' : '用 ChatGPT 登入'}</span>`;
-  const note = `<div class="acct-note">同一工作區請沿用原註冊；換帳號或工作區請選「新增帳號或工作區」。登入時請允許「使用 ChatGPT 方案」。</div>`;
+  const note = `<div class="acct-note">同一工作區請沿用原註冊；換帳號或工作區請選「新增帳號或工作區」。登入時請允許「使用 ChatGPT 方案」。</div><div class="acct-note">目前帳號的額度用完，才會自動換到下一個已登入的帳號；新增的帳號先當備用。每個帳號各連一次額度授權，才看得到各自的剩餘額度和重置時間。</div>`;
   if (!st.logged_in) {
     const again = a.client_id ? `<span>${esc(label(a))}</span><span class="btn sm" id="cgptRelogin">${a.pending ? '繼續未完成註冊' : '重新登入'}</span>` : '';
     box.innerHTML = `<div class="acct-row"><span class="tag t-rl">尚未登入</span>${again}${add}</div>${note}${err}${switcher}`;
@@ -8932,7 +9046,8 @@ async function renameGroup(gid) {
 async function deleteGroupFlow(gid) {
   const g = grpById(gid);
   if (!g) return;
-  const n = S.sessions.filter((s) => s.grp === gid && !s.archived).length;
+  const members = S.sessions.filter((s) => s.grp === gid);
+  const n = members.length;
   const first = await confirmBox(`刪除群組「${g.name}」？`,
     n ? `這個群組裡有 ${n} 個對話。下一步會再問一次，要不要連對話一起刪掉。`
       : '這是空群組，刪掉不會影響任何對話。', { ok: '下一步' });
@@ -8944,6 +9059,7 @@ async function deleteGroupFlow(gid) {
       { ok: '連對話一起刪掉', cancel: '只刪群組', danger: true }));
   }
   try {
+    if (withSessions && lockedIn(members.map((s) => s.id))) return;
     await api('DELETE', `/api/groups/${gid}?sessions=${withSessions ? 1 : 0}`);
     await loadSessions();
     if (S.sid && !S.sessions.some((s) => s.id === S.sid)) newSession();

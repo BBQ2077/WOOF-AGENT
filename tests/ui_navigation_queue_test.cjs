@@ -94,6 +94,11 @@ test('執行中：Enter 等這一步做完就插，再按一次立刻插，Ctrl+
   h.ctx.api=async()=>({ok:true}); await h.ctx.softDrop('a','q1',true); assert.equal(h.input.value,'補充一句');
   h.ctx.api=async()=>({ok:false}); await h.ctx.softDrop('a','q1',true); assert.equal(h.input.value,'補充一句');
 });
+test('只補圖片按一次 Enter 也走一般插話', () => {
+  const h=harness(); h.wsOnline(); h.st.running.add('a');
+  h.input.value=''; h.st.attach=[{data:'image'}]; h.ctx.busySubmit(false);
+  assert.deepEqual(h.sent.map(m=>[m.type,m.soft]),[['send',true]]);
+});
 test('畫面以為沒在跑時送出，也不會變成立刻插', () => {
   const h=harness(); h.wsOnline();
   h.input.value='補充一句'; h.ctx.busySubmit(false);

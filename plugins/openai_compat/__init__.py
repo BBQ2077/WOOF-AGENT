@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import json
 import re
+import socket
 import time
 from urllib.parse import urlsplit
 
@@ -30,7 +31,7 @@ from woof.lazy import lazy_module
 # SDK 很大（約 25 MB、1 秒）：第一次真的呼叫模型時才載入，開程式比較快
 openai = lazy_module("openai")
 
-from woof import cachediag, caps, limits, refusal, tokens
+from woof import cachediag, caps, limits, model_http, refusal, tokens
 from woof.keypool import reset_at as _reset_at
 from woof.agent.loop import load_image_b64, new_call_id, sdk_retries
 from woof.writing import Writing
@@ -166,6 +167,21 @@ def _response_scope(model: dict) -> str:
     # 不存帳號原文。切換模型、服務商或登入帳號後，不把別處簽發的推理送過去。
     origin = [model["id"], model.get("model"), model.get("base_url"), model.get("chatgpt_account"), model.get("key_pool")]
     return hashlib.sha256(json.dumps(origin).encode()).hexdigest()[:24]
+
+
+_NO_DIAGNOSTICS: set[tuple] = set()
+
+
+def _comparison(model, kw, scope):
+    """只向官方支援的 Responses 端點比對；自訂請求欄位照原設定送。ChatGPT 方案一律回無法判定，不送。"""
+    if _is_chatgpt(model) or model.get("base_url") not in ("https://api.openai.com/v1", "https://api.openai.com/v1/"):
+        return None
+    name = kw["model"]
+    extra = kw.get("extra_body") or {}
+    if ((scope, name) in _NO_DIAGNOSTICS or "prompt_cache_options" in extra or "model" in extra
+            or not re.fullmatch(r"gpt-(?:5\.[6-9]|6(?:\.\d+)?)(?:-[a-z0-9-]+)?", name)):
+        return None
+    return cachediag.comparison_id(name, scope)
 
 
 def _cache_affinity(kw: dict, system: str, chatgpt: bool) -> None:
@@ -331,6 +347,23 @@ def _short_reason(e, n: int = 160) -> str:
 
 
 
+# 連線層的讀取上限只當最後一道，要比上層 loop.THINK_WAIT 長：模型想很久時不送任何資料，不能在這裡先斷
+_READ_S = 3700
+
+
+def _keep_line(resp) -> None:
+    """安靜 60 秒就開始替連線保溫：路由器不會因為太久沒資料把它丟掉。由作業系統問對方的作業系統，跟模型多久沒說話無關；
+    連續 10 次（約 6 分鐘）都沒人應才算斷線，網路閃一下不會誤斷。"""
+    try:
+        s = resp.response.extensions["network_stream"].get_extra_info("socket")
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for k, v in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 30), ("TCP_KEEPCNT", 10)):
+            if hasattr(socket, k):
+                s.setsockopt(socket.IPPROTO_TCP, getattr(socket, k), v)
+    except Exception:   # 拿不到底層連線（測試的假串流、特殊代理）就照原本的
+        pass
+
+
 async def _close(resp) -> None:
     """關掉串流回應（SDK 的串流有 close，測試的假串流可能只有 aclose 或都沒有）。"""
     c = getattr(resp, "close", None) or getattr(resp, "aclose", None)
@@ -422,7 +455,7 @@ _CHATGPT_NS_DESC = "WOOF 本機工具：檔案、終端機、網頁、看圖、�
 # 值：(說明, 能不能等一下重送)。能重送的帶 503，交給上層「API 失敗自動重試」
 _CHATGPT_ERRORS = {
     "subscription_sharing_user_not_eligible": ("這個 ChatGPT 帳號或工作區不能把方案額度用在 WOOF（免費方案目前不支援）", False),
-    "subscription_sharing_usage_limit_exceeded": ("ChatGPT 方案額度或 WOOF 的每週上限用完了，到 https://chatgpt.com/settings/usage 查看重置時間或調整上限", False),
+    "subscription_sharing_usage_limit_exceeded": ("已達使用上限，詳見 https://chatgpt.com/settings/usage", False),
     "subscription_sharing_usage_unavailable": ("ChatGPT 暫時查不到額度狀態", True),
     "subscription_sharing_user_unavailable": ("ChatGPT 帳號或工作區暫時無法使用", True),
     "subscription_sharing_unsupported_capability": ("這次請求用到 ChatGPT 方案額度不支援的功能", False),
@@ -438,6 +471,9 @@ _CHATGPT_LEGACY = {
     "subscription_sharing_v2_invalid_user": "subscription_sharing_invalid_user",
     "subscription_sharing_v2_user_unavailable": "subscription_sharing_user_unavailable",
 }
+
+
+_CHATGPT_LIMIT = "subscription_sharing_usage_limit_exceeded"
 
 
 class ChatGPTPlanError(RuntimeError):
@@ -652,9 +688,12 @@ class OpenAICompat:
                 raise
 
     async def _stream_chatgpt(self, model: dict, system: str, messages: list[dict], tools: list[dict], effort):
-        """ChatGPT 方案額度：token 來自 woof.openai_oauth，401 先強制刷新一次，錯誤碼照官方說明處理。"""
+        """ChatGPT 方案額度：token 來自 woof.openai_oauth，401 先強制刷新一次，錯誤碼照官方說明處理。
+        目前帳號的額度用完（或登入失效）才換下一個已登入的帳號，換過去就留著；模型商指定了帳號就不換。"""
         from woof import openai_oauth as oo
 
+        fixed = bool(model.get("chatgpt_account"))
+        tried: set[str] = set()   # 這次請求已經用過、確定不行的帳號
         model = {**model, "api_style": "responses", "base_url": model.get("base_url") or oo.API_BASE}
         acct = str(model.get("chatgpt_account") or oo.active_client_id())
         model["chatgpt_account"] = acct
@@ -664,13 +703,26 @@ class OpenAICompat:
             try:
                 token = await asyncio.to_thread(oo.ensure_token, acct)
             except (oo.ReloginRequired, oo.PlanNotGranted) as e:
-                raise ChatGPTPlanError(f"ChatGPT 方案：{e}") from e
-            started = False
+                tried.add(acct)
+                nxt = "" if fixed else await asyncio.to_thread(oo.next_account, acct, tried)
+                if not nxt:
+                    raise ChatGPTPlanError(f"ChatGPT 方案：{e}") from e
+                refreshed = False
+                yield {"type": "notice", "text": f"ChatGPT 帳號「{oo.account_label(acct)}」登入失效，要重新登入；改用「{oo.account_label(nxt)}」接著做"}
+                acct = model["chatgpt_account"] = nxt
+                continue
+            started = shown = False   # shown＝已經有內容送到畫面（只有「還在動」的訊號不算）
+            err = None
             try:
                 async for ev in self._once_responses(token, model, system, messages, tools, effort, chatgpt=True):
                     started = True
+                    shown = shown or ev["type"] != "alive" or bool(ev.get("writing"))
                     yield ev
                 return
+            except ChatGPTPlanError as e:   # 串流開始後才回來的錯誤
+                if e.code != _CHATGPT_LIMIT or err is not None:   # 上一個帳號的額度錯誤已經記著了：這是後來那個帳號自己出錯
+                    raise
+                err = e
             except openai.APIStatusError as e:
                 code = _err_code(e)
                 if e.status_code == 401 and not started:
@@ -679,7 +731,7 @@ class OpenAICompat:
                         await asyncio.to_thread(oo.force_refresh, acct)
                         continue
                     await asyncio.to_thread(oo.mark_dead, acct)
-                    raise ChatGPTPlanError("ChatGPT 方案：登入已失效，請到「設定 → 模型商」重新用 ChatGPT 登入") from e
+                    continue   # 回到開頭：登入失效，換下一個帳號；沒得換就報要重新登入
                 if (not started and code == "subscription_sharing_unsupported_capability" and effort
                         and model.get("effort_style", "none") != "none"):
                     # 已知：有的模型在方案額度下不收思考強度（opencode #54075）。記住，改成不送再試一次
@@ -688,9 +740,33 @@ class OpenAICompat:
                     yield {"type": "notice", "text": f"{name} 用 ChatGPT 方案時不收思考強度，已改成不送並記住"}
                     continue
                 err = _chatgpt_error(code, _short_reason(e))
-                if err is not None:
+                if err is None:
+                    raise
+                if code != _CHATGPT_LIMIT:
                     raise err from e
-                raise
+            # 走到這裡＝這個帳號的額度用完了
+            windows = await asyncio.to_thread(oo.note_limited, acct)
+            if windows:
+                parts = []
+                for window in windows:
+                    mins = window["minutes"]
+                    label = {300: "5 小時", 10080: "每週"}.get(mins, f"{mins} 分鐘")
+                    when = time.strftime("%m/%d %H:%M", time.localtime(window["reset"]))
+                    parts.append(f"{label}額度已用完，{when} 重置")
+                err = ChatGPTPlanError("ChatGPT 方案：" + "；".join(parts)
+                                       + "。詳見 https://chatgpt.com/settings/usage", _CHATGPT_LIMIT)
+            if fixed:
+                raise err
+            tried.add(acct)
+            nxt = await asyncio.to_thread(oo.next_account, acct, tried)
+            if not nxt:
+                raise err
+            text = f"ChatGPT 帳號「{oo.account_label(acct)}」額度用完，改用「{oo.account_label(nxt)}」接著做"
+            if shown:   # 已經寫出一部分：交給上層重送這一步（正文寫到一半的會停下來，送「繼續」就用新帳號接著做）
+                raise ChatGPTPlanError(text, _CHATGPT_LIMIT, retry=True)
+            yield {"type": "notice", "text": text}
+            acct = model["chatgpt_account"] = nxt
+            refreshed = False
 
     async def _once(self, key: str, model: dict, system: str, messages: list[dict], tools: list[dict], effort):
         if _api_style(model) == "responses":
@@ -706,8 +782,9 @@ class OpenAICompat:
         est = tokens.estimate_text(system) + tokens.estimate_messages(messages)
         return limits.max_tokens_for(model, int(self.woof.settings.get("max_tokens") or 32000), est)
 
-    async def _once_chat(self, key: str, model: dict, system: str, messages: list[dict], tools: list[dict], effort):
-        client = openai.AsyncOpenAI(api_key=key, base_url=model.get("base_url"), timeout=600,
+    @model_http.stream(openai, "chat")
+    async def _once_chat(self, key: str, model: dict, system: str, messages: list[dict], tools: list[dict], effort, *, http_client, request_scope):
+        client = openai.AsyncOpenAI(http_client=http_client, api_key=key, base_url=model.get("base_url"), timeout=_READ_S,
                                     max_retries=sdk_retries(model))
         chat = [{"role": "system", "content": system}] + _to_chat(
             messages, bool(model.get("vision")), _echo_mode(model),
@@ -744,7 +821,7 @@ class OpenAICompat:
         if extra:
             kw["extra_body"] = extra
         cachediag.record(kw["model"], None, kw.get("tools"), chat,
-                         {k: v for k, v in kw.items() if k not in ("messages", "tools", "stream", "stream_options")})
+                         {k: v for k, v in kw.items() if k not in ("messages", "tools", "stream", "stream_options")}, scope=request_scope)
 
         text, thinking = "", ""
         details: list[dict] = []
@@ -753,6 +830,7 @@ class OpenAICompat:
         usage = None
         finish = native = refused = ""
         resp = await client.chat.completions.create(**kw)
+        _keep_line(resp)
         alive, writing, hidden = 0.0, Writing(), False
         try:
             async for chunk in resp:
@@ -846,14 +924,15 @@ class OpenAICompat:
             meta["hidden_reasoning"] = int(cd["reasoning_tokens"])
         yield {"type": "message", "content": content, "meta": meta}
 
+    @model_http.stream(openai, "responses", subscription_flag="chatgpt")
     async def _once_responses(self, key: str, model: dict, system: str, messages: list[dict],
-                              tools: list[dict], effort, chatgpt: bool = False):
+                              tools: list[dict], effort, chatgpt: bool = False, *, http_client, request_scope):
         """Responses API（POST /responses）：送出 item 陣列，串流事件一個一個回來。
 
         思考是 reasoning item（摘要靠 reasoning.summary，原文要 include 才有）；
         工具呼叫是 function_call item，回結果用 call_id 對應的 function_call_output。
         """
-        client = openai.AsyncOpenAI(api_key=key, base_url=model.get("base_url"), timeout=600,
+        client = openai.AsyncOpenAI(http_client=http_client, api_key=key, base_url=model.get("base_url"), timeout=_READ_S,
                                     max_retries=0 if chatgpt else sdk_retries(model))
         echo = _echo_mode(model)
         if _all_turns(model) and echo == "turn" and model.get("echo_reasoning") != "turn":
@@ -888,21 +967,37 @@ class OpenAICompat:
         out_det: dict = {}
         stop = ""
         completed = False
-        try:
-            resp = await client.responses.create(**kw)
-        except openai.BadRequestError as e:
-            # 只在端點明確拒絕 context、尚未開始串流時退回預設，保留 effort 和加密內容。
-            reason = f"{getattr(e, 'param', '')} {_short_reason(e)}".lower()
-            if not (kw.get("reasoning") or {}).get("context") or not ("reasoning.context" in reason or "all_turns" in reason):
-                raise
-            caps.learn(model["id"], no_all_turns=True)
-            kw["reasoning"].pop("context")
-            if not kw["reasoning"]:
-                kw.pop("reasoning")
-            resp = await client.responses.create(**kw)
+        comparison = _comparison(model, kw, request_scope)
+        while True:
+            # 比對 ID 只隨這次 HTTP 請求送出，不進入固定參數、歷史或快取鍵。
+            send = kw
+            if comparison:
+                send = {**kw, "extra_body": {**kw.get("extra_body", {}),
+                        "prompt_cache_options": {"comparison_response_id": comparison}}}
+            try:
+                resp = await client.responses.create(**send)
+                break
+            except openai.BadRequestError as e:
+                if refusal.of_error(e):
+                    raise
+                reason = f"{getattr(e, 'param', '')} {_short_reason(e)}".lower()
+                # 只移除被明確退回的可選參數，各最多一次，串流開始後不重送。
+                if comparison and ("prompt_cache_options" in reason or "comparison_response_id" in reason):
+                    _NO_DIAGNOSTICS.add((request_scope, kw["model"]))
+                    comparison = None
+                    continue
+                if not (kw.get("reasoning") or {}).get("context") or not ("reasoning.context" in reason or "all_turns" in reason):
+                    raise
+                caps.learn(model["id"], no_all_turns=True)
+                kw["reasoning"].pop("context")
+                if not kw["reasoning"]:
+                    kw.pop("reasoning")
         # 以實際獲接受的參數比對前綴，避免把 context 降級誤判為下一次的參數變更。
         cachediag.record(kw["model"], system, kw.get("tools"), inp,
-                         {k: v for k, v in kw.items() if k not in ("instructions", "input", "tools", "stream")})
+                         {k: v for k, v in kw.items() if k not in ("instructions", "input", "tools", "stream")}, scope=request_scope)
+        _keep_line(resp)
+        # 官方 GPT 可能整段想完才把內容一次送來：伺服器一回聲就當作在想，每寫完一項也可能又接著想
+        thinks = _openai_responses(model) and (kw.get("reasoning") or {}).get("effort") != "none"
         alive, writing = 0.0, Writing()
         try:
             async for ev in resp:
@@ -930,6 +1025,10 @@ class OpenAICompat:
                     if kind.endswith(".added") and _get(_get(ev, "item"), "type") == "reasoning":
                         yield {"type": "alive", "hidden": True}   # 開始想了，只會給摘要：打斷就白想了
                     _merge_response_item(items, _as_dict(_get(ev, "item")), _get(ev, "output_index", len(items)))
+                    if thinks and kind.endswith(".done"):
+                        yield {"type": "alive", "hidden": True}
+                elif kind == "response.created" and thinks:
+                    yield {"type": "alive", "hidden": True}
                 elif kind in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
                     it = items.get(_get(ev, "item_id") or "")
                     if it is not None:
@@ -952,6 +1051,8 @@ class OpenAICompat:
                         trans = [_as_dict(x) for x in trans]
                     cachediag.observe(
                         response_id=_get(r, "id") or "",
+                        response_completed=kind == "response.completed" and _get(r, "status") in (None, "completed"),
+                        comparison_requested=bool(comparison),
                         response_model=_get(r, "model") or "",
                         service_tier=_get(r, "service_tier") or "",
                         prompt_cache_diagnostics=_as_dict(_get(r, "prompt_cache_diagnostics")) or None,

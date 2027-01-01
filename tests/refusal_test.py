@@ -183,7 +183,7 @@ class Wire(unittest.TestCase):
 
 
 class HiddenThinking(Wire):
-    """思考看不到全文時要告訴上層（插話先不打斷）；有完整傳回來的不用。"""
+    """思考只提供摘要或加密內容時，用 hidden 通知上層調整等待時間。"""
     test_chat = test_responses = test_anthropic = None
 
     @staticmethod

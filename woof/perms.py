@@ -805,6 +805,40 @@ def _match(patterns: list[tuple[str, str]], cmd: str) -> str:
     return ""
 
 
+def _danger_reasons(cmd: str) -> list[str]:
+    """危險指令照原文檢查；Python 用字串查內容時，搜尋詞本身不是指令。"""
+    hits = [(p, w) for p, w in DANGER if re.search(p, cmd, re.I | re.M)]
+    reasons = [w for _, w in hits]
+    if not hits or '<<' not in cmd or len(cmd) > 200000:
+        return reasons
+    start = _PY_HEREDOC.match(cmd)
+    if not start or start[0].lstrip().startswith('cat'):
+        return reasons
+    stop = re.compile(r'^' + re.escape(start['end']) + r'\r?$', re.M).search(cmd, start.end())
+    if not stop:
+        return reasons
+    import ast
+    code = cmd[start.end():stop.start()].replace("\r\n", "\n")
+    if "\r" in code:
+        return reasons
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return reasons
+    # 只略過 '文字' in 變數 左邊的字串，其餘程式碼及結尾後的指令仍逐一檢查。
+    rows = code.encode().split(b'\n')
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Compare) and len(node.ops) == 1
+                and isinstance(node.ops[0], (ast.In, ast.NotIn)) and isinstance(node.comparators[0], ast.Name)):
+            continue
+        word = node.left
+        if isinstance(word, ast.Constant) and isinstance(word.value, str) and word.lineno == word.end_lineno:
+            i = word.lineno - 1
+            rows[i] = rows[i][:word.col_offset] + b' ' * (word.end_col_offset - word.col_offset) + rows[i][word.end_col_offset:]
+    scan = cmd[:start.end()] + b'\n'.join(rows).decode() + cmd[stop.start():]
+    return [w for p, w in hits if re.search(p, scan, re.I | re.M)]
+
+
 def _prefix_hit(prefixes: list[str], cmd: str) -> str:
     c = " ".join(cmd.strip().split())
     # 有串接（&&、;、|）就不套白名單，免得「git status && rm -rf x」被放行
@@ -851,7 +885,7 @@ def decide(mode: str, name: str, args: dict | None, headless: bool = False, cwd:
             if ok:
                 d, reason = "auto", f"指令白名單：{ok}"
         if d == "auto" and mode != "auto":   # 全自動就是全放行
-            whys = [w for p, w in DANGER if re.search(p, cmd, re.I | re.M)]
+            whys = _danger_reasons(cmd)
             # 只是刪工作資料夾裡面的東西（rm -rf build 這類）不用問；刪到外面或看不出來照樣問
             if whys and not (set(whys) <= _DEL_DANGER and _inside_only(cmd, str(args.get("workdir") or cwd or ""))):
                 d, reason = "ask", f"危險指令：{whys[0]}"
